@@ -535,7 +535,7 @@ mod tests {
             let mut back = vec![0; data.len() + 100];
             let mut steps = Vec::new();
             let n = f.read_steps(5, &mut back, together, 1 << 20, |x, at| steps.push((x.len(), at))).unwrap();
-            assert_eq!((n, &back[..n] == &data[..]), (data.len(), true));
+            assert_eq!((n, back[..n] == data[..]), (data.len(), true));
             assert_eq!(steps, [(1 << 20, 0), (1 << 20, 1 << 20), (data.len() - (2 << 20), 2 << 20)]);
             assert_eq!(f.read(4_000_000, &mut back, together).unwrap(), 0);
         }

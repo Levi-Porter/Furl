@@ -500,7 +500,8 @@ impl Index {
             path.extend_from_slice(rest);
             letters += path.len() as u64;
             check(letters <= most_letters(packed))?;
-            f.path = String::from_utf8(path.clone()).ok()?;
+            // version 1.1 kept halves of characters, which some programs leave in names
+            f.path = String::from_utf8_lossy(&path).into_owned();
             check(path_is_plain(&f.path))?;
         }
         check(text.is_empty())?;

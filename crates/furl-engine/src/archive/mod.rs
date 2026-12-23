@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::base::Fault;
 use crate::base::pool::attempt;
-use crate::{Archive, Result, StopToken};
+use crate::{Archive, Errc, Result, StopToken};
 
 pub mod classify;
 pub mod container;
@@ -16,6 +16,7 @@ pub mod encode;
 pub mod group;
 pub mod index;
 pub mod io;
+pub mod other;
 pub mod pieces;
 pub mod progress;
 pub mod read;
@@ -29,7 +30,10 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Result<Box<dyn Arc
         if stop.stopped() {
             return Err(Fault::Cancelled);
         }
-        let archive: Box<dyn Archive> = Box::new(read::open(path, password, stop)?);
+        let archive: Box<dyn Archive> = match read::open(path, password, stop) {
+            Err(Fault::Error(e)) if e.code == Errc::NotAnArchive => Box::new(other::open(path, password, stop)?),
+            own => Box::new(own?),
+        };
         if stop.stopped() { Err(Fault::Cancelled) } else { Ok(archive) }
     };
     attempt(open).map_err(|e| e.into_error(path))

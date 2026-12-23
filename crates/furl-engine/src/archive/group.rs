@@ -145,7 +145,7 @@ pub fn pack_small(data: &[u8]) -> Vec<u8> {
     let mut best = vec![0];
     best.extend_from_slice(data);
     let n = data.len();
-    if n < 16 || n > bwt::MAX_BLOCK {
+    if !(16..=bwt::MAX_BLOCK).contains(&n) {
         return best;
     }
     let mut input = Buffer::copy_of(data);

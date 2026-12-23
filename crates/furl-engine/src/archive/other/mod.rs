@@ -1,0 +1,43 @@
+//! Archives that are not Furl's own.
+//!
+//! ZIP files are read, written and changed here (`zip`, `zip_writer`), like 7z archives when they are made
+//! (`seven_zip_writer`). For all else there is the library that Windows brings along (`library`, `reader`) and that of
+//! 7-Zip (`seven_zip`), which comes first for 7z and RAR.
+mod borrowed;
+mod catalog;
+mod library;
+mod open;
+mod pack;
+mod reader;
+mod seven_zip;
+mod seven_zip_writer;
+mod volumes;
+mod windows;
+mod write;
+mod zip;
+mod zip_archive;
+mod zip_writer;
+
+pub use open::{Other, open};
+pub use seven_zip::SevenZip;
+pub use write::{Task, Written, write};
+
+use crate::Error;
+use crate::base::Res;
+
+/// Where contents go, item after item, in a single thread.
+pub trait Receiver: Send {
+    fn begin(&mut self, item: u32) -> Res;
+    fn data(&mut self, item: u32, offset: u64, data: &[u8]) -> Res;
+    /// `why`: if something went wrong with it.
+    fn end(&mut self, item: u32, why: Option<&Error>) -> Res;
+}
+
+/// What stands in an archive, by the number of the item: names as they are there, but for parts that mean nothing, and
+/// attributes with the mode of other systems in their upper half. Items have what Windows can take of that.
+#[derive(Default)]
+pub struct Originals {
+    /// Empty if it is the item's path.
+    pub names: Vec<String>,
+    pub attributes: Vec<u32>,
+}

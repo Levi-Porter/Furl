@@ -3,15 +3,17 @@ use core::sync::atomic::Ordering;
 use std::collections::hash_map::Entry as Place;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::container::{Container, SIGNATURE};
 use super::contents::thread_count;
 use super::index::{Item, path_is_plain};
 use super::io::{self, File, Found};
+use super::other;
 use super::progress::{Status, reporting};
 use super::writer::Writer;
 use crate::base::pool::{Pool, Priority, attempt};
-use crate::base::{Fault, Res, trace};
+use crate::base::{Res, trace};
 use crate::*;
 
 /// Names are unique without regard to case, as on disk. What has been given twice goes in once. Other files of the same
@@ -286,8 +288,62 @@ impl Work<'_> {
     }
 
     /// The same for archives of other kinds.
-    fn write_other(&self, _: Vec<Found>, _: &Pool, _: Stats, _: Format) -> Res<Stats> {
-        Err(Fault::from(Errc::Unsupported))
+    fn write_other(&self, mut found: Vec<Found>, pool: &Pool, mut stats: Stats, kind: Format) -> Res<Stats> {
+        let Self { target, options, status, stop, request } = *self;
+        let mut format = kind;
+        // of the old archive: as they stand there; in lower case
+        let (mut names, mut used) = (HashSet::new(), HashSet::new());
+        if request.is_some() {
+            let old = other::open(target, &options.password, stop)?;
+            let (list, info) = (&old.list, &old.list.info);
+            if !info.can_change {
+                let detail = format!("{} archives like this one can only be read.", info.format_name);
+                return Err(Error::new(Errc::Unsupported, detail, target).into());
+            }
+            format = info.format;
+            for (item, name) in list.items.iter().zip(&old.kind.originals().names) {
+                names.insert(if name.is_empty() { item.path.clone() } else { name.clone() });
+                used.insert(io::lower(&item.path));
+                used.insert(io::lower(name));
+            }
+            status.bytes_total.fetch_add(info.bytes_unpacked, Ordering::Relaxed);
+        }
+        make_unique(&mut found, &used);
+        let (mut replacing, mut going) = (HashSet::new(), None);
+        if let Some(request) = request {
+            replacing = leave_out_unreadable(&mut found, &used, pool, &mut stats.skipped)?;
+            going = Some(Going::new(request, &found, &names));
+        }
+        self.complain(&stats.skipped)?;
+        // Nobody must believe that something is locked which is not.
+        if let Some(info) = find_format(format)
+            && !options.password.is_empty()
+            && !info.passwords
+        {
+            let what = "archives cannot be protected with a password. Furl, ZIP and 7z archives can.";
+            return Err(Error::new(Errc::InvalidArgument, format!("{} {what}", info.name), target).into());
+        }
+        let w = other::write(other::Task {
+            target,
+            format,
+            options,
+            found,
+            update: going,
+            replacing,
+            comment: request.and_then(|r| r.comment.clone()),
+            pool,
+            status,
+            stop,
+            skipped: Mutex::new(stats.skipped),
+        })?;
+        Ok(Stats {
+            files: w.files,
+            folders: w.folders,
+            bytes_in: w.bytes_in,
+            bytes_packed: w.size,
+            seconds: status.seconds(),
+            skipped: w.skipped,
+        })
     }
 }
 

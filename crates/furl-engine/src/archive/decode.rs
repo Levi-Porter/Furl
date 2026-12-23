@@ -627,8 +627,9 @@ impl<'a> Team<'a> for Unsorting<'a> {
             let text = x.text.get();
             text.resize(n); // often what another block has just given back
             text.clear_slack();
-            let ws = &mut *(&raw mut *space);
-            let job = bwt::InverseJob::new(x.sorted.get().ptr(), n, &x.starts, text.mut_ptr(), ws, self.d.crowded());
+            let ws: *mut _ = &mut *space;
+            let sorted = x.sorted.get().ptr();
+            let job = bwt::InverseJob::new(sorted, n, &x.starts, text.mut_ptr(), &mut *ws, self.d.crowded());
             *self.job.get() = Some(Undoing { job, _space: space });
         }
         Ok(())
