@@ -1,0 +1,36 @@
+//! Archives: how they are made, read and changed.
+use std::path::Path;
+
+use crate::base::Fault;
+use crate::base::pool::attempt;
+use crate::{Archive, Result, StopToken};
+
+pub mod classify;
+pub mod container;
+pub mod contents;
+pub mod create;
+pub mod crypto;
+pub mod decode;
+pub mod direct;
+pub mod encode;
+pub mod group;
+pub mod index;
+pub mod io;
+pub mod pieces;
+pub mod progress;
+pub mod read;
+pub mod repeats;
+pub mod thorough;
+pub mod writer;
+
+/// Reads the list of what is in an archive of any kind.
+pub fn open(path: &Path, password: &str, stop: &StopToken) -> Result<Box<dyn Archive>> {
+    let open = || {
+        if stop.stopped() {
+            return Err(Fault::Cancelled);
+        }
+        let archive: Box<dyn Archive> = Box::new(read::open(path, password, stop)?);
+        if stop.stopped() { Err(Fault::Cancelled) } else { Ok(archive) }
+    };
+    attempt(open).map_err(|e| e.into_error(path))
+}

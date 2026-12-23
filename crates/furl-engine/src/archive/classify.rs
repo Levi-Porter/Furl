@@ -1,0 +1,448 @@
+//! Tells what kind of data something is, to pick the way it is compressed.
+use core::arch::x86_64::*;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use super::group::FilePart;
+use super::index::Lane;
+use crate::base::per_thread::PerThread;
+use crate::base::{Buffer, SLACK, load};
+use crate::codec::text::{wide, words};
+use crate::codec::{bwt, lz, quick, runs, samples};
+
+/// Unit of the first look.
+pub const CELL: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum Look {
+    /// Written for people, possibly with some markup.
+    Prose,
+    /// Source code, logs, numbers written out, dense markup.
+    #[default]
+    Text,
+    /// Anything else that can be compressed.
+    Binary,
+    /// Already compressed or encrypted.
+    Random,
+}
+impl Look {
+    pub const fn is_text(self) -> bool {
+        matches!(self, Look::Prose | Look::Text)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Impression {
+    pub look: Look,
+    /// All byte values are about equally frequent: most of it is packed already, if not all.
+    pub dense: bool,
+    /// Text that is in UTF-16, or some of it.
+    pub wide: bool,
+}
+
+struct Histogram {
+    n: [u32; 256],
+    total: u64,
+}
+impl Histogram {
+    fn new(parts: &[&[u8]]) -> Self {
+        let mut h = Self { n: [0; 256], total: 0 };
+        for d in parts {
+            h.add(d);
+        }
+        h
+    }
+    fn add(&mut self, d: &[u8]) {
+        self.total += d.len() as u64;
+        let mut h = [[0u32; 256]; 4];
+        let (eights, rest) = d.as_chunks::<8>();
+        for x in eights {
+            let v = u64::from_le_bytes(*x);
+            let byte = |shift: u32| (v >> shift & 255) as usize;
+            h[0][byte(0)] += 1;
+            h[1][byte(8)] += 1;
+            h[2][byte(16)] += 1;
+            h[3][byte(24)] += 1;
+            h[0][byte(32)] += 1;
+            h[1][byte(40)] += 1;
+            h[2][byte(48)] += 1;
+            h[3][byte(56)] += 1;
+        }
+        for &b in rest {
+            h[0][usize::from(b)] += 1;
+        }
+        for (c, n) in self.n.iter_mut().enumerate() {
+            *n += h[0][c] + h[1][c] + h[2][c] + h[3][c];
+        }
+    }
+}
+
+/// Whether data with many bytes above 127 is text in UTF-8, as good as all of it. In most scripts but the Latin one,
+/// nearly every letter takes two or three such bytes. Nothing else follows its rules by accident.
+fn is_utf8(d: &[u8]) -> bool {
+    let (mut wrong, mut i) = (0, 3);
+    unsafe {
+        let at_least = |v, least: u8| _mm256_cmpeq_epi8(_mm256_max_epu8(v, _mm256_set1_epi8(least as i8)), v);
+        while i + 32 <= d.len() {
+            let p = d.as_ptr().add(i);
+            let now: __m256i = load(p);
+            // two to four bytes make a letter: the first one says how many follow, and only they are 0x80 to 0xbf
+            let follows = _mm256_andnot_si256(at_least(now, 0xc0), at_least(now, 0x80));
+            let should = _mm256_or_si256(
+                at_least(load(p.sub(1)), 0xc0),
+                _mm256_or_si256(at_least(load(p.sub(2)), 0xe0), at_least(load(p.sub(3)), 0xf0)),
+            );
+            wrong += _mm256_movemask_epi8(_mm256_xor_si256(follows, should)).count_ones() as usize;
+            i += 32;
+        }
+    }
+    i > 3 && wrong * 200 <= i
+}
+
+/// `d`: some of what was counted.
+fn judge(d: &[u8], h: &Histogram) -> Impression {
+    let n = h.total;
+    let (mut plain, mut high, mut control, mut squares, mut letters) = (0, 0, 0, 0u64, 0);
+    for (c, &k) in h.n.iter().enumerate() {
+        let k = u64::from(k);
+        squares += k * k;
+        if c >= 0x80 || (c as u8).is_ascii_alphabetic() {
+            letters += k;
+        }
+        if c >= 0x80 {
+            high += k;
+        } else if if c >= 32 { c != 127 } else { matches!(c, 9 | 10 | 13) } {
+            plain += k;
+        } else if c != 0 {
+            control += k;
+        }
+    }
+    let zeros = u64::from(h.n[0]);
+    // Tar files put blocks of zeros between texts, hence some patience with zeros but not with control bytes.
+    if control * 200 <= n && zeros * 6 <= n && (if high * 3 <= n { plain * 10 >= n * 6 } else { is_utf8(d) }) {
+        // digits only or words: both are text here; brackets and underscores tell programs from prose
+        let technical: u64 = [b'_', b'(', b'{'].iter().map(|&c| u64::from(h.n[usize::from(c)])).sum();
+        let prose = technical * 1000 < n * 6 && letters * 100 > n * 58;
+        return Impression { look: if prose { Look::Prose } else { Look::Text }, ..Default::default() };
+    }
+    // Uniform bytes: the sum of squares is close to its minimum n * n / 256. Compressed data stays within 2 %.
+    if n >= 1024 && squares * 256 < n * n + n * n / 50 + 256 * n {
+        return Impression { look: Look::Random, dense: true, wide: false };
+    }
+    Impression { look: Look::Binary, dense: squares * 256 < n * n + n * n * 2 / 5, wide: false }
+}
+
+#[derive(Default)]
+struct Letters {
+    text: Buffer<u8>,
+    runs: Vec<u32>,
+}
+impl Letters {
+    /// Text in UTF-16 as UTF-8, if it is that.
+    fn narrow(&mut self, d: &[u8]) -> Option<&[u8]> {
+        self.text.resize(wide::narrow_bound(d.len()) + SLACK);
+        let size = unsafe { wide::narrow(d, self.text.mut_ptr(), &mut self.runs) };
+        (size != 0).then(|| &self.text[..size])
+    }
+}
+thread_local!(static LETTERS: PerThread<Letters> = const { PerThread::new() });
+
+/// First look at up to a few hundred kilobytes, or samples of them, readable `SLACK` bytes past their end, from byte
+/// statistics.
+pub fn look_at(parts: &[&[u8]]) -> Impression {
+    let Some(&d) = parts.first().filter(|d| !d.is_empty()) else { return Impression::default() };
+    let h = Histogram::new(parts);
+    // In UTF-16, every other byte of a letter is 0 in Latin text, and 3 to 6 in Greek, Cyrillic, Hebrew and Arabic. If it
+    // is that, the text it becomes tells what kind it is.
+    let other: u64 = [0, 3, 4, 5, 6].iter().map(|&c| u64::from(h.n[c])).sum();
+    if other * 5 > h.total {
+        let x = PerThread::with(&LETTERS, |letters| {
+            letters.narrow(d).map(|text| judge(text, &Histogram::new(&[text]))).filter(|x| x.look.is_text())
+        });
+        if let Some(x) = x {
+            return Impression { wide: true, ..x };
+        }
+    }
+    judge(d, &h)
+}
+
+/// Counts the words of a sample of text, at most `words::MOST` bytes, readable `SLACK` bytes past their end.
+pub fn count_words(sample: &[u8], x: Impression, words: &mut words::WordCounter) {
+    let separators = x.look == Look::Prose;
+    if x.wide {
+        PerThread::with(&LETTERS, |letters| {
+            let text = letters.narrow(sample).unwrap_or(sample);
+            unsafe { words.add(text, separators) };
+        });
+    } else {
+        unsafe { words.add(sample, separators) };
+    }
+}
+
+/// A stretch that is looked at as a whole. Cells do not cross borders of stretches of the survey.
+pub struct Cell {
+    /// In the group.
+    pub offset: u64,
+    pub size: u32,
+    seen: AtomicU8,
+}
+impl Cell {
+    fn new(offset: u64, size: u64) -> Self {
+        Self { offset, size: size as u32, seen: AtomicU8::new(Look::Text as u8) }
+    }
+    pub fn end(&self) -> u64 {
+        self.offset + u64::from(self.size)
+    }
+    /// What it looked like.
+    pub fn seen(&self) -> Impression {
+        let v = self.seen.load(Ordering::Relaxed);
+        let look = [Look::Prose, Look::Text, Look::Binary, Look::Random][usize::from(v & 3)];
+        Impression { look, dense: v & 4 != 0, wide: v & 8 != 0 }
+    }
+    fn see(&self, x: Impression) {
+        self.seen.store(x.look as u8 | u8::from(x.dense) << 2 | u8::from(x.wide) << 3, Ordering::Relaxed);
+    }
+    pub fn look(&self) -> Look {
+        self.seen().look
+    }
+}
+
+/// First look at all of a group. Stretches are looked at one by one, in any order and from any thread, best while their
+/// bytes are still in the cache from being read.
+pub struct Survey {
+    cells: Vec<Cell>,
+    first: Vec<u32>, // of every stretch
+    every: u32,
+}
+impl Survey {
+    pub const STRETCH: usize = 1 << 20;
+    /// An eighth of a cell.
+    pub const SAMPLE: usize = 8 * 1024;
+
+    /// Cells end where files do, unless files are tiny. A quick survey takes samples, more of them in small groups.
+    pub fn new(files: &[FilePart], raw_size: usize, quick: bool) -> Self {
+        const { assert!(Self::SAMPLE <= words::MOST) };
+        const STRETCH: u64 = Survey::STRETCH as u64;
+        let mut cells = Vec::new();
+        let (mut open, mut open_size) = (0, 0);
+        fn close(cells: &mut Vec<Cell>, open: u64, size: &mut u64) {
+            if *size != 0 {
+                cells.push(Cell::new(open, *size));
+            }
+            *size = 0;
+        }
+        for f in files {
+            let (mut at, end) = (f.offset, f.offset + f.size);
+            while at < end {
+                // [offset, offset + size) lies within one stretch
+                let (mut offset, mut size) = (at, end.min((at / STRETCH + 1) * STRETCH) - at);
+                at += size;
+                if size < CELL / 2 {
+                    if open_size != 0 && (open / STRETCH != offset / STRETCH || open + open_size != offset) {
+                        close(&mut cells, open, &mut open_size);
+                    }
+                    if open_size == 0 {
+                        open = offset;
+                    }
+                    open_size += size;
+                    if open_size >= CELL {
+                        close(&mut cells, open, &mut open_size);
+                    }
+                    continue;
+                }
+                close(&mut cells, open, &mut open_size);
+                while size != 0 {
+                    let mut n = size.min(CELL);
+                    if size - n < CELL / 4 {
+                        n = size;
+                    }
+                    cells.push(Cell::new(offset, n));
+                    offset += n;
+                    size -= n;
+                }
+            }
+        }
+        close(&mut cells, open, &mut open_size);
+        let begins = |i: usize| cells.partition_point(|c| c.offset < i as u64 * STRETCH) as u32;
+        let first = (0..=raw_size.div_ceil(Self::STRETCH)).map(begins).collect();
+        let every = if !quick || raw_size <= 8 << 20 {
+            1
+        } else if raw_size <= 64 << 20 {
+            4
+        } else {
+            8
+        };
+        Self { cells, first, every }
+    }
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+    /// The numbers of those that begin in a stretch.
+    pub fn cells_of(&self, stretch: usize) -> core::ops::Range<u32> {
+        self.first[stretch]..self.first[stretch + 1]
+    }
+    /// The samples of a cell as offset in the group and size, at most `SAMPLE` bytes at a time. They are not in the same
+    /// place in every cell, so that some of them meet when a long stretch repeats another one.
+    pub fn samples(&self, number: u32) -> impl Iterator<Item = (u64, usize)> + '_ {
+        const SAMPLE: u32 = Survey::SAMPLE as u32;
+        let c = &self.cells[number as usize];
+        let parts = c.size.div_ceil(SAMPLE);
+        let first = (number.wrapping_mul(0x9E37_79B1) >> 29) % self.every.min(parts);
+        (first..parts)
+            .step_by(self.every as usize)
+            .map(|k| (c.offset + u64::from(k * SAMPLE), SAMPLE.min(c.size - k * SAMPLE) as usize))
+    }
+    /// One of so many samples of a cell is looked at: 1, 4 or 8.
+    pub fn every(&self) -> u32 {
+        self.every
+    }
+    /// # Safety
+    /// `raw` is where the group begins, though only the cells of this stretch have to be there.
+    pub unsafe fn look(&self, raw: *const u8, stretch: usize) {
+        let part = |at: u64, size| core::slice::from_raw_parts(raw.add(at as usize), size);
+        for i in self.cells_of(stretch) {
+            let c = &self.cells[i as usize];
+            let x = if self.every == 1 {
+                look_at(&[part(c.offset, c.size as usize)])
+            } else {
+                let mut parts: [&[u8]; 8] = [&[]; 8];
+                let mut count = 0;
+                for (at, size) in self.samples(i) {
+                    parts[count] = part(at, size);
+                    count += 1;
+                }
+                look_at(&parts[..count])
+            };
+            c.see(x);
+        }
+    }
+    /// Bytes of text.
+    pub fn text(&self) -> u64 {
+        self.cells.iter().filter(|c| c.look().is_text()).map(|c| u64::from(c.size)).sum()
+    }
+    /// The samples of all text for counting words: `every`-th of them, as offset in the group, size and look.
+    pub fn text_samples(&self, every: usize) -> Vec<(usize, usize, Impression)> {
+        let of_cell = |c: &Cell| {
+            let (offset, size, x) = (c.offset as usize, c.size as usize, c.seen());
+            (0..size).step_by(Self::SAMPLE).map(move |at| (offset + at, Self::SAMPLE.min(size - at), x))
+        };
+        self.cells.iter().filter(|c| c.look().is_text()).flat_map(of_cell).step_by(every).collect()
+    }
+}
+
+/// What a sample of binary data shrinks to in the different ways.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Trial {
+    pub raw: u64,
+    pub sorted: u64,
+    pub matched: u64,
+    /// As numbers; equal to raw when that was not tried.
+    pub predicted: u64,
+    /// Not worth packing in any way.
+    pub hopeless: bool,
+}
+impl Trial {
+    pub fn best(&self) -> u64 {
+        self.sorted.min(self.matched).min(self.predicted)
+    }
+    /// LZ gains more from the full window than sorting does from full blocks, so it wins near-ties. Next to machine code it
+    /// always does: programs are full of tables that repeat each other in ways a sample does not show.
+    pub fn verdict(&self, next_to_code: bool) -> Lane {
+        if self.predicted * 100 < self.sorted.min(self.matched) * 98 {
+            Lane::Samples
+        } else if !next_to_code && self.sorted * 100 < self.matched * 97 {
+            Lane::Table
+        } else {
+            Lane::Code
+        }
+    }
+}
+/// Sorting needs a good part of a hundred kilobytes to show what it can do; pictures and sound are known sooner.
+pub const TRIAL: usize = 128 * 1024;
+pub const SHAPE_TRIAL: usize = 40 * 1024;
+
+#[derive(Default)]
+pub struct TrialSpace {
+    sort: bwt::Workspace,
+    runs: runs::Workspace,
+    lz: lz::Workspace,
+    samples: samples::Workspace,
+    quick: quick::Workspace,
+    sample: Buffer<u8>,
+    sorted: Buffer<u8>,
+    out: Buffer<u8>,
+}
+impl TrialSpace {
+    fn take_sample(&mut self, d: &[u8]) {
+        self.sample.resize(d.len() + SLACK);
+        self.sample[..d.len()].copy_from_slice(d);
+        self.sample[d.len()..].fill(0);
+    }
+}
+const fn or(coded: usize, size: usize) -> usize {
+    if coded == 0 || coded > size { size } else { coded }
+}
+
+// Single ways, for those who are in a hurry. How many bytes the data takes then, at most as many as there are.
+
+/// Sorted.
+pub fn try_sorting(data: &[u8], ws: &mut TrialSpace) -> u64 {
+    let n = data.len();
+    ws.take_sample(data);
+    ws.sorted.resize(n + SLACK);
+    ws.out.resize(runs::bound(n) + SLACK);
+    let mut start = [0];
+    unsafe {
+        bwt::forward(ws.sample.ptr(), n, ws.sorted.mut_ptr(), &mut start, &mut ws.sort);
+        or(runs::encode(ws.sorted.ptr(), n, ws.out.mut_ptr(), &mut ws.runs), n) as u64
+    }
+}
+/// As numbers.
+pub fn try_numbers(data: &[u8], shape: &samples::Shape, ws: &mut TrialSpace) -> u64 {
+    // rows of pictures need some rows to learn from
+    let frame = usize::from(shape.width) * usize::from(shape.channels);
+    let most = data.len().min((12 * shape.row as usize * frame).clamp(SHAPE_TRIAL, 4 * SHAPE_TRIAL));
+    let from = (data.len() - most) / 2 / frame * frame;
+    ws.out.resize(samples::bound(most) + SLACK);
+    let coded = unsafe { samples::encode(data.as_ptr().add(from), most, shape, ws.out.mut_ptr(), &mut ws.samples) };
+    if coded != 0 { coded as u64 * data.len() as u64 / most as u64 } else { data.len() as u64 }
+}
+/// With the quick search for matches; for data that is `packed` already the quick codec shows whether anything can be
+/// gained.
+pub fn try_matches(data: &[u8], packed: bool, ws: &mut TrialSpace) -> u64 {
+    let n = data.len();
+    ws.take_sample(data);
+    ws.out.resize(lz::bound(n).max(quick::bound(n)) + SLACK);
+    let (sample, out) = (ws.sample.ptr(), ws.out.mut_ptr());
+    let coded = unsafe {
+        if packed {
+            quick::encode(sample, n, out, &mut ws.quick)
+        } else {
+            lz::encode(sample, 0, n, &[], lz::Effort::Quick, out, &mut ws.lz)
+        }
+    };
+    or(coded, n) as u64
+}
+
+/// Tries `most` bytes from the middle of `data`. `shape` is none unless the data looks like numbers. `effort`: with which LZ
+/// will work if it is chosen.
+pub fn try_middle(
+    data: &[u8], most: usize, shape: Option<&samples::Shape>, effort: lz::Effort, ws: &mut TrialSpace,
+) -> Trial {
+    let size = data.len().min(most);
+    let middle = &data[(data.len() - size) / 2..][..size];
+    let n = size as u64;
+    let mut t = Trial { raw: n, sorted: try_sorting(middle, ws), matched: n, predicted: n, hopeless: false };
+    ws.out.resize(lz::bound(size) + SLACK);
+    let coded =
+        unsafe { lz::encode(ws.sample.ptr(), 0, size, &[], lz::Effort::Fast, ws.out.mut_ptr(), &mut ws.lz) } as u64;
+    // the trial searches the fast way, which leaves some percent behind
+    if coded != 0 {
+        t.matched = (coded * if effort == lz::Effort::Normal { 90 } else { 88 } / 100).min(n);
+    }
+    if let Some(shape) = shape {
+        t.predicted = try_numbers(data, shape, ws) * n / data.len() as u64;
+    }
+    t.hopeless = t.sorted.min(if coded != 0 { coded } else { n }).min(t.predicted) * 100 > n * 98;
+    t
+}

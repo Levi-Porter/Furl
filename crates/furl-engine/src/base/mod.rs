@@ -1,6 +1,7 @@
 //! Small shared vocabulary: unaligned loads, bit helpers, aligned scratch buffers. The modules below it hold what
 //! has to do with memory, threads and processors.
 pub mod agenda;
+pub mod aside;
 pub mod bytes;
 pub mod disk;
 pub mod hash;
@@ -10,6 +11,7 @@ pub mod pool;
 pub mod topology;
 pub mod trace;
 
+use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
@@ -254,6 +256,28 @@ impl<'a, T> Apart<'a, T> {
     pub unsafe fn part(&self, begin: usize, size: usize) -> &'a mut [T] {
         assert!(begin <= self.size && size <= self.size - begin);
         core::slice::from_raw_parts_mut(self.data.add(begin), size)
+    }
+}
+
+/// Something that goes from thread to thread at times that they know by other means, like a counter that has come down to
+/// zero.
+#[derive(Default)]
+pub struct Handed<T>(UnsafeCell<T>);
+unsafe impl<T: Send> Sync for Handed<T> {}
+impl<T> Handed<T> {
+    pub const fn new(x: T) -> Self {
+        Self(UnsafeCell::new(x))
+    }
+    /// # Safety
+    /// Nobody else uses it at the same time.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn get(&self) -> &mut T {
+        &mut *self.0.get()
+    }
+    /// # Safety
+    /// Others may look at it as well, but nobody changes it at the same time.
+    pub unsafe fn see(&self) -> &T {
+        &*self.0.get()
     }
 }
 

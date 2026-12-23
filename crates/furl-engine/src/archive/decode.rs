@@ -1,0 +1,965 @@
+//! How a group is restored.
+use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::group::Job;
+use super::index::*;
+use crate::base::agenda::{Agenda, Team};
+use crate::base::bytes::ByteReader;
+use crate::base::hash::hash_leaf;
+use crate::base::memory::{Lease, Stock};
+use crate::base::per_thread::PerThread;
+use crate::base::pool::{Priority, attempt, lock};
+use crate::base::{Buffer, Fault, Handed, Res, SLACK, trace};
+use crate::codec::text::words::Dictionary;
+use crate::codec::text::{lzp, wide};
+use crate::codec::{bwt, exe, lz, quick, runs, samples};
+
+/// A part of a group that somebody wants.
+#[derive(Clone, Copy, Debug)]
+pub struct Stretch {
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Where a group comes from and where it goes.
+#[derive(Clone, Copy)]
+pub struct Ends<'a> {
+    /// Memory for the whole group plus `SLACK`. Called by worker threads, for the first time when a good part of the work is
+    /// done, and always has the same result.
+    pub raw: &'a (dyn Fn() -> Res<*mut u8> + Sync),
+    /// Reads the bytes of a block, with `SLACK` readable bytes past their end.
+    pub payload: &'a (dyn Fn(usize) -> Res<Buffer<u8>> + Sync),
+    /// Told by worker threads as stretches (offset, size) are completed.
+    pub ready: &'a (dyn Fn(u64, u64) -> Res + Sync),
+}
+
+/// Restores the parts of the group that lie in `wanted` (sorted, disjoint stretches; empty = everything). `chained`: whether
+/// LZ blocks probably need earlier ones, a guess that only decides on the order of work.
+pub fn decode_group(group: &Group, wanted: &[Stretch], ends: Ends, job: Job, chained: bool) -> Res {
+    let _span = trace::span("(decode)");
+    let mut d = Decoder {
+        group,
+        ends,
+        job,
+        live: LiveMap::new(&group.repeats, group.raw_size),
+        wanted: Ranges::default(),
+        everything: wanted.is_empty(),
+        words: OnceLock::new(),
+        samples_space: Stock::new(),
+        sort_space: Stock::new(),
+    };
+    for s in wanted {
+        d.wanted.add(s.offset, s.size);
+    }
+    // Copies may build on each other, but always on something earlier: going backwards finds all of them.
+    let mut copies = Vec::new();
+    for c in group.repeats.iter().rev() {
+        if c.is_hole() || (!d.everything && !d.wanted.touches(c.to, c.size)) {
+            continue;
+        }
+        copies.push(*c);
+        if !d.everything {
+            d.wanted.add(c.from, c.size);
+        }
+    }
+    copies.reverse();
+    d.restore_blocks(chained)?;
+    d.fill_holes(&copies)?;
+    d.make_copies(&copies)
+}
+
+/// Disjoint stretches of the group. There can be as many as there are copies, each of which adds one.
+#[derive(Default)]
+struct Ranges(BTreeMap<u64, u64>); // beginnings and ends
+impl Ranges {
+    fn add(&mut self, mut offset: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let mut end = offset + size;
+        // all that begin before the end and end behind the beginning, from the last one on
+        while let Some((&a, &b)) = self.0.range(..=end).next_back() {
+            if b < offset {
+                break;
+            }
+            offset = offset.min(a);
+            end = end.max(b);
+            self.0.remove(&a);
+        }
+        self.0.insert(offset, end);
+    }
+    fn touches(&self, offset: u64, size: u64) -> bool {
+        // the last one that begins before the end
+        size != 0 && self.0.range(..offset + size).next_back().is_some_and(|(_, &end)| end > offset)
+    }
+    /// Calls f(offset, size) for everything in [offset, offset + size) that belongs to a stretch.
+    fn each(&self, offset: u64, size: u64, mut f: impl FnMut(u64, u64)) {
+        let first = self.0.range(..=offset).next_back().map_or(offset, |(&a, _)| a);
+        for (&a, &b) in self.0.range(first..offset + size) {
+            let (a, b) = (a.max(offset), b.min(offset + size));
+            if a < b {
+                f(a, b - a);
+            }
+        }
+    }
+}
+
+/// What a thread needs for the different kinds of blocks.
+#[derive(Default)]
+struct Space {
+    lz: lz::Workspace,
+    copies: Vec<lz::Sequence>,
+    quick: quick::Workspace,
+    runs: runs::Workspace,
+    repeats: lzp::Workspace,
+    filter: exe::Decoder,
+    tokens: Buffer<u8>,
+    plain: Buffer<u8>,
+    room: Room,
+}
+/// For a piece: text without its words, code, and the piece itself when it does not lie in the group in one piece.
+#[derive(Default)]
+struct Room {
+    narrow: Buffer<u8>,
+    code: Buffer<u8>,
+    aside: Buffer<u8>,
+}
+thread_local!(static SPACE: PerThread<Space> = const { PerThread::new() });
+
+struct Decoder<'a> {
+    group: &'a Group,
+    ends: Ends<'a>,
+    job: Job<'a>,
+    live: LiveMap,
+    wanted: Ranges,
+    everything: bool,
+    words: OnceLock<Res<Dictionary>>,
+    samples_space: Stock<samples::Workspace>,
+    sort_space: Stock<bwt::Workspace>,
+}
+fn good(b: bool) -> Res {
+    if b { Ok(()) } else { Err(Fault::Damaged) }
+}
+impl Decoder<'_> {
+    /// Whether so many threads work at the same time that the caches they share are too small for all.
+    fn crowded(&self) -> bool {
+        self.job.pool.size() > 4
+    }
+    fn needed(&self, p: &Piece) -> bool {
+        let mut any = self.everything;
+        if !any {
+            self.live.each(p.offset, p.size.into(), |at, n| any = any || self.wanted.touches(at, n));
+        }
+        any
+    }
+    fn needs(&self, b: &Block) -> bool {
+        b.pieces.iter().any(|p| self.needed(p))
+    }
+    /// The payload of a block, readable `SLACK` bytes past its end.
+    fn checked(&self, block: usize) -> Res<Buffer<u8>> {
+        self.job.check()?;
+        let p = (self.ends.payload)(block)?;
+        good(hash_leaf(&p, 0) as u32 == self.group.blocks[block].check)?;
+        Ok(p)
+    }
+    /// The words of the group, read when somebody needs them. Empty if there is no dictionary.
+    fn dictionary(&self) -> Res<&Dictionary> {
+        // The operating system's exception for a failing disk would pass by without unwinding, and all others who need the
+        // words would wait for ever: `attempt` turns it into a fault in here.
+        let words = self.words.get_or_init(|| {
+            attempt(|| {
+                let Some(block) = self.group.blocks.iter().position(|b| b.codec == Codec::Dictionary) else {
+                    return Ok(Dictionary::default());
+                };
+                let _span = trace::span("dictionary");
+                let packed = self.checked(block)?;
+                let plain = unpack_small(&packed).ok_or(Fault::Damaged)?;
+                Dictionary::parse(&plain).ok_or(Fault::Damaged)
+            })
+        });
+        words.as_ref().map_err(Clone::clone)
+    }
+    /// Lets write(to) produce the bytes of a piece, in place where possible, and reports them. `write` stays inside its slice.
+    fn restore(&self, p: &Piece, aside: &mut Buffer<u8>, write: impl FnOnce(&mut [u8]) -> Res) -> Res {
+        let raw = (self.ends.raw)()?;
+        let size = p.size as usize;
+        // every byte of the group belongs to one piece
+        let there = |at: u64, n: u64| unsafe { core::slice::from_raw_parts_mut(raw.add(at as usize), n as usize) };
+        if let Some(at) = self.live.in_one_piece(p.offset, p.size.into()) {
+            write(there(at, p.size.into()))?;
+        } else {
+            aside.resize(size);
+            write(aside)?;
+            let mut from = &aside[..];
+            self.live.each(p.offset, p.size.into(), |at, n| {
+                there(at, n).copy_from_slice(from.split_off(..n as usize).unwrap());
+            });
+        }
+        self.job.done(p.size.into());
+        let mut r = Ok(());
+        self.live.each(p.offset, p.size.into(), |at, n| {
+            if r.is_ok() {
+                r = (self.ends.ready)(at, n);
+            }
+        });
+        r
+    }
+
+    // ---- sorted blocks
+
+    fn restore_sorted(&self, p: &Piece, data: &[u8]) -> Res {
+        PerThread::with(&SPACE, |space| {
+            let _span = trace::span("restore text");
+            let mut data = data;
+            if p.transform & REPEATS != 0 {
+                let text = if p.transform & NARROW != 0 { p.narrow } else { p.size } as usize;
+                let room = if p.transform & WORDS != 0 { Dictionary::bound(text) } else { text };
+                let tokens = &mut space.tokens;
+                tokens.resize(room + SLACK);
+                let (from, to) = (data.as_ptr(), tokens.mut_ptr());
+                let n = unsafe { lzp::decode(from, data.len(), to, room, &mut space.repeats) };
+                data = &tokens[..n.ok_or(Fault::Damaged)?];
+            }
+            let Room { aside, narrow, .. } = &mut space.room;
+            self.restore(p, aside, |to| {
+                if p.transform & REVERSED == 0 {
+                    return self.restore_text(p, data, to, narrow);
+                }
+                good(data.len() == to.len())?;
+                for (to, from) in to.iter_mut().zip(data.iter().rev()) {
+                    *to = *from;
+                }
+                Ok(())
+            })
+        })
+    }
+    /// The last steps for a piece of text: from words without repeats to what it was.
+    fn restore_text(&self, p: &Piece, data: &[u8], to: &mut [u8], narrow: &mut Buffer<u8>) -> Res {
+        let put_words = |data: &[u8], to: &mut [u8]| {
+            let words = self.dictionary()?;
+            good(!words.is_empty() && unsafe { words.decode(data, to.as_mut_ptr(), to.len()) })
+        };
+        if p.transform & NARROW == 0 {
+            if p.transform & WORDS != 0 {
+                return put_words(data, to);
+            }
+            good(data.len() == to.len())?;
+            to.copy_from_slice(data);
+            return Ok(());
+        }
+        let mut data = data;
+        if p.transform & WORDS != 0 {
+            narrow.resize(p.narrow as usize);
+            put_words(data, narrow)?;
+            data = narrow;
+        }
+        good(data.len() == p.narrow as usize && wide::widen(data, to))
+    }
+
+    fn open_sorted(&self, index: usize) -> Res<SortedBlock<'_>> {
+        let block = &self.group.blocks[index];
+        let payload = self.checked(index)?;
+        let mut r = ByteReader::new(&payload);
+        let total = r.left();
+        let n = r.number_up_to(bwt::MAX_BLOCK as u64) as usize;
+        let lanes = r.number_up_to(bwt::MAX_LANES as u64) as usize;
+        good(r.ok() && n != 0 && n as u64 == block.content() && lanes != 0)?;
+        let starts = r.bytes(4 * lanes as u64).as_chunks().0.iter().map(|x| u32::from_le_bytes(*x)).collect();
+        let parts = r.number_up_to(1024.min(n as u64)) as usize;
+        good(r.ok() && parts != 0)?;
+        let border = |part: usize| n * part / parts;
+        let mut coded = Vec::with_capacity(parts);
+        for k in 0..parts {
+            let symbols = border(k)..border(k + 1);
+            let size = r.number_up_to(total as u64) as usize;
+            let plain = size == 0;
+            coded.push(Coded { size: if plain { symbols.len() } else { size }, at: 0, plain, symbols });
+        }
+        for part in &mut coded {
+            part.at = total - r.left();
+            r.bytes(part.size as u64);
+        }
+        good(r.ok() && r.at_end())?;
+        let mut sorted = Buffer::with_size(n);
+        sorted.clear_slack();
+        Ok(SortedBlock {
+            block,
+            payload: Handed::new(payload),
+            n,
+            starts,
+            coded,
+            sorted: Handed::new(sorted),
+            text: Handed::default(),
+            parts_left: AtomicUsize::new(parts),
+            pieces_left: AtomicUsize::new(block.pieces.len()),
+        })
+    }
+
+    // ---- pictures and sound
+
+    fn restore_samples(&self, index: usize) -> Res {
+        let data = self.checked(index)?;
+        let mut r = ByteReader::new(&data);
+        let kind = r.byte();
+        let s = samples::Shape {
+            width: 1 + (kind & 1),
+            big: kind & 2 != 0,
+            negative: kind & 4 != 0,
+            channels: 1 + (kind >> 3),
+            row: r.number_up_to(samples::MAX_ROW.into()) as u32,
+            skip: r.number_up_to(63) as u32,
+        };
+        good(r.ok() && s.valid())?;
+        let body = r.rest();
+        let _span = trace::span("samples");
+        let mut space = self.samples_space.take();
+        PerThread::with(&SPACE, |own| {
+            self.restore(&self.group.blocks[index].pieces[0], &mut own.room.aside, |to| {
+                let (from, n) = (body.as_ptr(), body.len());
+                good(unsafe { samples::decode(from, n, to.as_mut_ptr(), to.len(), &s, &mut space) })
+            })
+        })
+    }
+
+    fn restore_stored(&self, index: usize) -> Res {
+        let data = self.checked(index)?;
+        let mut rest = &data[..];
+        PerThread::with(&SPACE, |space| {
+            for p in &self.group.blocks[index].pieces {
+                let from = rest.split_off(..p.size as usize).ok_or(Fault::Damaged)?;
+                if self.needed(p) {
+                    self.restore(p, &mut space.room.aside, |to| {
+                        to.copy_from_slice(from);
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Everything in such a block is there at once, and nothing else has to wait for it.
+    fn restore_quick(&self, index: usize) -> Res {
+        let data = self.checked(index)?;
+        let b = &self.group.blocks[index];
+        let content = b.content() as usize;
+        let mut r = ByteReader::new(&data);
+        let size = r.number_up_to(data.len() as u64) as usize;
+        let body = r.bytes(if size != 0 { size } else { content } as u64);
+        let sides: Vec<&[u8]> =
+            b.pieces.iter().map(|p| if p.transform & CODE != 0 { r.sized() } else { &[][..] }).collect();
+        good(r.ok() && r.at_end())?;
+        PerThread::with(&SPACE, |space| {
+            let Space { quick: own, plain, room, filter, .. } = space;
+            let mut decode = |to: *mut u8| {
+                let _span = trace::span("quick");
+                good(unsafe { quick::decode(body.as_ptr(), size, to, content, own) })
+            };
+            if size != 0 && b.pieces.len() == 1 && b.pieces[0].transform == 0 {
+                return self.restore(&b.pieces[0], &mut room.aside, |to| decode(to.as_mut_ptr()));
+            }
+            let mut from = body;
+            if size != 0 {
+                plain.resize(content);
+                decode(plain.mut_ptr())?;
+                plain.clear_slack();
+                from = plain;
+            }
+            for (p, side) in b.pieces.iter().zip(sides) {
+                let main = from.split_off(..p.coded as usize).ok_or(Fault::Damaged)?;
+                if self.needed(p) {
+                    self.restore_matched(p, main, side, room, filter)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn restore_matched(&self, p: &Piece, main: &[u8], side: &[u8], room: &mut Room, filter: &mut exe::Decoder) -> Res {
+        let _span = trace::span("restore code");
+        let Room { aside, code, narrow } = room;
+        self.restore(p, aside, |to| {
+            if p.transform & CODE == 0 {
+                return self.restore_text(p, main, to, narrow);
+            }
+            // it may write a little past the end, which can belong to a neighbour
+            code.resize(to.len());
+            good(unsafe { filter.decode(main, side, code.mut_ptr(), to.len()) })?;
+            to.copy_from_slice(code);
+            Ok(())
+        })
+    }
+    fn restore_here(&self, p: &Piece, main: &[u8], side: &[u8]) -> Res {
+        PerThread::with(&SPACE, |space| self.restore_matched(p, main, side, &mut space.room, &mut space.filter))
+    }
+    fn restore_alone(&self, index: usize) -> Res {
+        match self.group.blocks[index].codec {
+            Codec::Samples => self.restore_samples(index),
+            Codec::Quick => self.restore_quick(index),
+            _ => self.restore_stored(index),
+        }
+    }
+
+    // ---- copies
+
+    /// Copies whose sources hold results of other copies have to wait for those. `copies` are sorted by target.
+    fn make_copies(&self, copies: &[Repeat]) -> Res {
+        let mut rounds: Vec<Vec<usize>> = Vec::new();
+        let mut round = vec![0; copies.len()];
+        for (i, c) in copies.iter().enumerate() {
+            let made = &copies[..i];
+            let first = made.partition_point(|x| x.to + x.size <= c.from);
+            let of = |k: usize| round[k] + 1;
+            let last = made[first..].iter().take_while(|x| x.to < c.from + c.size).count() + first;
+            round[i] = (first..last).map(of).max().unwrap_or(0);
+            if rounds.len() <= round[i] {
+                rounds.resize_with(round[i] + 1, Vec::new);
+            }
+            rounds[round[i]].push(i);
+        }
+        for list in rounds {
+            // tasks of about the same number of bytes, small ones, because finishing a stretch of a file means more work
+            const TASK: u64 = 32 << 10;
+            let (mut borders, mut bytes) = (vec![0], 0);
+            for (k, &i) in list.iter().enumerate() {
+                bytes += copies[i].size;
+                if bytes >= TASK || k + 1 == list.len() {
+                    borders.push(k + 1);
+                    bytes = 0;
+                }
+            }
+            self.job.pool.each(borders.len() - 1, Priority::Normal, |t| {
+                self.job.check()?;
+                let _span = trace::span("copies");
+                let raw = (self.ends.raw)()?;
+                for &i in &list[borders[t]..borders[t + 1]] {
+                    let c = &copies[i];
+                    // every source ends before its target begins
+                    let (from, to) = unsafe { (raw.add(c.from as usize), raw.add(c.to as usize)) };
+                    unsafe { core::ptr::copy_nonoverlapping(from, to, c.size as usize) };
+                    self.job.done(c.size);
+                    (self.ends.ready)(c.to, c.size)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+    /// Holes were zeros when the repeats were found, so a copy can begin or end in one. Nobody else looks at them.
+    fn fill_holes(&self, copies: &[Repeat]) -> Res {
+        if !self.group.repeats.iter().any(Repeat::is_hole) {
+            return Ok(());
+        }
+        let mut sources = Ranges::default();
+        for c in copies {
+            sources.add(c.from, c.size);
+        }
+        let mut raw = None;
+        for c in self.group.repeats.iter().filter(|c| c.is_hole()) {
+            let mut r = Ok(());
+            sources.each(c.to, c.size, |at, n| {
+                let raw = match raw {
+                    Some(raw) => raw,
+                    None => match (self.ends.raw)() {
+                        Ok(there) => *raw.insert(there),
+                        Err(e) => return r = Err(e),
+                    },
+                };
+                unsafe { core::ptr::write_bytes(raw.add(at as usize), 0, n as usize) };
+            });
+            r?;
+        }
+        Ok(())
+    }
+
+    // ---- everything together
+
+    fn restore_blocks(&self, chained: bool) -> Res {
+        let blocks = &self.group.blocks;
+        // Large blocks have several parts, which are tasks of their own. Any others are read by the thread that decodes them,
+        // so that few are in memory at a time.
+        let is_large = |b: &Block| b.content() > 3 << 20;
+        let sorted: Vec<(usize, OnceLock<SortedBlock>)> = (0..blocks.len())
+            .filter(|&i| blocks[i].codec == Codec::Sorted && self.needs(&blocks[i]))
+            .map(|i| (i, OnceLock::new()))
+            .collect();
+        self.job.pool.each(sorted.len(), Priority::Urgent, |i| {
+            let (index, slot) = &sorted[i];
+            if is_large(&blocks[*index]) {
+                let _ = slot.set(self.open_sorted(*index)?);
+            }
+            Ok(())
+        })?;
+        let code = LzLane::new(self, Lane::Code)?;
+        let text = LzLane::new(self, Lane::Text)?;
+
+        // The longest tasks come first. How long they take depends mostly on the size they are coded in, and when a sorted
+        // block has been read, half of the work on it is still to be done. LZ blocks may need the ones before them. If that
+        // is likely, they come before all others and in their order: what follows them has to be done one by one, and so it
+        // can go on while the rest of the list is worked on.
+        #[derive(Clone, Copy)]
+        enum Task {
+            Words,
+            Sorted(usize),
+            Part(usize, usize),
+            Code(usize),
+            Text(usize),
+            Other(usize),
+        }
+        let mut tasks: Vec<(u64, Task)> = Vec::new();
+        if blocks.iter().flat_map(|b| &b.pieces).any(|p| p.transform & WORDS != 0 && self.needed(p)) {
+            tasks.push((u64::MAX, Task::Words)); // others will wait for it
+        }
+        for (i, (index, slot)) in sorted.iter().enumerate() {
+            match slot.get() {
+                None => tasks.push((u64::from(blocks[*index].size) * 2, Task::Sorted(i))),
+                Some(x) => tasks.extend(x.coded.iter().enumerate().map(|(k, c)| (c.size as u64 * 2, Task::Part(i, k)))),
+            }
+        }
+        let cost_of = |b: &Block| {
+            let size = u64::from(b.size);
+            (if b.codec == Codec::Stored { size / 32 } else { size }) + b.content() / 64
+        };
+        for k in 0..code.order.len() {
+            tasks.push((if chained { u64::MAX } else { cost_of(code.block(k)) }, Task::Code(k)));
+        }
+        tasks.extend((0..text.order.len()).map(|k| (u64::MAX, Task::Text(k)))); // only made in chains
+        let mut samples_blocks = 0;
+        for (i, b) in blocks.iter().enumerate() {
+            if matches!(b.codec, Codec::Stored | Codec::Samples | Codec::Quick) && self.needs(b) {
+                samples_blocks += usize::from(b.codec == Codec::Samples);
+                tasks.push((cost_of(b), Task::Other(i)));
+            }
+        }
+        tasks.sort_by_key(|t| core::cmp::Reverse(t.0));
+        self.samples_space.expect(samples_blocks);
+        self.sort_space.expect(sorted.len());
+
+        let agenda = Agenda::new(self.job.pool);
+        let threads = 1 + self.group.raw_size as usize / (16 << 10);
+        agenda.run(tasks.len(), threads, |i| match tasks[i].1 {
+            Task::Words => self.dictionary().map(|_| ()),
+            Task::Sorted(i) => {
+                let (index, slot) = &sorted[i];
+                let opened = self.open_sorted(*index)?;
+                let x = slot.get_or_init(|| opened);
+                (0..x.coded.len()).try_for_each(|part| self.decode_part(x, part, &agenda))
+            }
+            Task::Part(i, part) => self.decode_part(sorted[i].1.get().unwrap(), part, &agenda),
+            Task::Code(k) => code.decode(k, &agenda),
+            Task::Text(k) => text.decode(k, &agenda),
+            Task::Other(i) => self.restore_alone(i),
+        })
+    }
+    /// From the archive back to the sorted text. The last part is followed by the unsorting.
+    fn decode_part<'t>(&'t self, x: &'t SortedBlock<'t>, part: usize, agenda: &Agenda<'t>) -> Res {
+        self.job.check()?;
+        {
+            let _span = trace::span("runs");
+            let c = &x.coded[part];
+            // the payload stays until all parts are done, and every part has its own symbols
+            let (from, to) = unsafe {
+                (&x.payload.see()[c.at..c.at + c.size], x.sorted.see().ptr().cast_mut().add(c.symbols.start))
+            };
+            let n = c.symbols.len();
+            if c.plain {
+                unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), to, n) };
+            } else {
+                PerThread::with(&SPACE, |space| {
+                    good(unsafe { runs::decode(from.as_ptr(), from.len(), to, n, &mut space.runs) })
+                })?;
+            }
+        }
+        if x.parts_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            unsafe { x.payload.get() }.release();
+            agenda.add_team(Arc::new(Unsorting { d: self, x, job: Handed::new(None) }));
+        }
+        Ok(())
+    }
+}
+
+struct Coded {
+    /// In the payload.
+    at: usize,
+    size: usize,
+    /// Stored as they are.
+    plain: bool,
+    symbols: Range<usize>,
+}
+struct SortedBlock<'a> {
+    block: &'a Block,
+    payload: Handed<Buffer<u8>>,
+    n: usize,
+    starts: Vec<u32>,
+    coded: Vec<Coded>,
+    sorted: Handed<Buffer<u8>>,
+    text: Handed<Buffer<u8>>,
+    parts_left: AtomicUsize,
+    pieces_left: AtomicUsize,
+}
+
+/// Undoes the block sort of a block, then hands its pieces on. Threads that share a cache do it together: the table then
+/// stays in that cache, which is several times faster than a block for every thread.
+struct Unsorting<'a> {
+    d: &'a Decoder<'a>,
+    x: &'a SortedBlock<'a>,
+    /// Made in the beginning, taken away in the end.
+    job: Handed<Option<Undoing<'a>>>,
+}
+struct Undoing<'a> {
+    // In this order: the job uses the space.
+    job: bwt::InverseJob<'a>,
+    _space: Lease<'a, bwt::Workspace>,
+}
+impl<'a> Team<'a> for Unsorting<'a> {
+    fn memory(&self) -> usize {
+        bwt::InverseJob::memory(self.x.n, self.d.crowded())
+    }
+    fn begin(&self) -> Res {
+        self.d.job.check()?;
+        let (x, n) = (self.x, self.x.n);
+        let mut space = self.d.sort_space.take();
+        // nobody else has these before this returns
+        unsafe {
+            let text = x.text.get();
+            text.resize(n); // often what another block has just given back
+            text.clear_slack();
+            let ws = &mut *(&raw mut *space);
+            let job = bwt::InverseJob::new(x.sorted.get().ptr(), n, &x.starts, text.mut_ptr(), ws, self.d.crowded());
+            *self.job.get() = Some(Undoing { job, _space: space });
+        }
+        Ok(())
+    }
+    fn work(&self) -> Res {
+        let _span = trace::span("unsort");
+        if let Some(undoing) = unsafe { self.job.see() } {
+            undoing.job.work();
+        }
+        Ok(())
+    }
+    fn end(&self, agenda: &Agenda<'a>) -> Res {
+        let (d, x) = (self.d, self.x);
+        // the others are gone
+        if let Some(Undoing { job, _space }) = unsafe { self.job.get() }.take() {
+            good(job.finish())?;
+        }
+        unsafe { x.sorted.get() }.release();
+        let mut at = 0;
+        for p in &x.block.pieces {
+            let part = at..at + p.coded as usize;
+            at = part.end;
+            agenda.add(move |_| {
+                if d.needed(p) {
+                    // it stays until the last piece is done
+                    d.restore_sorted(p, &unsafe { x.text.see() }[part])?;
+                }
+                if x.pieces_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    unsafe { x.text.get() }.release();
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+}
+
+// ---- LZ blocks
+
+/// All LZ blocks of one lane; they form a stream of their own.
+struct LzLane<'a> {
+    d: &'a Decoder<'a>,
+    blocks: Vec<LzBlock<'a>>,
+    /// The blocks to decode.
+    order: Vec<usize>,
+    stream: Handed<Buffer<u8>>,
+    handing_on: Mutex<HandingOn>,
+}
+#[derive(Default)]
+struct HandingOn {
+    /// The first in `order` that has not been handed on.
+    next: usize,
+    busy: bool,
+}
+struct LzBlock<'a> {
+    /// Among the group's blocks.
+    index: usize,
+    block: &'a Block,
+    /// In the lane.
+    at: usize,
+    size: usize,
+    /// To be decoded.
+    take: bool,
+    done: OnceLock<Decoded>,
+}
+struct Decoded {
+    /// With the side streams.
+    payload: Handed<Buffer<u8>>,
+    /// Of every filtered piece, in the payload.
+    sides: Vec<Range<usize>>,
+    /// From before the block. Nothing is complete without them.
+    copies: Handed<Buffer<lz::Sequence>>,
+    open: bool,
+    /// Its pieces have been handed on already.
+    restored: bool,
+}
+impl<'a> LzLane<'a> {
+    /// Finds the blocks that are wanted and the ones they depend on.
+    fn new(d: &'a Decoder<'a>, which: Lane) -> Res<Self> {
+        let (mut blocks, mut total) = (Vec::new(), 0);
+        for (index, block) in d.group.blocks.iter().enumerate() {
+            if block.codec == Codec::Lz && block.lane == which {
+                let size = block.content() as usize;
+                blocks.push(LzBlock { index, block, at: total, size, take: d.needs(block), done: OnceLock::new() });
+                total += size;
+            }
+        }
+        let any = blocks.iter().any(|x| x.take);
+        let stream = Handed::new(Buffer::with_size(if any { total } else { 0 }));
+        let mut lane = Self { d, blocks, order: Vec::new(), stream, handing_on: Mutex::default() };
+        if any && !d.everything {
+            lane.follow_references()?;
+        }
+        lane.order = (0..lane.blocks.len()).filter(|&i| lane.blocks[i].take).collect();
+        Ok(lane)
+    }
+    fn block(&self, k: usize) -> &Block {
+        self.blocks[self.order[k]].block
+    }
+    /// Where a block goes. The blocks of a lane do not overlap.
+    fn place(&self, x: &LzBlock) -> *mut u8 {
+        unsafe { self.stream.see().ptr().cast_mut().add(x.at) }
+    }
+
+    /// To be called once for every block, by any thread. Puts the pieces that can be restored by then on the agenda.
+    fn decode(&'a self, k: usize, agenda: &Agenda<'a>) -> Res {
+        let x = &self.blocks[self.order[k]];
+        if x.done.get().is_some() {
+            return self.finish_ready(agenda);
+        }
+        let mut done = self.decode_one(x)?;
+        // Without copies from other blocks it is complete, and this thread has it in its cache. But others may be waiting for
+        // it, so its first piece comes last and the rest is for whoever has time.
+        done.restored = !done.open;
+        let done = x.done.get_or_init(|| done);
+        if done.open {
+            return self.finish_ready(agenda);
+        }
+        let mut mine = None;
+        let mut alone = true;
+        self.each_piece(x, done, |p, main, side| {
+            if mine.is_none() {
+                mine = Some((p, main, side));
+                return;
+            }
+            agenda.add(move |_| self.d.restore_here(p, main, side));
+            alone = false;
+        });
+        self.finish_ready(agenda)?;
+        if let Some((p, main, side)) = mine {
+            self.d.restore_here(p, main, side)?;
+        }
+        if alone {
+            unsafe { done.payload.get() }.release();
+        }
+        Ok(())
+    }
+    fn decode_one(&self, x: &LzBlock) -> Res<Decoded> {
+        let _span = trace::span("lz");
+        let payload = self.d.checked(x.index)?;
+        let mut r = ByteReader::new(&payload);
+        let size = r.number_up_to(payload.len() as u64) as usize;
+        let body = r.bytes(if size != 0 { size } else { x.size } as u64);
+        let mut sides = Vec::new();
+        for _ in x.block.pieces.iter().filter(|p| p.transform & CODE != 0) {
+            let side = r.sized();
+            let end = payload.len() - r.left();
+            sides.push(end - side.len()..end);
+        }
+        good(r.ok() && r.at_end())?;
+        let to = self.place(x);
+        let (mut open, mut copies) = (false, Buffer::new());
+        if size != 0 {
+            PerThread::with(&SPACE, |space| -> Res {
+                // One list per thread that keeps its size: growing lists for every block would mean big blocks of memory
+                // coming and going, for which all other threads have to wait.
+                let list = &mut space.copies;
+                list.clear();
+                list.reserve(x.size / 8);
+                let (from, before) = (body.as_ptr(), x.at as u64);
+                good(unsafe { lz::decode(from, size, to, x.size, before, list, &mut open, &mut space.lz) })?;
+                if open {
+                    copies = Buffer::copy_of(list);
+                }
+                Ok(())
+            })?;
+        } else {
+            unsafe { core::ptr::copy_nonoverlapping(body.as_ptr(), to, x.size) };
+        }
+        Ok(Decoded { payload: Handed::new(payload), sides, copies: Handed::new(copies), open, restored: false })
+    }
+    /// When only some blocks are wanted, their references lead to the others they depend on. Decodes all of them.
+    fn follow_references(&mut self) -> Res {
+        // blocks that can be referred to: some have nothing in the lane
+        let filled: Vec<usize> = (0..self.blocks.len()).filter(|&i| self.blocks[i].size != 0).collect();
+        let mut fresh: Vec<usize> = (0..self.blocks.len()).filter(|&i| self.blocks[i].take).collect();
+        while !fresh.is_empty() {
+            self.d.job.pool.each(fresh.len(), Priority::Normal, |k| {
+                let x = &self.blocks[fresh[k]];
+                let _ = x.done.set(self.decode_one(x)?);
+                Ok(())
+            })?;
+            let mut next = Vec::new();
+            for &i in &fresh {
+                let copies = match self.blocks[i].done.get_mut() {
+                    Some(done) if done.open => core::mem::take(unsafe { done.copies.get() }),
+                    _ => continue,
+                };
+                let (begin, mut pos) = (self.blocks[i].at, self.blocks[i].at);
+                for s in &copies[..] {
+                    pos += s.literals as usize;
+                    let (distance, length) = (s.distance as usize, s.length as usize);
+                    if length != 0 && pos - distance < begin {
+                        let from = pos - distance;
+                        let to = (from + length).min(begin);
+                        let first = filled.partition_point(|&k| self.blocks[k].at <= from) - 1;
+                        let last = filled.partition_point(|&k| self.blocks[k].at < to);
+                        for &k in &filled[first..last] {
+                            if !core::mem::replace(&mut self.blocks[k].take, true) {
+                                next.push(k);
+                            }
+                        }
+                    }
+                    pos += length;
+                }
+                *unsafe { self.blocks[i].done.get_mut().unwrap().copies.get() } = copies;
+            }
+            fresh = next;
+        }
+        Ok(())
+    }
+    /// Calls f(piece, its bytes, its side stream) for all pieces of a block that are wanted.
+    fn each_piece(&'a self, x: &'a LzBlock<'a>, done: &'a Decoded, mut f: impl FnMut(&'a Piece, &'a [u8], &'a [u8])) {
+        // Both stay until the last piece is done.
+        let mut main: &[u8] = unsafe { core::slice::from_raw_parts(self.place(x), x.size) };
+        let payload: &[u8] = unsafe { done.payload.see() };
+        let mut sides = done.sides.iter();
+        for p in &x.block.pieces {
+            let side = if p.transform & CODE != 0 { &payload[sides.next().unwrap().clone()] } else { &[] };
+            let part = main.split_off(..p.coded as usize).unwrap();
+            if self.d.needed(p) {
+                f(p, part, side);
+            }
+        }
+    }
+    /// Fills in what blocks have from other blocks and hands their pieces on, strictly in lane order, as far as blocks are
+    /// decoded. By one thread, whichever gets there: nearly every block needs the end of the one before it, so several
+    /// threads would only wait for each other.
+    fn finish_ready(&'a self, agenda: &Agenda<'a>) -> Res {
+        let mut s = lock(&self.handing_on);
+        if s.busy {
+            return Ok(());
+        }
+        s.busy = true;
+        while let Some(&i) = self.order.get(s.next) {
+            let x = &self.blocks[i];
+            let Some(done) = x.done.get() else { break };
+            drop(s);
+            // nobody but the thread that is busy here looks at these
+            let copies = unsafe { done.copies.get() };
+            if done.open {
+                let _span = trace::span("resolve");
+                unsafe { lz::resolve(self.place(x), x.size, copies) };
+            }
+            copies.release();
+            if !done.restored {
+                self.each_piece(x, done, |p, main, side| {
+                    agenda.add(move |_| self.d.restore_here(p, main, side));
+                });
+            }
+            s = lock(&self.handing_on);
+            s.next += 1;
+        }
+        s.busy = false;
+        Ok(())
+    }
+}
+
+/// The opposite of `pack_small()`.
+pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
+    let (&method, rest) = packed.split_first()?;
+    if method == 0 {
+        return Some(rest.to_vec());
+    }
+    let mut r = ByteReader::new(rest);
+    let n = r.number_up_to(if method == 1 { bwt::MAX_BLOCK } else { lz::MAX_BLOCK } as u64) as usize;
+    let start = if method == 1 { r.number_up_to(u32::MAX.into()) as u32 } else { 0 };
+    if !r.ok() || n == 0 {
+        return None;
+    }
+    // the coder may look a little past its input
+    let mut data = Buffer::copy_of(r.rest());
+    data.clear_slack();
+    let mut out = Buffer::<u8>::with_size(n);
+    let good = unsafe {
+        match method {
+            1 => {
+                let mut sorted = Buffer::<u8>::with_size(n);
+                runs::decode(data.ptr(), data.len(), sorted.mut_ptr(), n, &mut runs::Workspace::default()) && {
+                    sorted.clear_slack();
+                    bwt::inverse(sorted.ptr(), n, &[start], out.mut_ptr(), &mut bwt::Workspace::default())
+                }
+            }
+            2 => {
+                let (mut copies, mut open, mut ws) = (Vec::new(), false, lz::Workspace::default());
+                lz::decode(data.ptr(), data.len(), out.mut_ptr(), n, 0, &mut copies, &mut open, &mut ws)
+            }
+            _ => false,
+        }
+    };
+    good.then(|| out.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::group::pack_small;
+    use super::*;
+
+    #[test]
+    fn small_things_come_back() {
+        let text = b"what is written down twice is written down twice, and what is written down twice is packed";
+        let numbers: Vec<u8> = (0..20_000u32).flat_map(|i| (i * 3).to_le_bytes()).collect();
+        for data in [&b""[..], b"x", b"sixteen letters!", text, &text.repeat(50), &numbers, &[7; 5000]] {
+            let packed = pack_small(data);
+            assert!(packed.len() <= data.len() + 1);
+            assert_eq!(unpack_small(&packed).unwrap(), data);
+            for i in 0..packed.len().min(200) {
+                let mut broken = packed.clone();
+                broken[i] ^= 0x55;
+                let _ = unpack_small(&broken);
+                let _ = unpack_small(&packed[..i]);
+            }
+        }
+    }
+
+    #[test]
+    fn stretches_join() {
+        let mut r = Ranges::default();
+        for (offset, size) in [(10, 5), (30, 5), (15, 5), (50, 0), (28, 2), (100, 10), (90, 100)] {
+            r.add(offset, size);
+        }
+        let all = |a, b| {
+            let mut v = Vec::new();
+            r.each(a, b - a, |at, n| v.push((at, at + n)));
+            v
+        };
+        assert_eq!(all(0, 1000), [(10, 20), (28, 35), (90, 190)]);
+        assert_eq!(all(12, 29), [(12, 20), (28, 29)]);
+        assert_eq!(all(20, 28), []);
+        for (offset, size, touches) in [(0, 10, false), (0, 11, true), (20, 8, false), (19, 1, true), (34, 0, false)] {
+            assert_eq!(r.touches(offset, size), touches, "{offset} {size}");
+        }
+    }
+}

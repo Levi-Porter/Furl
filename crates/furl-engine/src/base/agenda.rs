@@ -8,21 +8,21 @@ use super::topology::{StayNear, cache_groups, cache_here};
 use super::{Fault, Res, Sent};
 
 /// Something that keeps a good part of a cache busy, and that several threads near it can do together.
-pub trait Team: Send + Sync {
+pub trait Team<'a>: Send + Sync {
     /// Bytes that it goes through at random.
     fn memory(&self) -> usize;
     /// One thread, before all others.
     fn begin(&self) -> Res;
     /// Any number of threads, each at any time; returns when there is nothing left to begin.
     fn work(&self) -> Res;
-    /// One thread, when all have returned.
-    fn end(&self) -> Res;
+    /// One thread, when all have returned. It may add what comes next.
+    fn end(&self, agenda: &Agenda<'a>) -> Res;
 }
-type Short<'a> = Box<dyn FnOnce() -> Res + Send + 'a>;
+type Short<'a> = Box<dyn FnOnce(&Agenda<'a>) -> Res + Send + 'a>;
 
 struct Running<'a> {
     id: usize,
-    team: Arc<dyn Team + 'a>,
+    team: Arc<dyn Team<'a> + 'a>,
     memory: usize,
     inside: u32,
     open: bool, // ready for others, and there is something left to begin
@@ -37,7 +37,7 @@ struct State<'a> {
     body: Option<Sent<*const (dyn Fn(usize) -> Res + Sync)>>,
     next: usize,
     count: usize,
-    teams: VecDeque<Arc<dyn Team + 'a>>,
+    teams: VecDeque<Arc<dyn Team<'a> + 'a>>,
     begun: usize, // so many teams, which gives each a number
     short: VecDeque<Short<'a>>,
     caches: Vec<Cache<'a>>,
@@ -114,11 +114,11 @@ impl<'a> Agenda<'a> {
     /// To be called by tasks. A team is begun by one thread as soon as there is room for it in a cache: more of
     /// them at a time would only make each other wait for the memory. Short tasks come next, they are the end of
     /// something and set memory free, and then the long ones. When nothing else is left, threads join the teams.
-    pub fn add_team(&self, team: Arc<dyn Team + 'a>) {
+    pub fn add_team(&self, team: Arc<dyn Team<'a> + 'a>) {
         lock(&self.state).teams.push_back(team);
         self.wake.notify_all();
     }
-    pub fn add(&self, short: impl FnOnce() -> Res + Send + 'a) {
+    pub fn add(&self, short: impl FnOnce(&Agenda<'a>) -> Res + Send + 'a) {
         lock(&self.state).short.push_back(Box::new(short));
         self.wake.notify_one();
     }
@@ -176,7 +176,7 @@ impl<'a> Agenda<'a> {
     }
 
     fn take_part<'s>(
-        &'s self, mut s: Guard<'s, 'a>, cache: usize, id: usize, team: Arc<dyn Team + 'a>,
+        &'s self, mut s: Guard<'s, 'a>, cache: usize, id: usize, team: Arc<dyn Team<'a> + 'a>,
     ) -> Guard<'s, 'a> {
         let place = |s: &State<'a>| s.caches[cache].teams.iter().position(|t| t.id == id).unwrap();
         let i = place(&s);
@@ -193,7 +193,7 @@ impl<'a> Agenda<'a> {
             return s;
         }
         if s.error.is_none() {
-            (s, _) = self.perform(s, || team.end());
+            (s, _) = self.perform(s, || team.end(self));
         }
         // Without the lock: it may have a lot of memory to give back. Nobody else has it any more, except for the
         // list.
@@ -223,7 +223,7 @@ impl<'a> Agenda<'a> {
                     continue;
                 }
                 if let Some(task) = s.short.pop_front() {
-                    (s, _) = self.perform(s, task);
+                    (s, _) = self.perform(s, || task(self));
                     continue;
                 }
                 if s.next < s.count {
@@ -261,7 +261,7 @@ mod tests {
         ended: &'a AtomicUsize,
         fail: bool,
     }
-    impl Team for Counting<'_> {
+    impl<'a> Team<'a> for Counting<'_> {
         fn memory(&self) -> usize {
             1 << 20
         }
@@ -277,7 +277,7 @@ mod tests {
             }
             Ok(())
         }
-        fn end(&self) -> Res {
+        fn end(&self, _: &Agenda<'a>) -> Res {
             assert_eq!(self.done.load(Ordering::Relaxed), 100);
             self.ended.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -295,7 +295,7 @@ mod tests {
             agenda
                 .run(10, usize::MAX, |_| {
                     agenda.add_team(team(false));
-                    agenda.add(|| {
+                    agenda.add(|_| {
                         short.fetch_add(1, Ordering::Relaxed);
                         Ok(())
                     });
