@@ -1,0 +1,34 @@
+name: CI
+
+# Builds everything with the Visual Studio compiler and runs the short tests. Releases are made by release.ps1 on the PC that has
+# the signing key, with Clang.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # pinned to the commit of its major tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build
+        shell: pwsh
+        run: python tools\mk.py msvc furl FurlApp codec_test bwt_test lz_test quick_test exe_test engine_test formats_test fuzz_test update_test
+
+      - name: Tests
+        shell: pwsh
+        run: |
+          foreach ($test in 'codec_test', 'bwt_test', 'lz_test', 'quick_test', 'exe_test', 'update_test', 'engine_test', 'formats_test', 'fuzz_test') {
+            Write-Host "== $test"
+            & "build\msvc\bin\$test.exe" --quick
+            if ($LASTEXITCODE) { exit 1 }
+          }

@@ -1,0 +1,38 @@
+#include <winver.h>
+#include "resource.h"
+#include "version.h"
+
+LANGUAGE 9, 1
+#pragma code_page(65001)
+
+IDI_APP      ICON "furl.ico"
+IDI_DOCUMENT ICON "furl-file.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    FURL_VERSION_NUMBERS
+PRODUCTVERSION FURL_VERSION_NUMBERS
+FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+FILEFLAGS      0
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "rockenrooster"
+            VALUE "FileDescription", "Furl"
+            VALUE "FileVersion", FURL_VERSION_TEXT
+            VALUE "InternalName", "FurlApp"
+            VALUE "LegalCopyright", "Copyright (c) 2026 rockenrooster, MIT License"
+            VALUE "OriginalFilename", "FurlApp.exe"
+            VALUE "ProductName", "Furl"
+            VALUE "ProductVersion", FURL_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

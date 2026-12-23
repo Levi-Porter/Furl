@@ -1,0 +1,52 @@
+{
+  "version": 8,
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Clang (MSVC ABI), release - fastest code, used for shipped builds",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_CXX_COMPILER_TARGET": "x86_64-pc-windows-msvc",
+        "CMAKE_LINKER_TYPE": "MSVC"
+      }
+    },
+    {
+      "name": "appdev",
+      "inherits": "release",
+      "displayName": "App on the real engine with its screenshot and self-test switches",
+      "binaryDir": "${sourceDir}/build/appdev",
+      "cacheVariables": { "FURL_DEV_TOOLS": "ON" }
+    },
+    {
+      "name": "trace",
+      "inherits": "release",
+      "displayName": "Release with stage tracing, for tuning",
+      "binaryDir": "${sourceDir}/build/trace",
+      "cacheVariables": { "FURL_TRACE": "ON" }
+    },
+    {
+      "name": "msvc",
+      "displayName": "Visual Studio compiler, release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/msvc",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_CXX_COMPILER": "cl" }
+    },
+    {
+      "name": "ui",
+      "inherits": "release",
+      "displayName": "App with a fake engine, for UI work",
+      "binaryDir": "${sourceDir}/build/ui",
+      "cacheVariables": { "FURL_MOCK_ENGINE": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "msvc", "configurePreset": "msvc" },
+    { "name": "trace", "configurePreset": "trace" },
+    { "name": "appdev", "configurePreset": "appdev" },
+    { "name": "ui", "configurePreset": "ui" }
+  ]
+}

@@ -1,0 +1,243 @@
+# Furl: app design
+
+To furl is to roll up a sail. The app is built around that one picture.
+
+## 1. The roll (signature element)
+
+An archive is drawn as a **roll**: a ribbon wound into a spiral, seen from the end, with a short flat tail.
+The ribbon is striped along its length by what is inside the archive (text, code, programs, pictures, sound,
+other), in proportion. So every archive has its own recognisable roll.
+
+Where it appears:
+
+| Place | Size | Behaviour |
+|---|---|---|
+| Job view | 220 px, less in a low window | Creating: a long flat ribbon is wound up from the right as progress rises. Extracting: it unrolls, and at the end the whole ribbon lies flat in the middle, every stripe on show. Testing: the roll stays wound, what has been read lights up along the ribbon. Failed: it stops and its colours fade. |
+| Archive header | 56 px | Still. The archive's fingerprint. Rotates a few degrees on open, once. |
+| Recent list, title bar | 20 to 28 px | Still, simplified to three turns. |
+| App icon | 16 to 256 px | Coral roll with a cream inner turn on a deep ink rounded square; the ribbon runs in from the right edge. `.furl` files get a sheet of paper with the same roll. |
+
+Drawing: Archimedean spiral, constant ribbon thickness, thin gap between turns, round tail end, a soft one-step
+darker shade on the underside of each turn. The light comes from above, so the shade sits along the lower edge
+everywhere, on the flat ribbon too. Flat colour, no bevels, no gloss, no drop shadow under the roll. Small rolls get
+a ribbon of whole pixels. A long flat part keeps a faint wave that travels with the ribbon; the roll pulls it straight.
+
+The stripes follow the order of the files in the archive, joined into at most 16 stretches in true proportion.
+
+Nothing else in the app competes with it: everything around it is quiet.
+
+## 2. Colour
+
+Tokens. Never use a raw colour in a widget.
+
+| Token | Dark | Light |
+|---|---|---|
+| `bg` (also the tint over Mica) | `#0F1216` | `#F6F4F1` |
+| `surface1` panels | `#161B21` | `#FFFFFF` |
+| `surface2` cards, hover | `#1F2730` | `#EFEBE6` |
+| `surface3` pressed, selected | `#2B3541` | `#E2DCD4` |
+| `line` | white 9 % | black 10 % |
+| `lineStrong` | white 20 % | black 24 % |
+| `text1` | `#F2F4F7` | `#1A1D21` |
+| `text2` | `#A9B4C0` | `#515963` |
+| `text3` (captions, disabled) | `#7E8A97` | `#747D88` |
+| `accent` | `#FF7A4D` | `#D2451A` |
+| `accentHover` | `#FF936D` | `#B93A13` |
+| `accentPressed` | `#E45F31` | `#9A2E0D` |
+| `onAccent` | `#1C0D06` | `#FFFFFF` |
+| `focus` ring | `#FFD2C1` | `#7A2408` |
+| `good` / `warn` / `bad` | `#4CC38A` / `#F5B83D` / `#FF6369` | `#18794E` / `#9A6700` / `#CD2B31` |
+| `danger` / `onDanger` (delete button) | `#D13A41` / `#FFFFFF` | `#CD2B31` / `#FFFFFF` |
+
+Content colours (stripes, type dots, composition bars), dark / light:
+text `#46C2AE` / `#178A78`, code `#62A3FF` / `#2368D1`, programs `#B394FF` / `#7447D6`,
+pictures `#F4BD54` / `#B47A06`, sound and video `#FF7C9C` / `#C9355B`, other `#8E9AA8` / `#6B7683`.
+In the light theme these are dark so that icons can be read on white; spread over a whole roll they look heavy.
+Large areas (rolls, ribbons, composition bars) therefore use a brighter step there: text `#24A491`, code `#3F82EB`,
+programs `#8D63E8`, pictures `#DFA021`, sound and video `#E4557B`, other `#8A96A3`.
+
+With a Windows contrast theme the tokens come from the system colours.
+
+Contrast: `text1` and `text2` at least 4.5:1 on every surface they sit on. Hover, pressed, selected and focused
+must each be obvious at a glance, in both themes, without relying on hue alone.
+
+## 3. Type, space, shape
+
+- Segoe UI Variable (Display for headings, Text for body, Small for captions); Segoe UI when missing. Numbers use
+  tabular figures everywhere they change or line up.
+- Sizes: 28 semibold (view title), 18 semibold, 14 (body), 13 (rows, buttons), 12 (captions). Job percentage: 56 light.
+- 4 px grid. Controls 32 px high (26 for a button inside a field, 28 for "Update" in the title bar), list rows 32 px (36
+  in New archive, which has a button in each), rows of settings 40 px, title bar 44 px. Page margin 24, gaps 8 / 12 / 16.
+- Corners: 6 on controls, 10 on cards. 1 px hairlines. Shadows only on things that float (menus, dialogs).
+- Icons: Segoe Fluent Icons (Segoe MDL2 Assets when missing), 16 px, one weight.
+- Space-efficient: at 1080 x 720 the archive view shows at least 14 rows.
+
+## 4. Motion
+
+- Hover and press: 90 ms. Views and sheets: 220 ms ease-out with a 12 px rise. Menus 120 ms.
+- The roll turns at a speed tied to real throughput and eases to a stop.
+- Jobs are often done in a fraction of a second. Never delay the result for the animation: let the roll finish
+  winding (400 ms) while the result text is already on screen.
+- Respect the Windows "animation effects" setting: when off, everything snaps.
+- Zero CPU and GPU work while idle. Nothing loops forever: the wave on the start page coasts to a stop in a few
+  seconds and wakes when the pointer brushes past or files are dragged over; the text cursor stops blinking after 5 s.
+- While a job runs, monitors faster than 110 Hz are drawn at half their rate; the cores are needed elsewhere.
+
+## 5. Window
+
+Custom frame with Mica (plain `bg` when unavailable), native resize, snap layouts on the maximise button, system
+menu, per-monitor DPI v2, minimum 760 x 520, default 1080 x 720, position remembered. Title bar: a back arrow (not
+on the start page), app roll, name of the open archive or "Furl", then a settings button left of the caption buttons.
+When a new version can be had, a small accent button "Update" stands beside it, with the tooltip "Furl 1.1.0 is
+available". That is all that happens by itself: nothing pops up and nothing takes the focus.
+Dialogs dim everything but the caption buttons. Follows the system theme live unless set.
+
+## 6. Views
+
+### Home
+One ribbon runs flat across the upper third of the window with a slow, small wave. Under it:
+**Drop files here to furl them** and, smaller, "or open an archive to look inside".
+Buttons: `Furl files` (accent), `Open archive`. Below, **Recent**: up to 8 rows with roll, name, folder, size,
+percent saved, date; a click opens; right-click offers Open, Unfurl to..., Show in folder, Remove from list.
+At rest the ribbon is coral with one stripe of each content colour. While something is dragged over the window it
+lifts and takes on the stripes of what is being held, coming in from the right; an accent outline draws around the
+window content, the headline becomes "Release to create an archive", or "Release to open" when it is a single archive
+of any kind, and the line under it says what is held.
+
+### New archive
+Left: what goes in (icon, name, size, remove button), `Add files`, `Add folder`, then a one-line total with a
+composition bar. Accepts drops. Right: **Name**, **Save in** with Browse, **Level** as three cards, password toggle
+that reveals two fields with show/hide and a strength bar ("File names are encrypted too"), and `Furl`.
+
+Level cards: `Fast` "Quickest", `Balanced` "Best for almost everything", `Maximum` "Smallest file". Each shows two
+small meters, "Speed" and "Saving"; more is better in both. No codec jargon.
+
+At the end of the name, inside its field, sits a small button with the extension and an arrow: `.furl`. It opens a menu
+with every kind of archive that can be created, each with a few words on what it is good for ("ZIP: Opens everywhere
+without any program"), a check mark at the current one. Choosing one changes the extension. The last choice is remembered.
+An extension typed at the end of the name counts more, for as long as it stands there: "photos.tar.gz" becomes just
+that, and the button then shows the kind (`TAR.GZ`), because nothing will be added. Names that are only suggested never
+choose the kind.
+
+The rest of the form follows. What a kind cannot do is switched off and says why in a few words: "Not with TAR.GZ, only with
+Furl, ZIP and 7z" under the password, "TAR does not compress" beside the levels. The meters of the levels show what they
+are worth for that kind, on one scale for all of them. A password for a ZIP archive comes with "File names stay readable."
+What has been typed comes back when the kind is changed back.
+
+The name is suggested from what goes in, the folder is where that lies. A missing folder is offered to be made, an
+existing archive to be kept, replaced or left alone; the number for a second one goes before all of the extension
+("a (2).tar.gz").
+
+### Archive
+Header: roll, name, one line of facts ("4,498 files, 105.6 MB, packed to 14.2 MB, 87% smaller"), and the
+composition bar with a legend on hover. For archives of other kinds the facts begin with the kind ("RAR 5: 4,498
+files, ..."); for Furl's own it goes without saying. Toolbar: `Unfurl` (accent, with a menu: Unfurl to..., Unfurl
+here, Unfurl to "name\"; with a selection "Unfurl selected to...", "Unfurl 3 selected to..."), `Add`, `Delete`, `Test`,
+`Info`, then a search field (Ctrl+F) on the right. The folder in the last entry of that menu is the name without all of
+its extension: "a.tar.gz" goes to "a\".
+Under it an up arrow and a breadcrumb that starts with an icon (the name is right above), then the list: Name (with
+icon), Size, Packed, Saved (thin bar plus number), Modified, Type. A narrow window drops Type, then Modified, Packed.
+Sortable columns, resizable, folders first, virtualised for a million entries, type-to-select, multi-select with
+Ctrl/Shift/rubber band, drag out to Explorer, drop in to add (onto a folder row to add it there). Enter or
+double-click opens a folder, or extracts the file to a temporary folder and opens it. Status line: selection count
+and size.
+Search filters the whole archive as you type and shows paths, with the match marked. Several words must all match;
+`*` and `?` are wildcards; a slash searches paths. Case and accents do not matter.
+
+Adding, deleting and opening one file are errands: the archive stays on screen, the job view only appears after
+0.3 s, and a short message says what happened; files that could not be read are named as not added, with the reason.
+Replacing something in the archive asks first. Until the changed archive has been read again (for 7z and TAR that takes
+as long as reading all of it) the old contents stay, the buttons are off and the thin busy line runs under the table
+header.
+
+Some archives can only be read. `Add` and `Delete` are off then, in the toolbar and in the menus, and their tooltip says
+why: "RAR 5 archives can only be read", or "This TAR.GZ archive can only be read" when it is only this one. A short message
+says the same when the Delete key is pressed or files are held over the window, which does not accept them.
+
+Info shows the kind of archive and what is known about it. Level, creation date and duplicates are lines that only
+Furl's own archives have; "How it was packed" needs more than one method to be worth showing.
+
+### Job
+Centre: the roll at work, with the percentage. Under it a small throughput graph (area, last 30 s), then four facts:
+speed, elapsed, left, "212 MB to 43 MB". The current file name on one line, shortened in the middle. `Cancel`.
+Finished, same place: **Furled in 0.31 s** and "212 MB became 43 MB, 80% smaller", or **Unfurled in 0.31 s** and
+"1,284 files, 212 MB, extracted to Harbour", then `Open archive`, `Show in folder`, `Done`. Skipped files and errors
+list below when there are any. Taskbar shows progress; the window flashes if it finished in the background after more
+than 5 s, and its title carries the percentage. Cancel stops at once and brings back the view before, filled in as it
+was; Escape asks first once a job has run for more than 5 s.
+
+From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, "What
+could be read is in Harbour, but something may be missing", and `Show in folder`. Files dragged out come as far as they
+could be read, with a short message about the rest. A single damaged file is not opened; a message says why.
+
+A test ends with **No problems found**. TAR, ISO and a few others have no checksums; for them it is **Everything could be
+read**, and "This archive has no checksums, so damage inside a file would not show." A test that fails says **This archive
+is damaged** only when it is. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
+the reason.
+
+### Settings (sheet)
+Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use
+(slider up to all cores), Explorer: open `.furl` with Furl, right-click menu entries, and both also for archives of other
+kinds. Changes apply at once. The Explorer entries are "Furl into an archive" on files and
+folders and, on `.furl` files, "Unfurl here", "Unfurl to..." and "Test archive"; for this user only, and switching off
+removes exactly what was written.
+
+The third Explorer switch, "Also for ZIP, 7z, RAR, TAR and others", is set in under the first two and adds to each of them
+that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to...". It never decides what opens
+those files; that stays as it is. While the first two are off it is off too, but keeps its position.
+
+About: the version, and under it what came of looking for a new one ("Checking...", "Furl is up to date", "Furl 1.1.0 is
+available", or what went wrong). The button beside it is "Check for updates" until there is one, then "Update", which opens
+the update sheet. "Look for updates when Furl starts" is on by default. The credit for 7-Zip stands beside "Done". The
+sheet fits into 1080 x 720 without scrolling, except while a folder for new archives is shown.
+
+### Update (sheet)
+"Furl 1.1.0 is available", "You have 1.0.0.", what is new as a list (with the versions as small headings when there are
+several; it scrolls when it is long), and one line about what is going on. Buttons: "Update now" and "Later".
+
+| State | Line above the buttons | Buttons |
+|---|---|---|
+| on offer | Furl closes for a moment and opens again. | Update now, Later |
+| downloading | Downloading... 42% and a bar | Cancel (Esc as well) |
+| cancelled, but still going on | Stopping the download... | Update now (off), Later |
+| a job is running | Wait until Furl has finished what it is doing. | Update now (off), Later |
+| failed | what went wrong, in one sentence | Try again, Later |
+| another window has a job | Another Furl window is still working. Try again when it is done. | Try again, Later |
+| not put here by the installer | This copy was not put here by the installer, so it cannot replace itself. | Open download page, Later |
+
+"Update now" is the only question. After the download Furl saves its settings, starts the installer and closes. It comes
+back with "--updated" and the toast "Furl has been updated to 1.1.0."
+
+Furl looks for updates by itself a few seconds after the start, at most once a day, and never in a window that Explorer
+has opened for a single task. Only what was really offered counts: a newer version without a valid signature is a sentence
+in the settings and never a button.
+
+The installer closes all windows of Furl. One that is in the middle of a job refuses, and marks itself so that the others
+know beforehand. "--clean-up" is for the uninstaller: no window, and the Explorer entries are taken back as if the switches
+had been turned off.
+
+### Dialogs
+Password; file exists (Replace, Skip, Keep both, Cancel; "Do the same for the rest"); errors in one plain sentence
+with a `Details` expander; delete confirmation. Enter and Esc always work.
+
+## 7. Words
+
+Plain and short, sentence case, no exclamation marks. Say what happened and what to do next:
+"Notes.txt is open in another program. Close it and try again." "Archive" means any kind; "Furl archive" only a `.furl`
+file. What is switched off for a reason tells the reason, by a line beside it or a tooltip, and to screen readers as well.
+
+The two main actions are called **Furl** and **Unfurl**, for archives of all kinds: on buttons, in menus, in Explorer, and
+in the job view ("Furling", "Unfurled in 0.31 s"). The other verbs are Open, Add, Delete, Test. Nobody should have to
+guess: wherever something is explained, asked or has gone wrong it is "create" and "extract". That goes for tooltips
+(`Furl`: "Create the archive"), the lines under headlines, questions ("Stop creating Harbour.furl?"), the title of the
+folder picker, the settings, and for what screen readers say about a button, a menu entry or a running job.
+
+## 8. Keyboard
+
+Everything is reachable with the keyboard, with a visible focus ring (keyboard focus only, not mouse).
+Ctrl+N new, Ctrl+O open, Ctrl+E extract, Ctrl+F search, Ctrl+A select all, Del delete, Backspace or Alt+Up up one
+folder, Alt+Left/Right history, F5 test, Ctrl+, settings, Esc back or close.
+Alt+Enter info, Ctrl+F3 / F4 / F5 / F6 sort by name, type, date, size (as in 7-Zip), Down in the search field goes to
+the results, typing in the list jumps to a name, the menu key opens the context menu. In an archive Esc first ends the
+search, then the selection, then closes the archive. Enter in New archive creates it. Down on a button with an arrow
+opens its menu, on the current entry if it has one; a letter jumps to the next entry that starts with it.

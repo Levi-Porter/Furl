@@ -1,0 +1,27 @@
+# Build output
+/build/
+/dist/
+/out/
+*.obj
+*.pdb
+*.ilk
+
+# Local backups, captures and corpora
+/_backups/
+/captures/
+/corpora/
+/bench/results/raw/
+*.log
+
+# The key that signs releases stays on the PC that makes them, and wherever its owner keeps a copy
+/keys/
+*.pem
+*.pfx
+
+# Reports to other people, may hold private data
+/reports/
+
+# Tools
+/.codegraph/
+/.vs/
+/.vscode/
