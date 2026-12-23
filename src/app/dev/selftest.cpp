@@ -349,6 +349,38 @@ void test_explorer_others(Report& r) {
     r.check(clean, L"a registry that stops taking changes is left in order");
 }
 
+// What the installer starts with --add-menu.
+void test_add_to_menu(Report& r) {
+    auto registry = used_registry();
+    const auto before = registry.keys;
+    std::error_code ignored;
+    const auto folder =
+        fs::temp_directory_path(ignored) / std::format(L"furl-selftest-{}-new", GetCurrentProcessId());
+    const auto file = folder / L"settings.json";  // a new PC has neither
+    const bool done = add_to_menu(registry, file, kProgram);
+    const auto after = registry.keys;
+    r.check(done && registry.exists(L"*\\shell\\Furl.Create\\command") &&
+                registry.exists(L"Directory\\shell\\Furl.Create\\command") &&
+                registry.exists(L"SystemFileAssociations\\.furl\\shell\\Furl.Extract3Test\\command") &&
+                registry.exists(L"SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here\\command") &&
+                !registry.exists(L"Furl.Archive") && !registry.exists(L"Furl.OtherArchive"),
+            L"the installer adds the right-click entries, for all archives, and nothing else");
+    auto s = Settings::load(file);
+    r.check(!s.explorer.menu.empty() && !s.explorer.menu_others.empty() && s.explorer.others &&
+                s.explorer.open.empty() && s.explorer.open_others.empty(),
+            L"the settings show them as switched on");
+    s.theme = ThemeChoice::dark;
+    s.save(file);
+    r.check(add_to_menu(registry, file, kProgram) && registry.keys == after &&
+                Settings::load(file).theme == ThemeChoice::dark,
+            L"a second time changes nothing");
+    r.check(clean_up(registry, file) && registry.keys == before, L"the uninstaller takes them back");
+    fs::create_directories(folder / L"taken.json", ignored);  // so no file can have this name
+    r.check(!add_to_menu(registry, folder / L"taken.json", kProgram) && registry.keys == before,
+            L"entries that cannot be written down do not stay");
+    fs::remove_all(folder, ignored);
+}
+
 // What the uninstaller starts with --clean-up.
 void test_clean_up(Report& r) {
     auto registry = used_registry();
@@ -559,6 +591,7 @@ void test_parts(Report& r) {
         registry.prune(key);
     r.check(registry.keys == before, L"switching off removes exactly what was written");
     test_explorer_others(r);
+    test_add_to_menu(r);
     test_clean_up(r);
 }
 

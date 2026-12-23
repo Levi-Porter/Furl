@@ -59,6 +59,10 @@ struct Settings {
     bool save(const std::filesystem::path& file) const;  // atomically
 };
 
+// For the installer: switches the right-click entries on, for archives of all kinds. Returns whether they are
+// there and written down.
+bool add_to_menu(RegistryStore& store, const std::filesystem::path& settings_file, const std::wstring& exe);
+
 // For the uninstaller: takes back what the Explorer switches have written, as switching them off does.
 // Returns whether there was anything.
 bool clean_up(RegistryStore& store, const std::filesystem::path& settings_file);

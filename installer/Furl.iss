@@ -53,8 +53,10 @@ VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+; "checkedonce": not ticked where Furl is installed already, whatever was chosen then. There it means "leave it as it is".
+Name: "menu"; Description: "Add Furl to the right-click menu of files, folders and archives"; Flags: checkedonce
 Name: "path"; Description: "Make the furl command available in the command line (PATH)"; Flags: checkedonce
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\FurlApp.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -68,6 +70,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktopicon
 
 [Run]
+; the app writes the entries itself, so that its settings know them
+Filename: "{app}\{#ExeName}"; Parameters: "--add-menu"; StatusMsg: "Adding Furl to the right-click menu..."; Flags: runhidden waituntilterminated; Tasks: menu; Check: MayAddMenu
 Filename: "{app}\{#ExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#ExeName}"; Parameters: "--updated"; Flags: nowait skipifnotsilent
 
@@ -81,6 +85,23 @@ Type: filesandordirs; Name: "{localappdata}\{#AppName}\Updates"
 [Code]
 const
   EnvironmentKey = '{#EnvironmentKey}';
+  // where Windows lists us, by the AppId
+  InstalledKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{E6A8C772-4A80-4EC4-AA5F-BCE8049E0667}_is1';
+
+var
+  WasInstalled: Boolean;
+
+function InitializeSetup: Boolean;
+begin
+  WasInstalled := RegKeyExists(HKCU, InstalledKey);
+  Result := True;
+end;
+
+// An update asks nothing, so it must not add anything. The box would be ticked if the version before did not have it yet.
+function MayAddMenu: Boolean;
+begin
+  Result := not (WasInstalled and WizardSilent) or (ExpandConstant('{param:TASKS|}') <> '');
+end;
 
 // Whether a part of the user's PATH is our folder.
 function IsOurs(const Part: String): Boolean;
@@ -130,8 +151,8 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
-    SetPath(WizardIsTaskSelected('path'));
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('path') then
+    SetPath(True);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

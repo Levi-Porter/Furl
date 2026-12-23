@@ -36,7 +36,8 @@ fuzz_test [--seconds N] [--seed N] [--processors N]  hostile archives with valid
 codec_test, bwt_test, lz_test, quick_test, exe_test  one codec family each
 update_test [--online]                               the updater against a pretended GitHub
 FurlApp.exe --selftest                               (appdev or ui) drives the real window off screen
-installer/test.ps1 [-Update OLD_SETUP]               installs Furl here and removes it again: PATH, or a real update from GitHub
+installer/test.ps1 [-Update OLD_SETUP]               installs Furl here and removes it again: PATH and right-click menu, or a real
+                                                     update from GitHub
 ```
 
 Performance: wrap every timing run and every program that keeps all processors busy in `python tools/benchlock.py [--limit S]
@@ -125,4 +126,5 @@ looks at the newest release on GitHub, trusts nothing but that signature (`key.h
 - `far` and `near` are macros of `windows.h`.
 - Never change the key in `src/app/update/key.hpp`, the AppId in `installer/Furl.iss`, or the names and fields of the manifest: copies
   that people have installed know no others and would never be updated again.
-- Do not switch on the app's Explorer integration (registry) on a machine you do not own; the self-tests use a pretend registry.
+- Do not switch on the app's Explorer integration (registry) on a machine you do not own; the self-tests use a pretend registry, only
+  `installer/test.ps1` uses the real one, and cleans up.

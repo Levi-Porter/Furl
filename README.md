@@ -52,7 +52,9 @@ Which level is for what:
 to unfurl it. Each archive is drawn as a roll whose stripes show what is inside. Light, dark and high contrast themes, keyboard
 and screen reader support.
 
-Settings has switches for the Explorer menu entries and the file type. Both are off until you turn them on.
+**Right-click menu.** "Furl into an archive" on files and folders, "Unfurl here" and "Unfurl to..." on archives of all kinds. The installer
+adds it unless you untick that, and Settings has a switch for it. Another switch there lets Furl open `.furl` files; that one is off until you
+turn it on. Windows 11 shows the entries under "Show more options".
 
 **Updates.** At most once a day, when it starts, Furl asks GitHub for the number of the newest version. It sends nothing but its own, and Settings
 can switch that off. If there is a newer one a small button appears. Nothing is downloaded before you press it, and nothing

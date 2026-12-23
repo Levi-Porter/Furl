@@ -214,7 +214,9 @@ in the settings and never a button.
 
 The installer closes all windows of Furl. One that is in the middle of a job refuses, and marks itself so that the others
 know beforehand. "--clean-up" is for the uninstaller: no window, and the Explorer entries are taken back as if the switches
-had been turned off.
+had been turned off. "--add-menu" is for the installer: no window either, and the right-click entries are switched on, for archives
+of all kinds. The installer offers that ticked, but only where Furl was not installed before. An update changes neither the menu nor
+PATH, whatever was chosen: it asks nothing, and must not bring back what somebody has switched off.
 
 ### Dialogs
 Password; file exists (Replace, Skip, Keep both, Cancel; "Do the same for the rest"); errors in one plain sentence

@@ -5,8 +5,9 @@
 .DESCRIPTION
     Refuses to run where Furl is installed. Its window opens and closes a few times.
 
-    .\installer\test.ps1                                   what the installer does to PATH, on a pretend registry key
-    .\installer\test.ps1 -Only 'very long'                 one case of these
+    .\installer\test.ps1                                   what the installer does to PATH, on a pretend registry key, and to
+                                                           the right-click menu
+    .\installer\test.ps1 -Only 'very long'                 one case of these; 'menu' is the last one
     .\installer\test.ps1 -Update old\Furl-Setup.exe        installs an older version and lets it update itself from GitHub, by
                                                            pressing its buttons
 
@@ -71,16 +72,57 @@ if (!$Update) {
             $before = Read-Path
             Start-Setup "$work\Furl-Setup.exe" '/TASKS="path"'
             $with = Read-Path
-            Start-Setup "$work\Furl-Setup.exe" '/TASKS="path"'  # an update must not add it twice
+            Start-Setup "$work\Furl-Setup.exe" '/TASKS="path"'  # it must not be there twice
             $again = Read-Path
+            Start-Setup "$work\Furl-Setup.exe"  # an update
+            $updated = Read-Path
             Uninstall-Furl
             [void](Wait-Until 5 { (Read-Path) -cne $with })
             $after = Read-Path
             $semicolon = if ($before -and !$before.EndsWith(';')) { ';' } else { '' }
             # a semicolon at the end may stay
-            $good = $with -ceq "$before$semicolon$app" -and $again -ceq $with -and ($after -ceq $before -or $after -ceq "$before;")
+            $good = $with -ceq "$before$semicolon$app" -and $again -ceq $with -and $updated -ceq $with -and ($after -ceq $before -or $after -ceq "$before;")
             if (!$good) { $bad++ }
-            '{0,-20} {1}' -f $name, $(if ($good) { 'ok' } else { "WRONG`n  before $before`n  with   $with`n  again  $again`n  after  $after" })
+            '{0,-20} {1}' -f $name, $(if ($good) { 'ok' } else { "WRONG`n  before $before`n  with   $with`n  again  $again`n  update $updated`n  after  $after" })
+        }
+        if (!$Only -or $Only -eq 'menu') {
+            $entries = '*\shell\Furl.Create', 'Directory\shell\Furl.Create', 'SystemFileAssociations\.furl\shell\Furl.Extract1Here',
+                'SystemFileAssociations\.zip\shell\Furl.Extract2To'
+            function Measure-Menu {
+                @($entries | Where-Object {
+                    $k = Get-Item -LiteralPath "HKCU:\Software\Classes\$_\command" -ErrorAction SilentlyContinue
+                    $k -and $k.GetValue('') -like "`"$app\FurlApp.exe`" --*"
+                }).Count
+            }
+            $settings = Join-Path $env:LOCALAPPDATA 'Furl\settings.json'
+            $kept = if (Test-Path $settings) { [IO.File]::ReadAllBytes($settings) }
+            $found = [ordered]@{ 'before' = Measure-Menu }
+            Start-Setup "$work\Furl-Setup.exe"  # like somebody who only clicks on "Next"
+            $found['new'] = Measure-Menu
+            Get-App | Stop-Process
+            Start-Process (Join-Path $app 'FurlApp.exe') '--clean-up' -Wait  # what the switches in the settings do
+            $found['switched off'] = Measure-Menu
+            Start-Setup "$work\Furl-Setup.exe"
+            $found['after an update'] = Measure-Menu
+            foreach ($list in 'Selected', 'Deselected') {  # as if by a version that did not have this choice
+                $names = (Get-ItemProperty $entry)."Inno Setup: $list Tasks" -split ',' -ne 'menu' -join ','
+                Set-ItemProperty $entry "Inno Setup: $list Tasks" $names
+            }
+            Start-Setup "$work\Furl-Setup.exe"
+            $found['from an old version'] = Measure-Menu
+            Start-Setup "$work\Furl-Setup.exe" '/TASKS="menu"'
+            $found['ticked again'] = Measure-Menu
+            Uninstall-Furl
+            $found['uninstalled'] = Measure-Menu
+            Start-Setup "$work\Furl-Setup.exe" '/TASKS=""'
+            $found['new, not wanted'] = Measure-Menu
+            Uninstall-Furl
+            if ($kept) { [IO.File]::WriteAllBytes($settings, $kept) } else { Remove-Item $settings -ErrorAction SilentlyContinue }
+            $all = $entries.Count
+            $good = ($found.Values -join ' ') -eq "0 $all 0 0 0 $all 0 0"
+            if (!$good) { $bad++ }
+            '{0,-20} {1}' -f 'menu', $(if ($good) { 'ok' } else { 'WRONG' })
+            $found.Keys | ForEach-Object { '  {0,-20} {1} of {2} entries' -f $_, $found[$_], $all }
         }
     } finally {
         if (Test-Path $key) { Remove-Item $key }

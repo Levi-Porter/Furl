@@ -200,6 +200,16 @@ bool Settings::save(const fs::path& file) const {
     return MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
+bool add_to_menu(RegistryStore& store, const fs::path& settings_file, const std::wstring& exe) {
+    auto s = Settings::load(settings_file);
+    const bool open = !s.explorer.open.empty(), before = !s.explorer.menu.empty();
+    const bool done = explorer_apply(store, {.open = open, .menu = true, .others = true}, exe, s.explorer);
+    if (s.save(settings_file)) return done;
+    // Nobody could take back what is not written down.
+    if (!before) explorer_apply(store, {.open = open, .menu = false, .others = true}, exe, s.explorer);
+    return false;
+}
+
 bool clean_up(RegistryStore& store, const fs::path& settings_file) {
     auto s = Settings::load(settings_file);
     const auto& e = s.explorer;

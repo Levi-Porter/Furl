@@ -21,7 +21,7 @@ namespace furl {
 
 namespace fs = std::filesystem;
 
-inline constexpr std::wstring_view kVersion = L"1.1.0";
+inline constexpr std::wstring_view kVersion = L"1.1.1";
 inline constexpr std::wstring_view kExtension = L".furl";
 
 // ---------------------------------------------------------------------------------------------

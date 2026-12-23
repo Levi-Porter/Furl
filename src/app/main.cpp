@@ -7,6 +7,7 @@
 #include "app/dev/pretend_updates.hpp"
 #include "app/dev/stage.hpp"
 #endif
+#include "app/shell/platform.hpp"
 #include "app/shell/window.hpp"
 
 namespace furl::app {
@@ -95,6 +96,11 @@ int run(HINSTANCE instance, int show) {
         take(arguments, L"--settings");  // for trying things out without touching the real ones
     const bool software = std::erase(arguments, L"--warp") > 0;
     const auto settings_file = settings.empty() ? Settings::default_file() : fs::path(settings);
+    if (first == L"--add-menu") {  // the installer
+        if (!add_to_menu(*user_classes(), settings_file, own_path())) return 1;
+        explorer_notify();
+        return 0;
+    }
     if (first == L"--clean-up") {  // the uninstaller
         if (clean_up(*user_classes(), settings_file)) explorer_notify();
         return 0;

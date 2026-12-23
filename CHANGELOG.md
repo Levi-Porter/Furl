@@ -2,6 +2,13 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.1.1
+
+- The installer adds Furl to the right-click menu of files, folders and archives, unless you untick that. An update leaves the menu as it is:
+  the switch for it is in Settings, under Explorer.
+- An update no longer takes `furl` out of the command line (PATH). If that has happened to you, start the installer once more and tick the box
+  for it.
+
 ## 1.1.0
 
 - The standard level (Balanced, `-2`) packs large files about twice as quickly and unpacks them a little sooner. For that their archives get
