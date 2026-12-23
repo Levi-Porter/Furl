@@ -78,7 +78,7 @@ try {
                 Run python tools\ship.py
                 Run python tools\mk.py release update_test formats_test engine_test codec_test
                 foreach ($test in 'update_test', 'codec_test', 'formats_test', 'engine_test') {
-                    $output = & "build\release\bin\$test.exe" --quick
+                    $output = @(& "build\release\bin\$test.exe" --quick)
                     if ($LASTEXITCODE -ne 0) { throw "$test failed:`n$($output -join "`n")" }
                     Write-Host "${test}: $($output[-1])"
                 }

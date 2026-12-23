@@ -31,7 +31,6 @@ OutputBaseFilename=Furl-Setup
 SetupIconFile=..\assets\furl.ico
 UninstallDisplayIcon={app}\{#ExeName}
 UninstallDisplayName={#AppName}
-LicenseFile=..\LICENSE
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
