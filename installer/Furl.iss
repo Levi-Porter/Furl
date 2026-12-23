@@ -9,6 +9,10 @@
 #ifndef SourceDir
 #define SourceDir "..\dist\Furl"
 #endif
+; where the user's PATH is; tests put something else in its place
+#ifndef EnvironmentKey
+#define EnvironmentKey "Environment"
+#endif
 #ifndef OutputDir
 #define OutputDir "..\dist"
 #endif
@@ -76,7 +80,7 @@ Type: filesandordirs; Name: "{localappdata}\{#AppName}\Updates"
 
 [Code]
 const
-  EnvironmentKey = 'Environment';
+  EnvironmentKey = '{#EnvironmentKey}';
 
 // Whether a part of the user's PATH is our folder.
 function IsOurs(const Part: String): Boolean;

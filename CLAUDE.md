@@ -36,6 +36,7 @@ fuzz_test [--seconds N] [--seed N] [--processors N]  hostile archives with valid
 codec_test, bwt_test, lz_test, quick_test, exe_test  one codec family each
 update_test [--online]                               the updater against a pretended GitHub
 FurlApp.exe --selftest                               (appdev or ui) drives the real window off screen
+installer/test.ps1 [-Update OLD_SETUP]               installs Furl here and removes it again: PATH, or a real update from GitHub
 ```
 
 Performance: wrap every timing run and every program that keeps all processors busy in `python tools/benchlock.py [--limit S]

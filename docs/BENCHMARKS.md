@@ -84,6 +84,21 @@ Furl 1.0.0 against 7-Zip 26.06 and zstd 1.5.7, measured on 22 December 2026 with
 | 7-Zip (default, -mx5) | 33,872,533 | 67.91 % | 7.898 / 7.898 s | 6 | 0.907 / 0.907 s | 55 | 345 / 64 MB |
 | 7-Zip -mx9 | 33,852,543 | 67.87 % | 7.560 / 7.560 s | 7 | 0.905 / 0.905 s | 55 | 345 / 64 MB |
 
+## All 16 cores
+
+A later run of Silesia without the limit to half of the processor, best of nine. This time the virus scanner was on and other
+programs used about a third of the processor, so all times are rather too long.
+
+| | pack | unpack |
+|---|---:|---:|
+| Furl -1 | 0.190 s | 0.085 s |
+| Furl -2 (default) | 0.657 s | 0.224 s |
+| Furl -3 | 1.544 s | 0.257 s |
+| zstd (default, -3) | 0.265 s | 0.206 s |
+| zstd -T0 | 0.158 s | 0.205 s |
+
+With the scanner on, unpacking the 4,498 files of the Python source takes 2.3 s instead of 0.8 s, because it looks at every new file.
+
 ## Everyday folders
 
 Smaller collections of one kind of files each, taken from the software on this PC; sizes in bytes. The last two columns say how much

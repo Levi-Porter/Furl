@@ -386,6 +386,12 @@ int wmain(int argc, wchar_t** argv) {
             o.skip = true;
         } else if (a == L"-q") {
             o.quiet = true;
+        } else if (a == L"--version") {
+            std::println("furl {}", utf8(furl::kVersion));
+            return 0;
+        } else if (a == L"-h" || a == L"--help") {
+            o.command = L"help";
+            break;
         } else {
             std::println(stderr, "furl: unknown option {}", utf8(a));
             return 2;
