@@ -5,7 +5,9 @@
 // Sampling is separate because it is cheapest while the data is still in the cache from being read.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <span>
 #include <vector>
 
 #include "archive/index.hpp"
@@ -26,9 +28,19 @@ class RepeatFinder {
         : size_(raw_size), stretches_((raw_size + kStretch - 1) / kStretch) {}
 
     [[nodiscard]] usize stretch_count() const noexcept { return stretches_.size(); }
-    // Samples stretch `index`. raw[0, end of stretch) is only read inside the stretch, but the last few bytes
-    // of it are left out unless the following ones are there as well (`more` bytes are valid behind it).
-    void sample(const u8* raw, usize index, usize more);
+    // Samples stretch `index`, or as much of it as there are windows, which follow each other.
+    struct Window {
+        const u8* bytes;
+        u64 at;  // in the group
+        usize size;
+    };
+    // `sparse`: a quarter of the usual samples, enough for repeats of a hundred kilobytes and more.
+    void sample(usize index, std::span<const Window> windows, bool sparse = false);
+    void sample(const u8* raw, usize index) {
+        const u64 at = u64{index} * kStretch;
+        const Window all{raw + at, at, static_cast<usize>(std::min<u64>(size_ - at, kStretch))};
+        sample(index, {&all, 1});
+    }
 
     struct Repeats {
         // Sorted by target. Targets do not overlap, and every source ends before its target begins.
@@ -36,8 +48,17 @@ class RepeatFinder {
         // Repeats that are left to the lanes, because these make more of them; also sorted by target.
         std::vector<Copy> left;
     };
+    // Repeats of text are left in as long as a block for sorting sees both, up to `reach`. Farther away they
+    // are taken out from `shortest` on.
+    struct OfText {
+        u64 reach, shortest;
+    };
+    static constexpr OfText kSmallBlocks{u64{2} << 20, kShortestCopy};
+    // The thorough way has larger blocks, and LZ, which sees all of the text there. It finds repeats itself
+    // and has less to write down for them.
+    static constexpr OfText kOneStream{u64{8} << 20, 2048};
     // All stretches must have been sampled.
-    [[nodiscard]] Repeats find(ByteSpan raw, const Survey& survey, Pool& pool);
+    [[nodiscard]] Repeats find(ByteSpan raw, const Survey& survey, const OfText& text, Pool& pool);
 
   private:
     struct Sample {

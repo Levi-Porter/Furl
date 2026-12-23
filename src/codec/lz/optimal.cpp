@@ -25,13 +25,13 @@ inline constexpr u32 kLongEnough = 64;  // such matches are taken without furthe
 // the last number the rules allow.
 enum Way : u32 { kRepeat = 0, kFresh = 4 };
 
-// What distinguishes a quick search from a thorough one. Every byte of progress is worth kPerByte, which is
+// What distinguishes a normal search from a thorough one. Every byte of progress is worth kPerByte, which is
 // taken off all prices. That changes nothing about which way to a position is the cheapest and makes
 // positions comparable: the higher it is, the more positions are passed over.
-struct Quick {
-    static constexpr u32 kWayBits = 3, kPerByte = 6;
+struct Normal {
+    static constexpr u32 kWayBits = 4, kPerByte = 3;
     // For so many bytes the match finder looks up the latest place where they occurred.
-    static constexpr std::array<u32, 2> kBytes{3, 5}, kTableBits{12, 16};
+    static constexpr std::array<u32, 4> kBytes{2, 3, 4, 6}, kTableBits{12, 13, 15, 16};
 };
 struct Thorough {
     static constexpr u32 kWayBits = 4, kPerByte = 0;
@@ -603,7 +603,7 @@ struct Stage {
     Turn trail[kNodes];
     End end[kNodes + kLongEnough];  // the cheapest one, for the positions where there are any
     typename Finder<Rules>::Room room;
-    Prices<Rules> prices;  // kept from one pass to the next
+    Prices<Rules> prices;
 };
 
 // ---- the search
@@ -618,15 +618,14 @@ class OptimalParser {
                          kFreshCount = Ways<Rules>::kFreshCount;
 
   public:
-    // In a later pass over the same block the search starts with the prices the one before ended with.
-    OptimalParser(const u8* base, u32 n, u32 before, std::span<const FarMatch> hints, u32 pass, Workspace& ws)
+    OptimalParser(const u8* base, u32 n, u32 before, std::span<const FarMatch> hints, Workspace& ws)
         : base_(base),
           n_(n),
           out_(ws.sequences),
           literal_(ws.literal_prices.data()),
           stage_(stage_in(ws)),
           finder_(base, n, before, hints, stage_->node, stage_->room, ws) {
-        if (pass == 0) std::construct_at(&stage_->prices);
+        std::construct_at(&stage_->prices);
     }
 
     [[nodiscard]] u32 run(SequenceSink& sink) {
@@ -942,11 +941,11 @@ class OptimalParser {
 }  // namespace
 
 u32 parse_optimal(const u8* base, u32 n, usize before, std::span<const FarMatch> hints, Effort effort,
-                  u32 pass, SequenceSink& sink, Workspace& ws) {
-    if (pass == 0) estimate_literal_prices(base, n, ws);
+                  SequenceSink& sink, Workspace& ws) {
+    estimate_literal_prices(base, n, ws);
     const u32 reach = static_cast<u32>(std::min<usize>(before, kMaxDistance));
-    if (effort == Effort::thorough) return OptimalParser<Thorough>(base, n, reach, hints, pass, ws).run(sink);
-    return OptimalParser<Quick>(base, n, reach, hints, pass, ws).run(sink);
+    if (effort == Effort::thorough) return OptimalParser<Thorough>(base, n, reach, hints, ws).run(sink);
+    return OptimalParser<Normal>(base, n, reach, hints, ws).run(sink);
 }
 
 }  // namespace furl::lz

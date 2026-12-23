@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "core/per_thread.hpp"
+
 namespace furl {
 namespace {
 thread_local const Pool* t_pool = nullptr;
@@ -51,7 +53,7 @@ void Pool::work(std::stop_token stop) {
                     if (!q.empty()) return true;
                 return false;
             };
-            if (!wake_.wait(lock, stop, ready)) return;
+            if (!wake_.wait(lock, stop, ready)) break;
             for (int p = 3; p >= 0; --p) {
                 if (queues_[p].empty()) continue;
                 task = std::move(queues_[p].front());
@@ -61,11 +63,19 @@ void Pool::work(std::stop_token stop) {
         }
         task();
     }
+    memory::leave();
+    PerThreadBase::empty_all();
 }
 
 void trim_memory(Pool& pool) {
-    for (void* block : memory::drain())
-        pool.submit(Priority::background, [block] { memory::release(block); });
+    for (void* piece : memory::drain()) {
+        const auto release = [piece] { memory::release(piece); };
+        try {
+            pool.submit(Priority::background, release);
+        } catch (...) {  // no memory for that: then now
+            release();
+        }
+    }
 }
 
 }  // namespace furl

@@ -12,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "archive/group.hpp"
 #include "furl/furl.hpp"
 std::atomic<long long> g_count{0}, g_fails{-1};
 void* get(size_t n, size_t align) {
@@ -56,6 +57,8 @@ int main(int argc, char** argv) {
     const long long from = atoll(argv[1]), step = atoll(argv[2]);
     furl::CreateOptions o;
     o.level = (furl::Level)atoi(argv[3]);
+    if (getenv("MUCH_TEXT")) furl::archive::patience.text = 0;
+    if (getenv("MUCH_TEXT") || getenv("LARGE_FILES")) furl::archive::patience.file = 0;
     o.threads = 6;
     const double seconds = atof(argv[4]);
     std::mt19937_64 rng(3);

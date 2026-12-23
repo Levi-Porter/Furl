@@ -16,8 +16,9 @@ faults.exe create|update|open|test|read|extract|some FIRST SECONDS [NEVER_MAP [s
 faults.exe MODE FIRST SECONDS 0 - read|write VIEW STEP
     The same with pages: number FIRST, FIRST + STEP ... of the VIEWth mapping for reading or writing cannot be read or
     written.
-    Environment: LEVEL = 0 to 3, THREADS, BIG = 1 (one file of 20 MB that is packed from where it lies), DELAY =
-    microseconds after which the page goes bad at the latest.
+    Environment: LEVEL = 0 to 3, LARGE_FILES = 1 or MUCH_TEXT = 1 (LEVEL 2 as with large files, or
+    with a lot of text in them; also for alloc.exe), THREADS, BIG = 1 (one file of
+    20 MB that is packed from where it lies), DELAY = microseconds after which the page goes bad at the latest.
     ARCHIVE = a.zip, a.7z, a.tar.gz ... for alloc.exe and faults.exe: an archive of that kind.
 agenda.exe SECONDS SEED [reuse]
     core/agenda.* with errors, page errors and failing allocations in every place; reuse: the same agenda again after an

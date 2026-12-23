@@ -1,16 +1,43 @@
 // Tests of the archive engine through its public API.
 //   engine_test [--quick] [--seed N] [--only GROUP] [--keep] [folders with real files...]
 #include <atomic>
+#include <numeric>
 #include <set>
 #include <thread>
 
+#include "archive/group.hpp"
 #include "archive/io.hpp"
 #include "common.hpp"
 #include "core/agenda.hpp"
+#include "core/memory.hpp"
+#include "core/per_thread.hpp"
 
 namespace {
 
 using namespace test;
+
+// All ways to pack. What the standard level does depends on how large the files are and how much text there
+// is, so that one comes three times.
+struct Way {
+    Level level;
+    enum : unsigned char { small_files, little_text, much_text } like = small_files;
+
+    operator Level() const { return level; }
+    void choose(CreateOptions& o) const {
+        o.level = level;
+        archive::patience.file = like == small_files ? std::uint64_t{48} << 10 : 0;
+        archive::patience.text = like == much_text ? 0 : std::uint64_t{64} << 20;
+    }
+};
+constexpr Way kStore{Level::store}, kFast{Level::fast}, kBalanced{Level::balanced},
+    kLittle{Level::balanced, Way::little_text}, kMuch{Level::balanced, Way::much_text},
+    kMaximum{Level::maximum};
+constexpr Way kWays[] = {kStore, kFast, kBalanced, kLittle, kMuch, kMaximum};
+std::string name_of(const Way& w) {
+    return std::string(test::name_of(w.level)) + (w.like == Way::much_text     ? " as for much text"
+                                                  : w.like == Way::little_text ? " as for large files"
+                                                                               : "");
+}
 
 // ---- tests
 // ----------------------------------------------------------------------------------------------------
@@ -31,9 +58,9 @@ void test_tree(Context& c) {
     std::error_code e;
     fs::create_directories(far_reaching(deep), e);
     save(deep / "at the bottom.txt", content.make(Content::text, 2000));
-    for (Level l : kLevels) {
+    for (const Way& l : kWays) {
         CreateOptions o;
-        o.level = l;
+        l.choose(o);
         round_trip(s, in, o, name_of(l));
     }
     // reading through a password
@@ -57,7 +84,7 @@ void test_sizes(Context& c) {
     // beyond the largest pieces and blocks
     for (std::size_t n : {5'900'000, 9'000'001, 17'000'000}) sizes.insert(n);
     const int limit = c.quick ? 1 : 3;
-    for (Level l : kLevels) {
+    for (const Way& l : kWays) {
         if (l == Level::store && c.quick) continue;
         for (std::size_t n : sizes)
             for (int k = 0; k < limit; ++k) {
@@ -66,7 +93,7 @@ void test_sizes(Context& c) {
                 const fs::path file = s / "one", archive = s / "one.furl";
                 save(file, data);
                 CreateOptions o;
-                o.level = l;
+                l.choose(o);
                 const std::string what = std::string(name_of(l)) + ", " + std::to_string(n) +
                                          " bytes of kind " + std::to_string(kind);
                 const Input in{file, L"f"};
@@ -190,9 +217,9 @@ void test_partial(Context& c) {
     save(in / "docs" / "twin a", content.make(Content::mixed, 400'000));
     save(in / "src" / "twin b", load(in / "docs" / "twin a"));
     const Tree all = look(in);
-    for (Level l : {Level::fast, Level::balanced}) {
+    for (const Way& l : {kFast, kBalanced, kLittle, kMuch}) {
         CreateOptions o;
-        o.level = l;
+        l.choose(o);
         if (!succeeded(pack(archive, in, o), "create")) return;
         auto a = Archive::open(archive);
         if (!succeeded(a, "open")) return;
@@ -230,9 +257,9 @@ void test_damage(Context& c) {
     const fs::path in = s / "in", archive = s / "a.furl";
     some_files(in, c.rng, content, 30, 120'000);
     const Tree all = look(in);
-    for (Level l : {Level::store, Level::balanced}) {
+    for (const Way& l : {kStore, kBalanced, kLittle, kMuch}) {
         CreateOptions o;
-        o.level = l;
+        l.choose(o);
         if (!succeeded(pack(archive, in, o), "create")) return;
         const Bytes good = load(archive);
         int noticed = 0;
@@ -425,6 +452,13 @@ Bytes contents_of(const fs::path& archive) {
     return all;
 }
 
+// How big files are divided for a while.
+struct Parts {
+    explicit Parts(std::uint64_t bytes) : before(io::part_size()) { io::part_size(bytes); }
+    ~Parts() { io::part_size(before); }
+    const std::uint64_t before;
+};
+
 void test_big(Context& c) {
     Scratch s(c.base, "big");
     Content content(c.rng);
@@ -437,13 +471,60 @@ void test_big(Context& c) {
     CreateOptions o;
     o.level = Level::fast;
     round_trip(s, in, o, "three hundred megabytes");
+    {
+        // one file of all kinds, with repeats near and far, that goes to the disk part by part
+        const fs::path one = s / "one";
+        const std::size_t size = (c.quick ? 70 : 290) * M + 4321;
+        Bytes all;
+        while (all.size() < size) {
+            const Bytes part =
+                content.make(static_cast<int>(c.rng() % Content::kKinds), 1 + c.rng() % (5 * M));
+            all.insert(all.end(), part.begin(), part.end());
+            if (all.size() < 4 * M || c.rng() % 3) continue;
+            const std::size_t n = 1 + c.rng() % (3 * M), from = c.rng() % (all.size() - n);
+            const Bytes again(all.begin() + static_cast<std::ptrdiff_t>(from),
+                              all.begin() + static_cast<std::ptrdiff_t>(from + n));
+            all.insert(all.end(), again.begin(), again.end());
+        }
+        all.resize(size);
+        save(one / "one.bin", all);
+        for (const Way& l : kWays) {
+            l.choose(o);
+            const Parts parts(std::uint64_t{l == Level::balanced ? 16u : 1u} << 20);
+            round_trip(s, one, o, std::string("a big file of all kinds, ") + name_of(l));
+        }
+        fs::remove_all(one);
+        // Data that hardly shrink, with repeats in between. What is left of a piece without its repeats has
+        // memory of its own; still, such pieces are read once more from the group's, when everybody else may
+        // have let go of that.
+        const auto append = [](Bytes& to, const Bytes& from) {
+            to.insert(to.end(), from.begin(), from.end());
+        };
+        Bytes some = content.make(Content::table, 500'000);
+        for (int i = 0; i < 6; ++i) {
+            const Bytes part = content.make(Content::dense, 400'000);
+            append(some, part);
+            append(some, Bytes(part.begin() + 1000, part.begin() + 30'000));
+        }
+        all.clear();
+        while (all.size() < 20'000'000) append(all, some);
+        save(one / "again.bin", all);
+        for (int i = 0; i < (c.quick ? 12 : 60); ++i) {
+            o.level = i % 4 ? Level::maximum : Level::balanced;
+            o.threads = 4 + static_cast<unsigned>(c.rng() % 4);
+            round_trip(s, one, o, std::string("data that hardly shrink, ") + name_of(Way{o.level}));
+        }
+        fs::remove_all(one);
+        o.level = Level::fast;
+        o.threads = 0;
+    }
     fs::remove(in / "a.dat");
     fs::remove(in / "b.dat");
     some_files(in, c.rng, content, 40, 3'000'000);
     Bytes first;
     for (unsigned threads : {1u, 2u, 5u, 32u, 100u}) {
-        for (Level l : {Level::fast, Level::balanced}) {
-            o.level = l;
+        for (const Way& l : {kFast, kBalanced, kLittle, kMuch}) {
+            l.choose(o);
             o.threads = threads;
             const fs::path archive = s / "t.furl";
             if (!succeeded(pack(archive, in, o), std::to_string(threads) + " threads")) return;
@@ -453,8 +534,8 @@ void test_big(Context& c) {
             if (succeeded(unpack(archive, to, {}, x), std::to_string(threads) + " threads: extract"))
                 same(look(in), look(to), std::to_string(threads) + " threads");
             Bytes now = contents_of(archive);
-            static std::map<Level, Bytes> one;
-            auto& ref = one[l];
+            static std::map<std::string, Bytes> one;
+            auto& ref = one[name_of(l)];
             if (ref.empty()) {
                 ref = std::move(now);
             } else {
@@ -475,7 +556,9 @@ void test_agenda(Context& c) {
       public:
         Together(Agenda& agenda, Count& count, int portions, bool big)
             : agenda_(agenda), count_(count), left_(portions), big_(big) {}
-        bool large() const noexcept override { return big_; }
+        std::size_t memory() const noexcept override {
+            return big_ ? std::size_t{1} << 40 : std::size_t{5} << 20;
+        }
         void begin() override { ++count_.begun; }
         void work() override {
             while (left_.fetch_sub(1) > 0) {
@@ -529,6 +612,139 @@ void test_agenda(Context& c) {
     }
 }
 
+// Blocks of memory that are given back and handed out again, and the stretches that tasks use one after the
+// other: no two of them may overlap, whatever their sizes and the order they are given back in.
+void test_memory(Context& c) {
+    struct Taken {
+        std::byte* at;
+        std::size_t size;
+        std::byte mark;
+    };
+    const auto fill = [&](std::byte* p, std::size_t n, std::byte mark) {
+        // the ends and some places in between: enough to notice when something overlaps
+        for (std::size_t i = 0; i < n; i += 4096) p[i] = mark;
+        p[n - 1] = mark;
+    };
+    const auto intact = [&](const Taken& t) {
+        for (std::size_t i = 0; i < t.size; i += 4096)
+            if (t.at[i] != t.mark) return false;
+        return t.at[t.size - 1] == t.mark;
+    };
+    const auto exercise = [&](const std::string& what, int steps, std::size_t most, bool like_a_pile) {
+        std::vector<Taken> all;
+        for (int i = 0; i < steps; ++i) {
+            if (all.empty() || c.rng() % 5 < 3) {
+                const std::size_t n = 1 + c.rng() % (1 + c.rng() % most);
+                Taken t{static_cast<std::byte*>(memory::take(n)), n, static_cast<std::byte>(c.rng())};
+                check(reinterpret_cast<std::uintptr_t>(t.at) % 64 == 0, what + ": aligned");
+                fill(t.at, n, t.mark);
+                all.push_back(t);
+            } else {
+                const std::size_t k = like_a_pile ? all.size() - 1 : c.rng() % all.size();
+                check(intact(all[k]), what + ": contents stay");
+                memory::give(all[k].at, all[k].size);
+                all.erase(all.begin() + static_cast<std::ptrdiff_t>(k));
+            }
+        }
+        for (const Taken& t : all) {
+            check(intact(t), what + ": contents stay until the end");
+            memory::give(t.at, t.size);
+        }
+    };
+    const int rounds = c.quick ? 20 : 200;
+    for (int round = 0; round < rounds; ++round) {
+        exercise("blocks", 60, round % 4 ? 3'000'000 : 60'000'000, false);
+        {
+            memory::Arena arena;
+            for (int again = 0; again < 3; ++again) {
+                const memory::Arena::Use use(arena);
+                exercise("a pile", 60, 6'000'000, true);
+                exercise("in any order", 30, 3'000'000, false);
+                const memory::Arena::Outside outside;
+                exercise("outside", 10, 1'000'000, false);
+            }
+            {
+                // more than there is room for comes from elsewhere
+                const memory::Arena::Use use(arena);
+                exercise("too much", 8, 100'000'000, false);
+            }
+        }
+        if (round % 5 == 0) {
+            Pool pool(3);
+            trim_memory(pool);
+        }
+    }
+    memory::trim();
+    check(memory::usage().kept == 0, "nothing is kept in the end");
+
+    // What threads of a pool have for themselves is gone when the pool is.
+    struct Tracked {
+        std::atomic<int>* alive = nullptr;
+        ~Tracked() {
+            if (alive) --*alive;
+        }
+    };
+    std::atomic<int> alive{0}, used{0};
+    {
+        Pool pool(6);
+        pool.each(500, Priority::normal, [&](std::size_t) {
+            thread_local PerThread<Tracked> own;
+            Tracked& mine = *own;
+            if (!mine.alive) mine.alive = &alive, ++alive;
+            ++used;
+        });
+        check(used == 500 && alive >= 1 && alive <= 6, "one for each thread");
+    }
+    check(alive == 0, "all are gone with the pool");
+}
+
+// A file that is filled through several views, which are let go of one by one while others are still in use.
+void fill_in_parts(Context& c, const fs::path& path, std::uint64_t part, std::uint64_t size) {
+    const std::string what = "views of " + std::to_string(size) + " bytes";
+    Bytes data(size);
+    for (std::size_t i = 0; i < size; i += 8) {
+        const std::uint64_t x = i * 0x9E3779B97F4A7C15;
+        std::memcpy(data.data() + i, &x, std::min<std::size_t>(8, size - i));
+    }
+    auto file = io::File::create(path, true);
+    if (!succeeded(file, what)) return;
+    {
+        auto m = io::Mapping::in_parts(*file, size);
+        if (!succeeded(m, what)) return;
+        if (check(m->valid(), what + ": mapped"); !m->valid()) return;
+        const std::size_t views = static_cast<std::size_t>((size + part - 1) / part);
+        std::vector<std::size_t> order(views);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::ranges::shuffle(order, c.rng);
+        const std::size_t early = c.rng() % (views + 1);
+        for (const std::size_t v : order) {
+            const std::size_t at = v * part, n = std::min<std::size_t>(part, size - at);
+            check(m->put(at, data.data() + at, n), what + ": written");
+        }
+        for (std::size_t k = 0; k < early; ++k) {
+            m->let_go(order[k]);
+            for (std::size_t j = k + 1; views > 1 && j < views; ++j) {  // the others are still there
+                const std::size_t at = order[j] * part, n = std::min<std::size_t>(4096, size - at);
+                check(!std::memcmp(m->data() + at, data.data() + at, n), what + ": the others stay");
+            }
+        }
+        io::Mapping other = std::move(*m);
+        check(other.valid() && !m->valid(), what + ": moved");
+    }
+    file->close();
+    check(load(path) == data, what + ": all of it has arrived");
+}
+
+void test_views(Context& c) {
+    Scratch s(c.base, "views");
+    for (const std::uint64_t part : {std::uint64_t{1} << 20, std::uint64_t{16} << 20}) {
+        const Parts parts(part);
+        for (const std::uint64_t size :
+             {std::uint64_t{300'000}, part - 1, part, part + 1, 2 * part, 3 * part - 4096, 3 * part + 5000})
+            fill_in_parts(c, s / "file", part, size);
+    }
+}
+
 // On disks that are not run by one of Microsoft's file systems nothing is mapped into memory. Everything has
 // to come out the same.
 void test_unmapped(Context& c) {
@@ -545,9 +761,9 @@ void test_unmapped(Context& c) {
         ~Pretend() { io::never_map(false); }
     };
     CreateOptions o;
-    for (const Level l : {Level::store, Level::fast, Level::balanced}) {
+    for (const Way& l : {kStore, kFast, kBalanced, kLittle, kMuch}) {
         const std::string what = name_of(l);
-        o.level = l;
+        l.choose(o);
         const fs::path usual = s / ("usual-" + what + ".furl"), plain = s / ("plain-" + what + ".furl");
         if (!succeeded(pack(usual, in, o), what)) return;
         const fs::path to = s.fresh(), back = s.fresh();
@@ -611,9 +827,9 @@ void test_moving_targets(Context& c) {
 void test_real(Context& c) {
     Scratch s(c.base, "real");
     for (const fs::path& folder : c.real)
-        for (Level l : kLevels) {
+        for (const Way& l : kWays) {
             CreateOptions o;
-            o.level = l;
+            l.choose(o);
             const fs::path archive = s / "real.furl";
             const Input in{folder, L"it"};
             const std::string what = folder.filename().string() + ", " + name_of(l);
@@ -648,8 +864,11 @@ int main(int argc, char** argv) {
                                             {"names", test_names},
                                             {"moving", test_moving_targets},
                                             {"agenda", test_agenda},
+                                            {"memory", test_memory},
+                                            {"views", test_views},
                                             {"unmapped", test_unmapped},
                                             {"big", test_big},
                                             {"real", test_real}};
+    io::part_size(std::uint64_t{1} << 20);  // so that many files have several
     return test::run(argc, argv, kTests);
 }

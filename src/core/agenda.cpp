@@ -22,7 +22,9 @@ namespace {
 
 }  // namespace
 
-Agenda::Agenda(Pool& pool) : pool_(pool), caches_(cache_groups().size()) {}
+Agenda::Agenda(Pool& pool) : pool_(pool), caches_(cache_groups().size()) {
+    for (usize i = 0; i < caches_.size(); ++i) caches_[i].room = cache_groups()[i].bytes / 3 * 2;
+}
 
 void Agenda::run(usize n, std::function<void(usize)> body, usize threads) {
     body_ = std::move(body);
@@ -33,7 +35,10 @@ void Agenda::run(usize n, std::function<void(usize)> body, usize threads) {
     const auto forget_the_rest = [this] {
         teams_.clear();
         short_.clear();
-        for (Cache& c : caches_) c = {};
+        for (Cache& c : caches_) {
+            c.teams.clear();
+            c.taken = 0;
+        }
     };
     try {
         pool_.each(std::min<usize>(threads, pool_.size()), Priority::normal, [this](usize) { work(); });
@@ -78,59 +83,78 @@ void Agenda::perform(std::unique_lock<std::mutex>& lock, F&& f) {
     if (--busy_ == 0 || e) wake_.notify_all();
 }
 
-bool Agenda::join_team(std::unique_lock<std::mutex>& lock, usize cache) {
+bool Agenda::begin_team(std::unique_lock<std::mutex>& lock, usize cache) {
+    if (teams_.empty()) return false;
     Cache& here = caches_[cache];
-    std::shared_ptr<Running> team = here.open;
-    if (!team) {
-        if (teams_.empty() || here.full) return false;
-        team = std::make_shared<Running>();
-        team->team = std::move(teams_.front());
-        teams_.pop_front();
-        here.full = team->team->large();
-        bool ready = false;
-        perform(lock, [&] {
-            const StayNear near_cache(cache_groups()[cache]);
-            team->team->begin();
-            ready = true;
-        });
-        if (!ready) return true;
-        here.open = team;
-        wake_.notify_all();
-    }
+    const usize memory = teams_.front()->memory();
+    if (here.taken && here.taken + memory > here.room) return false;
+    const auto team = std::make_shared<Running>(std::move(teams_.front()), memory);
+    teams_.pop_front();
+    here.teams.push_back(team);
+    here.taken += memory;
+    bool ready = false;
+    perform(lock, [&] {
+        const StayNear near_cache(cache_groups()[cache]);
+        team->team->begin();
+        ready = true;
+    });
+    if (!ready) return true;
+    team->open = true;
+    if (waiting_) wake_.notify_all();
+    take_part(lock, cache, team);
+    return true;
+}
+
+bool Agenda::join_team(std::unique_lock<std::mutex>& lock, usize cache) {
+    std::shared_ptr<Running> best;
+    for (const auto& t : caches_[cache].teams)
+        if (t->open && (!best || t->inside < best->inside)) best = t;
+    if (!best) return false;
+    take_part(lock, cache, best);
+    return true;
+}
+
+void Agenda::take_part(std::unique_lock<std::mutex>& lock, usize cache,
+                       const std::shared_ptr<Running>& team) {
     ++team->inside;
     perform(lock, [&] {
         const StayNear near_cache(cache_groups()[cache]);
         team->team->work();
     });
-    if (here.open == team) here.open.reset();  // nothing left to begin
-    if (--team->inside) return true;
-    const bool large = team->team->large();
+    team->open = false;  // nothing left to begin
+    if (--team->inside) return;
     if (!error_) perform(lock, [&] { team->team->end(); });
     perform(lock, [&] { team->team.reset(); });  // without the lock: it may have a lot of memory to give back
-    if (large) here.full = false;
-    wake_.notify_all();
-    return true;
+    Cache& here = caches_[cache];
+    std::erase(here.teams, team);
+    here.taken -= team->memory;
+    if (waiting_) wake_.notify_all();
 }
 
 void Agenda::work() {
     std::unique_lock lock(mutex_);
+
     for (;;) {
         if (!error_) {
-            if (next_ < count_) {
-                const usize i = next_++;
-                perform(lock, [&] { body_(i); });
-                continue;
-            }
+            const usize cache = cache_here();
+            if (begin_team(lock, cache)) continue;
             if (!short_.empty()) {
                 auto task = std::move(short_.front());
                 short_.pop_front();
                 perform(lock, task);
                 continue;
             }
-            if (join_team(lock, cache_here())) continue;
+            if (next_ < count_) {
+                const usize i = next_++;
+                perform(lock, [&] { body_(i); });
+                continue;
+            }
+            if (join_team(lock, cache)) continue;
         }
         if (busy_ == 0) return;
+        ++waiting_;
         wake_.wait(lock);
+        --waiting_;
     }
 }
 

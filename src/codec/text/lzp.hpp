@@ -26,7 +26,8 @@ struct LzpWorkspace {
 
 // Returns the output size; two header bytes hold the escape symbol and min_length / 8. `in` must be readable
 // kSlack bytes past n.
-usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& ws);
+// With `if_promising` it stops and returns n when the first eighth has shown next to no repeats.
+usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& ws, bool if_promising = false);
 
 // Restores the original into out (at most capacity bytes, kSlack more are clobbered) and returns its size,
 // or SIZE_MAX when the input is damaged. `in` must be readable kSlack bytes past n.

@@ -24,6 +24,10 @@ namespace furl::io {
 // Files are only mapped into memory on disks that one of Microsoft's own file systems runs. This treats all
 // disks as if they were run by something else, for tests.
 void never_map(bool never) noexcept;
+// Big files that are being made are mapped in parts of so many bytes: 16 MB unless a test wants something
+// else, always a multiple of kHashLeaf. Not to be changed while anything is extracted.
+[[nodiscard]] u64 part_size() noexcept;
+void part_size(u64 bytes) noexcept;
 
 class File {
   public:
@@ -45,10 +49,6 @@ class File {
     [[nodiscard]] static Result<File> open(const fs::path& path, bool keep_still = false);
     // Fails with Errc::already_exists unless `replace`.
     [[nodiscard]] static Result<File> create(const fs::path& path, bool replace);
-
-    // The same file once more, to be mapped, and so that nobody can change it as long as this one is open.
-    // Empty if somebody could at the moment, or if files should not be mapped on that disk.
-    [[nodiscard]] File held_still() const;
 
     [[nodiscard]] explicit operator bool() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] const fs::path& path() const noexcept { return path_; }
@@ -117,14 +117,13 @@ class FrontToBack {
 class Mapping {
   public:
     Mapping() = default;
-    Mapping(Mapping&& o) noexcept
-        : view_(std::exchange(o.view_, nullptr)),
-          section_(std::exchange(o.section_, nullptr)),
-          data_(std::exchange(o.data_, nullptr)) {}
+    Mapping(Mapping&& o) noexcept { *this = std::move(o); }
     Mapping& operator=(Mapping&& o) noexcept {
         std::swap(view_, o.view_);
         std::swap(section_, o.section_);
         std::swap(data_, o.data_);
+        std::swap(part_, o.part_);
+        gone_.swap(o.gone_);
         return *this;
     }
     ~Mapping() { close(); }
@@ -132,6 +131,13 @@ class Mapping {
     // files written through mappings should not be written to in other ways as well.
     [[nodiscard]] static Result<Mapping> for_writing(const File& file, u64 offset, u64 size,
                                                      bool small_too = false);
+    // The same for the first `size` bytes of a file, in parts that lie side by side in memory, if the system
+    // can do that. A single view of everything would be a lot of work for one thread in the end, while all
+    // others have nothing left to do.
+    [[nodiscard]] static Result<Mapping> in_parts(const File& file, u64 size);
+    // Nobody is going to touch bytes [part * part_size(), (part + 1) * part_size()) any more. For every part
+    // at most once, by any thread. Does nothing when there is only one view.
+    void let_go(usize part) noexcept;
     [[nodiscard]] bool valid() const noexcept { return data_ != nullptr; }
     // The memory itself. Touching it raises an exception of the operating system when the disk fails, see
     // run_with_disk().
@@ -141,9 +147,13 @@ class Mapping {
     void close() noexcept;
 
   private:
+    [[nodiscard]] static Result<void*> section_of(const File& file, u64 size);
+
     void* view_ = nullptr;
     void* section_ = nullptr;
     u8* data_ = nullptr;
+    u64 part_ = 0;              // size of the parts
+    std::vector<char> gone_{};  // for each of several, whether it was let go of
 };
 
 // A stretch of a file as memory to read from. Reading raises an exception of the operating system when the

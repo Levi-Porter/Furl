@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
                         [&](unsigned group, unsigned k, unsigned, std::optional<bwt::InverseJob>& job) {
                             Block& b = blocks[(group + k * count) % variety];
                             job.emplace(b.transformed.get(), b.text.size, b.starts.data(), team_lanes,
-                                        b.back.get(), ws[group]);
+                                        b.back.get(), ws[group], true);
                             return b.text.size;
                         });
                     if (s.bytes_per_second > best.bytes_per_second) best = s;

@@ -35,6 +35,16 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_CXX_COMPILER": "cl" }
     },
     {
+      "name": "asan",
+      "inherits": "msvc",
+      "displayName": "Visual Studio compiler with AddressSanitizer, for the tests",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "/fsanitize=address /DFURL_PLAIN_MEMORY /Zi /EHsc",
+        "CMAKE_EXE_LINKER_FLAGS": "/DEBUG /INCREMENTAL:NO"
+      }
+    },
+    {
       "name": "ui",
       "inherits": "release",
       "displayName": "App with a fake engine, for UI work",
@@ -45,6 +55,7 @@
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "msvc", "configurePreset": "msvc" },
+    { "name": "asan", "configurePreset": "asan" },
     { "name": "trace", "configurePreset": "trace" },
     { "name": "appdev", "configurePreset": "appdev" },
     { "name": "ui", "configurePreset": "ui" }

@@ -34,7 +34,9 @@ struct Sequence {
     u32 distance;
 };
 
-enum class Effort : u8 { fast, normal, thorough };
+// quick: the search of the quick codec, only within a block and without far matches; for blocks up to
+// quick::kMaxBlock
+enum class Effort : u8 { quick, fast, normal, thorough };
 
 // Working memory of encode() and decode(), sized by the block. Keep it for the next one.
 struct Workspace {
@@ -48,7 +50,7 @@ struct Workspace {
     Buffer<FarMatch> hints;  // for FarIndex::matches()
     std::vector<Sequence> sequences;
     Buffer<u32> tables;         // of the match finder
-    Buffer<u8> search;          // for the cheapest way through the block
+    Buffer<u8> search;          // for the cheapest way through the block, or what the quick search finds
     Buffer<u32> pairs;          // how often a byte follows another one
     Buffer<u8> literal_prices;  // what it costs to code it then
 };

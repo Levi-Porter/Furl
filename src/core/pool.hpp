@@ -82,6 +82,31 @@ class Pool {
         if (shared->error) std::rethrow_exception(shared->error);
     }
 
+    // The same for a few long tasks, one by one, so that more urgent work of others comes in between. Not for
+    // callers from the pool.
+    template <class Body>
+    void each_apart(usize n, Priority priority, Body&& body) {
+        if (n == 0) return;
+        struct Shared {
+            std::atomic<usize> next{0}, left;
+            std::mutex mutex;
+            std::exception_ptr error;
+        };
+        const auto shared = std::make_shared<Shared>();
+        shared->left = n;
+        submit_all(priority, n, [shared, &body] {
+            try {
+                run_with_disk([&] { body(shared->next.fetch_add(1, std::memory_order_relaxed)); });
+            } catch (...) {
+                std::scoped_lock lock(shared->mutex);
+                if (!shared->error) shared->error = std::current_exception();
+            }
+            if (shared->left.fetch_sub(1, std::memory_order_acq_rel) == 1) shared->left.notify_all();
+        });
+        for (usize left; (left = shared->left.load(std::memory_order_acquire)) != 0;) shared->left.wait(left);
+        if (shared->error) std::rethrow_exception(shared->error);
+    }
+
   private:
     // All of them or, when memory runs out, none: whoever submits them lends them things that only live until
     // they end.

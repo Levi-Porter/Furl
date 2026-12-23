@@ -27,6 +27,7 @@ class ByteWriter {
         bytes(b);
     }
     [[nodiscard]] std::vector<u8>& data() noexcept { return out_; }
+    [[nodiscard]] const std::vector<u8>& data() const noexcept { return out_; }
     [[nodiscard]] usize size() const noexcept { return out_.size(); }
 
   private:

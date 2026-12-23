@@ -63,22 +63,24 @@ usize common_backward(const u8* a, const u8* b, usize most) noexcept {
 
 }  // namespace
 
-void RepeatFinder::sample(const u8* raw, usize index, usize more) {
+void RepeatFinder::sample(usize index, std::span<const Window> windows, bool sparse) {
     FURL_SPAN("dedup sample");
     thread_local std::vector<Sample> found;
     found.clear();
-    const usize begin = index * kStretch;
-    usize end = std::min(size_, begin + kStretch) + std::min(more, kWindow);
-    end = end > begin + kWindow ? end - kWindow : begin;
-    const auto take = [&](usize i) FURL_INLINE_LAMBDA {
-        if (load<u64>(raw + i) == load<u64>(raw + i + 1))
-            return;  // inside a run of one byte everything looks alike
-        found.push_back({static_cast<u32>(hash_window(raw + i)), static_cast<u32>(i)});
-    };
-    for (usize i = begin; i < end; i += 32) {
-        u32 m = chosen(raw + i);
-        if FURL_UNLIKELY (end - i < 32) m &= (1u << (end - i)) - 1;
-        for (; m; m &= m - 1) take(i + static_cast<usize>(std::countr_zero(m)));
+    for (const Window& w : windows) {
+        if (w.size <= kWindow) continue;
+        const usize end = w.size - kWindow;
+        const auto take = [&](usize i) FURL_INLINE_LAMBDA {
+            if (load<u64>(w.bytes + i) == load<u64>(w.bytes + i + 1))
+                return;  // inside a run of one byte everything looks alike
+            const u32 hash = static_cast<u32>(hash_window(w.bytes + i));
+            if (!sparse || hash % 4 == 0) found.push_back({hash, static_cast<u32>(w.at + i)});
+        };
+        for (usize i = 0; i < end; i += 32) {
+            u32 m = chosen(w.bytes + i);
+            if FURL_UNLIKELY (end - i < 32) m &= (1u << (end - i)) - 1;
+            for (; m; m &= m - 1) take(i + static_cast<usize>(std::countr_zero(m)));
+        }
     }
     Stretch& s = stretches_[index];
     for (const Sample& x : found) ++s.bounds[(x.hash >> (32 - kPartitionBits)) + 1];
@@ -92,13 +94,14 @@ void RepeatFinder::sample(const u8* raw, usize index, usize more) {
 // Repeats must have this length to be worth a copy. Block sorting sees what is up to a few megabytes away and
 // LZ all of its lane, and both make more of a repeat than a copy does, which also tears apart what surrounds
 // it. Data that is packed already will hardly shrink otherwise and may go out as it is.
-[[nodiscard]] u64 shortest_copy(const Survey::Cell& cell, u64 distance) noexcept {
-    constexpr u64 kReach = u64{8} << 20, kLong = u64{64} << 10;
-    if (cell.dense || (is_text(cell.look) && distance > kReach)) return kShortestCopy;
-    return kLong;
+[[nodiscard]] u64 shortest_copy(const Survey::Cell& cell, u64 distance,
+                                const RepeatFinder::OfText& text) noexcept {
+    constexpr u64 kLong = u64{64} << 10;
+    if (is_text(cell.look) && distance > text.reach) return text.shortest;
+    return cell.dense ? kShortestCopy : kLong;
 }
 
-RepeatFinder::Repeats RepeatFinder::find(ByteSpan raw, const Survey& survey, Pool& pool) {
+RepeatFinder::Repeats RepeatFinder::find(ByteSpan raw, const Survey& survey, const OfText& text, Pool& pool) {
     Repeats result;
     std::vector<Copy>& out = result.copies;
     if (raw.size() < 2 * kShortestCopy) return result;
@@ -155,7 +158,8 @@ RepeatFinder::Repeats RepeatFinder::find(ByteSpan raw, const Survey& survey, Poo
             const usize n = common_forward(data + from, data + to,
                                            static_cast<usize>(std::min<u64>(raw.size() - to, to - from)));
             while (cell != cells.end() && cell->offset <= p.at) ++cell;
-            if (n < (cell == cells.begin() ? kShortestCopy : shortest_copy(*std::prev(cell), to - from))) {
+            if (n <
+                (cell == cells.begin() ? kShortestCopy : shortest_copy(*std::prev(cell), to - from, text))) {
                 hopeless = p.at + std::max<u64>(
                                       16, n / 4);  // the next samples most likely belong to the same repeat
                 if (n < kShortestCopy) continue;

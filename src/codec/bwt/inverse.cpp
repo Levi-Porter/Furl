@@ -602,12 +602,15 @@ class Phase {
 
 // Whether a plain table for a block of n characters would be too large for the cache that the threads share.
 // As a rule two blocks are in there, since some threads begin the next one while others complete the last:
-// transform, text and plain table of both take 12 n bytes. Measured with an L3 cache of 32 MB.
-bool needs_packing(u32 n) {
+// transform, text and plain table of both take 12 n bytes. Measured with an L3 cache of 32 MB. If more of
+// them share it, or others work there, smaller ones do not fit either: with 8 blocks of 1 MB, packed tables
+// are three times as fast.
+bool needs_packing(u32 n, bool crowded) {
 #ifdef FURL_BWT_CHECKS
+    static_cast<void>(crowded);
     return n % 4 != 0;  // for small ones, too, so that it gets something to do
 #else
-    return n > 5u << 19;
+    return n > (crowded ? 1u << 19 : 5u << 19);
 #endif
 }
 
@@ -616,11 +619,12 @@ constexpr u32 kLinesPerPortion = 2048;
 }  // namespace
 
 struct InverseJob::State {
-    State(const u8* bwt_, std::size_t n_, const u32* starts_, unsigned lanes_, u8* text_, Workspace& ws)
+    State(const u8* bwt_, std::size_t n_, const u32* starts_, unsigned lanes_, u8* text_, Workspace& ws,
+          bool crowded)
         : bwt(bwt_), starts(starts_), text(text_), lanes(lanes_), valid(plausible(n_, starts_, lanes_)) {
         if (!valid || n_ == 0) return;
         n = static_cast<u32>(n_);
-        is_packed = needs_packing(n);
+        is_packed = needs_packing(n, crowded);
         parts = Parts(n, is_packed ? kPartRows : std::max(n / kMostParts + 1, kLeastPart), starts[0]);
         std::byte* const memory =
             ws.reserve(parts.bytes() + (is_packed ? PackedTable::bytes(n) : std::size_t{n} * sizeof(u32)));
@@ -676,9 +680,13 @@ struct InverseJob::State {
 };
 
 InverseJob::InverseJob(const u8* bwt, std::size_t n, const u32* starts, unsigned lanes, u8* text,
-                       Workspace& ws)
-    : state_(std::make_unique<State>(bwt, n, starts, lanes, text, ws)) {}
+                       Workspace& ws, bool crowded)
+    : state_(std::make_unique<State>(bwt, n, starts, lanes, text, ws, crowded)) {}
 InverseJob::~InverseJob() = default;
+std::size_t InverseJob::memory(std::size_t n, bool crowded) noexcept {
+    return n * 2 + (needs_packing(static_cast<u32>(n), crowded) ? PackedTable::bytes(static_cast<u32>(n))
+                                                                : n * sizeof(u32));
+}
 
 void InverseJob::work() noexcept {
     State& s = *state_;

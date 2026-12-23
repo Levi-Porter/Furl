@@ -25,6 +25,9 @@ class Target {
     // Memory that is the content of `item` from `offset` on, if there is such a thing. Data that is decoded
     // right into it does not go through write().
     [[nodiscard]] virtual u8* direct(u32 /*item*/, u64 /*offset*/) { return nullptr; }
+    // Bytes [part * n, (part + 1) * n) of an item are complete, with n = io::part_size(), and nobody is going
+    // to look at them again.
+    virtual void let_go(u32 /*item*/, usize /*part*/) {}
     // The whole content has been written and its checksum agrees (or not).
     virtual void close(u32 item, bool good) = 0;
     // Nothing comes for this item, or nothing more, and why.

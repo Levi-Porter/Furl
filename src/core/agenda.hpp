@@ -16,13 +16,12 @@ namespace furl {
 
 class Agenda {
   public:
-    // Something that several threads do together, all of them near the same cache.
+    // Something that keeps a good part of a cache busy, and that several threads near it can do together.
     class Team {
       public:
         virtual ~Team() = default;
-        // Whether two of them would be too much for one cache.
-        [[nodiscard]] virtual bool large() const noexcept = 0;
-        virtual void begin() = 0;  // one thread, before all others
+        [[nodiscard]] virtual usize memory() const noexcept = 0;  // bytes that it goes through at random
+        virtual void begin() = 0;                                 // one thread, before all others
         virtual void
         work() = 0;  // any number of threads, each at any time; returns when there is nothing left to begin
         virtual void end() = 0;  // one thread, when all have returned
@@ -35,27 +34,33 @@ class Agenda {
     // job is done sooner by few threads than all of them can be woken.
     void run(usize n, std::function<void(usize)> body, usize threads = ~usize{0});
 
-    // To be called by tasks. Both come after the long tasks: first the short ones, which are the end of
-    // something and set memory free, then teams.
+    // To be called by tasks. A team is begun by one thread as soon as there is room for it in a cache: more
+    // of them at a time would only make each other wait for the memory. Short tasks come next, they are the
+    // end of something and set memory free, and then the long ones. When nothing else is left, threads join
+    // the teams.
     void add(std::unique_ptr<Team> team);
     void add(std::move_only_function<void()> short_task);
 
   private:
     struct Running {
         std::unique_ptr<Team> team;
+        usize memory = 0;
         unsigned inside = 0;
+        bool open = false;  // ready for others, and there is something left to begin
     };
     struct Cache {
-        std::shared_ptr<Running> open;  // the team that can be joined
-        bool full = false;              // a large one is there
+        std::vector<std::shared_ptr<Running>> teams;
+        usize taken = 0, room = 0;  // bytes
     };
 
     void work();
     // Calls f() without the lock; exceptions end up in error_.
     template <class F>
     void perform(std::unique_lock<std::mutex>& lock, F&& f);
-    // False if there is no team for a thread near this cache.
+    // False if there is no team that a thread near this cache can begin or join.
+    bool begin_team(std::unique_lock<std::mutex>& lock, usize cache);
     bool join_team(std::unique_lock<std::mutex>& lock, usize cache);
+    void take_part(std::unique_lock<std::mutex>& lock, usize cache, const std::shared_ptr<Running>& team);
 
     Pool& pool_;
     std::mutex mutex_;
@@ -65,7 +70,8 @@ class Agenda {
     std::deque<std::unique_ptr<Team>> teams_;
     std::deque<std::move_only_function<void()>> short_;
     std::vector<Cache> caches_;
-    usize busy_ = 0;  // threads that are doing something and may add to the agenda
+    usize busy_ = 0;     // threads that are doing something and may add to the agenda
+    usize waiting_ = 0;  // threads that have found nothing to do
     std::exception_ptr error_;
 };
 

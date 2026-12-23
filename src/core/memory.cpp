@@ -27,19 +27,61 @@ Store& store() {
 }
 
 thread_local bool t_goodbye = false;
+thread_local Arena* t_arena = nullptr;
 
-// Pages of 64 KB if the system has them: touched for the first time, they cost half as much as sixteen small
-// ones.
+// In front of what the caller sees.
+struct Head {
+    std::size_t size;   // of the whole block, or 0 if it belongs to an Arena
+    std::size_t slice;  // it consists of allocations of this size, one behind the other, if not 0
+};
+static_assert(sizeof(Head) <= kHead);
+
+// The system takes an allocation apart in a single thread, so big blocks consist of several.
+inline constexpr std::size_t kSlice = std::size_t{8} << 20;
+
+template <class F>
+void each_piece(void* block, F&& f) {
+    const Head head = *static_cast<Head*>(block);
+    const std::size_t step = head.slice ? head.slice : head.size;
+    for (std::size_t at = 0; at < head.size; at += step) f(static_cast<std::byte*>(block) + at);
+}
+
+// `bytes` is a multiple of 64 KB. Null if there is no memory.
 void* fresh(std::size_t bytes) noexcept {
     using Allocate = void*(WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
     static const auto allocate = reinterpret_cast<Allocate>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
-    constexpr ULONG k64KPages = 0x20400000;  // MEM_64K_PAGES
-    if (allocate)
-        if (void* p = allocate(nullptr, nullptr, bytes, MEM_RESERVE | MEM_COMMIT | k64KPages, PAGE_READWRITE,
-                               nullptr, 0))
-            return p;
-    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // Pages of 64 KB if the system has them: touched for the first time, they cost half as much as sixteen
+    // small ones.
+    constexpr ULONG kWay = MEM_RESERVE | MEM_COMMIT, k64KPages = 0x20400000;  // MEM_64K_PAGES
+    const auto one = [&](void* at, std::size_t size, ULONG way) -> void* {
+        if (!allocate) return nullptr;
+        void* const p = allocate(nullptr, at, size, way | k64KPages, PAGE_READWRITE, nullptr, 0);
+        return p ? p : allocate(nullptr, at, size, way, PAGE_READWRITE, nullptr, 0);
+    };
+    if (allocate && bytes >= 2 * kSlice) {
+        std::byte* const base = static_cast<std::byte*>(allocate(
+            nullptr, nullptr, bytes, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+        std::size_t at = 0;
+        for (; base && at < bytes; at += kSlice) {
+            const bool last = bytes - at <= kSlice;
+            const bool apart = last || VirtualFree(base + at, kSlice, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            if (apart && one(base + at, std::min(kSlice, bytes - at), kWay | MEM_REPLACE_PLACEHOLDER))
+                continue;
+            if (apart && !last) VirtualFree(base + at + kSlice, 0, MEM_RELEASE);
+            VirtualFree(base + at, 0, MEM_RELEASE);
+            while (at) VirtualFree(base + (at -= kSlice), 0, MEM_RELEASE);
+            break;
+        }
+        if (at >= bytes) {
+            *reinterpret_cast<Head*>(base) = {bytes, kSlice};
+            return base;
+        }
+    }
+    void* p = one(nullptr, bytes, kWay);
+    if (!p) p = VirtualAlloc(nullptr, bytes, kWay, PAGE_READWRITE);
+    if (p) *static_cast<Head*>(p) = {bytes, 0};
+    return p;
 }
 
 }  // namespace
@@ -51,6 +93,8 @@ void* take(std::size_t bytes) {
 #endif
     if (bytes < kBig) return ::operator new(bytes, std::align_val_t{64});
     if (bytes > PTRDIFF_MAX / 2) throw std::bad_alloc();
+    if (t_arena)
+        if (void* const p = t_arena->take(bytes)) return p;
     // sizes in steps of an eighth, so that similar requests can share blocks
     std::size_t size = bytes + kHead;
     const std::size_t step = std::max(std::bit_floor(size) / 8, std::size_t{64} << 10);
@@ -85,7 +129,6 @@ void* take(std::size_t bytes) {
             s.usage.in_use -= size;
             throw std::bad_alloc();
         }
-        *static_cast<std::size_t*>(p) = size;
     }
     return static_cast<std::byte*>(p) + kHead;
 }
@@ -100,7 +143,8 @@ void give(void* p, std::size_t bytes) noexcept {
         return;
     }
     void* const block = static_cast<std::byte*>(p) - kHead;
-    const std::size_t size = *static_cast<std::size_t*>(block);
+    const std::size_t size = static_cast<Head*>(block)->size;
+    if (size == 0 && Arena::give(block)) return;
     Store& s = store();
     {
         const std::scoped_lock lock(s.mutex);
@@ -114,12 +158,54 @@ void give(void* p, std::size_t bytes) noexcept {
             }
         }
     }
-    VirtualFree(block, 0, MEM_RELEASE);
+    each_piece(block, release);
 }
 
 Goodbye::Goodbye() noexcept : before_(std::exchange(t_goodbye, true)) {}
 Goodbye::~Goodbye() {
     t_goodbye = before_;
+}
+void leave() noexcept {
+    t_goodbye = true;
+}
+
+Arena::~Arena() {
+    if (base_) VirtualFree(base_, 0, MEM_RELEASE);
+}
+
+void* Arena::take(std::size_t bytes) noexcept {
+    if (!base_) base_ = static_cast<std::byte*>(VirtualAlloc(nullptr, kSize, MEM_RESERVE, PAGE_NOACCESS));
+    if (!base_ || bytes > kSize - used_ - kHead) return nullptr;
+    const std::size_t end = (used_ + kHead + bytes + 63) & ~std::size_t{63};
+    if (end > there_) {
+        const std::size_t step = std::size_t{4} << 20, more = std::min((end + step - 1) / step * step, kSize);
+        if (!VirtualAlloc(base_ + there_, more - there_, MEM_COMMIT, PAGE_READWRITE)) return nullptr;
+        there_ = more;
+    }
+    std::byte* const block = base_ + used_;
+    static_assert(sizeof(Head) <= kHead);
+    *reinterpret_cast<Head*>(block) = {0, this, used_, end};
+    used_ = end;
+    return block + kHead;
+}
+
+bool Arena::give(void* block) noexcept {
+    const Head& head = *static_cast<Head*>(block);
+    if (head.none) return false;
+    if (head.arena->used_ == head.end) head.arena->used_ = head.begin;
+    return true;
+}
+
+Arena::Use::Use(Arena& arena) noexcept {
+    arena.used_ = 0;
+    t_arena = &arena;
+}
+Arena::Use::~Use() {
+    t_arena = nullptr;
+}
+Arena::Outside::Outside() noexcept : before_(std::exchange(t_arena, nullptr)) {}
+Arena::Outside::~Outside() {
+    t_arena = before_;
 }
 
 std::vector<void*> drain() {
@@ -132,17 +218,19 @@ std::vector<void*> drain() {
     }
     std::vector<void*> out;
     try {
-        out.reserve(all.size());
+        std::size_t pieces = 0;
+        for (const auto& [size, block] : all) pieces += 1 + size / kSlice;
+        out.reserve(pieces);
     } catch (...) {
-        for (const auto& [size, block] : all) release(block);
+        for (const auto& [size, block] : all) each_piece(block, release);
         return out;
     }
-    for (const auto& [size, block] : all) out.push_back(block);
+    for (const auto& [size, block] : all) each_piece(block, [&](void* piece) { out.push_back(piece); });
     return out;
 }
 
-void release(void* drained) noexcept {
-    VirtualFree(drained, 0, MEM_RELEASE);
+void release(void* piece) noexcept {
+    VirtualFree(piece, 0, MEM_RELEASE);
 }
 
 void trim() noexcept {

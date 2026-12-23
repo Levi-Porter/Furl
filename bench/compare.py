@@ -2,14 +2,14 @@
 
     python bench/compare.py [-n RUNS] [--slow] [--quick] [--cores N] [--furl PATH] [--7z PATH] [--zstd PATH] [--out table.md] input...
 
-Inputs are files or folders. zstd only knows single files, so for a folder it gets a tar file that is made beforehand and
-is not counted in its time. The tools take turns, run one at a time a little above normal priority (tools/benchlock.py), read from and
+Inputs are files or folders. zstd only knows single files, so for a folder it works together with the tar.exe of Windows, connected
+by a pipe: tar | zstd to pack, zstd | tar to unpack. The tools take turns, run one at a time a little above normal priority (tools/benchlock.py), read from and
 write to the same disk, and everything unpacked is compared with the original. Files are in the system's cache for all
 of them. The best and the middle one of all runs are shown; slow settings run less often. --slow adds the strongest
 settings of the other tools, --quick leaves out all slow ones. --cores gives every tool only so many cores, with both of
 their threads.
 """
-import argparse, ctypes, filecmp, os, shutil, statistics, subprocess, sys, tarfile, tempfile, time
+import argparse, ctypes, filecmp, os, shutil, statistics, subprocess, sys, tempfile, time
 from ctypes import wintypes
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
@@ -21,25 +21,36 @@ class Counters(ctypes.Structure):
         (n, ctypes.c_size_t) for n in ("peak_ws", "ws", "a", "b", "c", "d", "pagefile", "peak_pagefile")]
 
 
-def run(command):
-    """Wall time, processor time and peak memory of one run."""
+def run(commands):
+    """Wall time, processor time and peak memory of programs that are connected by pipes, the last one's output is not wanted."""
     start = time.perf_counter()
-    p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                         creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
-    error = p.stderr.read()
-    code = p.wait()
+    running, source = [], subprocess.DEVNULL
+    for i, command in enumerate(commands):
+        last = i + 1 == len(commands)
+        p = subprocess.Popen(command, stdin=source, stdout=subprocess.DEVNULL if last else subprocess.PIPE,
+                             stderr=subprocess.PIPE if last else subprocess.DEVNULL, creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+        if i:
+            source.close()  # it belongs to the new program alone, which notices when the other one ends
+        source = p.stdout
+        running.append(p)
+    error = running[-1].stderr.read()
+    codes = [p.wait() for p in running]
     wall = time.perf_counter() - start
-    if code:
-        sys.exit(f"{command} failed: {error.decode('utf-8', 'replace')[-500:]}")
+    if any(codes):
+        sys.exit(f"{commands} failed: {error.decode('utf-8', 'replace')[-500:]}")
     kernel = ctypes.WinDLL("kernel32")
     kernel.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
-    t = [ctypes.c_ulonglong() for _ in range(4)]
-    kernel.GetProcessTimes(int(p._handle), *[ctypes.byref(x) for x in t])
-    memory = Counters(cb=ctypes.sizeof(Counters))
     psapi = ctypes.WinDLL("psapi")
     psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
-    psapi.GetProcessMemoryInfo(int(p._handle), ctypes.byref(memory), memory.cb)
-    return wall, (t[2].value + t[3].value) / 1e7, memory.peak_ws
+    cpu = peak = 0
+    for p in running:
+        t = [ctypes.c_ulonglong() for _ in range(4)]
+        kernel.GetProcessTimes(int(p._handle), *[ctypes.byref(x) for x in t])
+        memory = Counters(cb=ctypes.sizeof(Counters))
+        psapi.GetProcessMemoryInfo(int(p._handle), ctypes.byref(memory), memory.cb)
+        cpu += (t[2].value + t[3].value) / 1e7
+        peak += memory.peak_ws
+    return wall, cpu, peak
 
 
 def size_of(path):
@@ -84,10 +95,13 @@ def main():
         k32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
         k32.SetProcessAffinityMask(k32.GetCurrentProcess(), (1 << 2 * o.cores) - 1)
 
-    # name, pack, unpack, runs; {i} input, {t} tar or input, {o} archive, {d} empty folder
-    furl = lambda level: ([o.furl, "a", "-q", level, "{o}.furl", "{i}"], [o.furl, "x", "-q", "-y", "{o}.furl", "-o", "{d}"], ".furl")
-    seven = lambda *s: ([o.seven, "a", *s, "-bso0", "-bsp0", "-y", "{o}.7z", "{i}"], [o.seven, "x", "-bso0", "-bsp0", "-y", "{o}.7z", "-o{d}"], ".7z")
-    zstd = lambda *s: ([o.zstd, "-q", "-f", *s, "{t}", "-o", "{o}.zst"], [o.zstd, "-q", "-f", "-d", "{o}.zst", "-o", "{d}/{n}"], ".zst")
+    # Commands to pack and to unpack, end of the name; {i} input, {p} folder it is in, {n} its name, {o} archive, {d} empty folder.
+    # With tar, the first one of them for a file and the second one for a folder.
+    tar = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tar.exe")
+    furl = lambda level: ([[o.furl, "a", "-q", level, "{o}.furl", "{i}"]], [[o.furl, "x", "-q", "-y", "{o}.furl", "-o", "{d}"]], ".furl")
+    seven = lambda *s: ([[o.seven, "a", *s, "-bso0", "-bsp0", "-y", "{o}.7z", "{i}"]], [[o.seven, "x", "-bso0", "-bsp0", "-y", "{o}.7z", "-o{d}"]], ".7z")
+    zstd = lambda *s: (([[o.zstd, "-q", "-f", *s, "{i}", "-o", "{o}.zst"]], [[tar, "-cf", "-", "-C", "{p}", "{n}"], [o.zstd, "-q", "-f", *s, "-", "-o", "{o}.zst"]]),
+                       ([[o.zstd, "-q", "-f", "-d", "{o}.zst", "-o", "{d}/{n}"]], [[o.zstd, "-q", "-d", "-c", "{o}.zst"], [tar, "-xf", "-", "-C", "{d}"]]), ".zst")
     tools = [("Furl -1", furl("-1"), 1), ("Furl -2 (default)", furl("-2"), 1), ("Furl -3", furl("-3"), .5)]
     if o.zstd:
         tools += [("zstd (default, -3)", zstd(), 1), ("zstd -T0", zstd("-T0"), 1), ("zstd -1", zstd("-1"), 1),
@@ -107,13 +121,11 @@ def main():
         raw, files = size_of(source)
         work = tempfile.mkdtemp(prefix="furl-compare-", dir=o.work)
         try:
-            tar = source
-            if os.path.isdir(source):
-                tar = os.path.join(work, os.path.basename(source) + ".tar")
-                with tarfile.open(tar, "w") as t:
-                    t.add(source, os.path.basename(source))
             results = {}
             for name, (pack, unpack, end), share in tools:
+                if isinstance(pack, tuple):
+                    pack, unpack = pack[os.path.isdir(source)], unpack[os.path.isdir(source)]
+                    name = name.replace("zstd", "tar + zstd") if os.path.isdir(source) else name
                 results[name] = dict(pack=[], unpack=[], size=0, memory=0, runs=max(1, round(o.n * share)), commands=(pack, unpack, end))
             for turn in range(o.n):
                 for name, r in results.items():
@@ -123,7 +135,7 @@ def main():
                     archive = os.path.join(work, "archive")
                     folder = os.path.join(work, "unpacked")
                     os.mkdir(folder)
-                    fill = lambda c: [x.format(i=source, t=tar, o=archive, d=folder, n=os.path.basename(tar)) for x in c]
+                    fill = lambda commands: [[x.format(i=source, p=os.path.dirname(source), o=archive, d=folder, n=os.path.basename(source)) for x in c] for c in commands]
                     wall, cpu, memory = run(fill(pack))
                     r["pack"].append(wall)
                     r["cpu"] = cpu
@@ -132,8 +144,7 @@ def main():
                     wall, cpu, r["memory_x"] = run(fill(unpack))
                     r["unpack"].append(wall)
                     if turn == 0:
-                        original = tar if end == ".zst" else source
-                        if not same(original, os.path.join(folder, os.path.basename(original))):
+                        if not same(source, os.path.join(folder, os.path.basename(source))):
                             sys.exit(f"{name}: what was unpacked differs from the original")
                     os.remove(archive + end)
                     shutil.rmtree(folder)

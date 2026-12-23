@@ -17,6 +17,7 @@
 #include "archive/other/other.hpp"
 #include "archive/progress.hpp"
 #include "archive/repeats.hpp"
+#include "core/aside.hpp"
 #include "core/hash.hpp"
 #include "core/trace.hpp"
 
@@ -26,7 +27,11 @@ namespace {
 using namespace archive;
 
 inline constexpr u64 kGroupSize = u64{256} << 20;
+// The thorough way needs a multiple of a group in memory. If there have to be several, smaller ones take a
+// third less of it, are done sooner and get 0.1 % larger.
+inline constexpr u64 kThoroughGroup = u64{192} << 20;
 inline constexpr usize kSlice = usize{4} << 20;  // big files are read in slices, a multiple of kHashLeaf
+inline constexpr usize kWorthMapping = usize{8} << 20;
 
 [[nodiscard]] u64 now_filetime() noexcept {
     FILETIME t;
@@ -44,40 +49,6 @@ inline constexpr usize kSlice = usize{4} << 20;  // big files are read in slices
     key += f.name;
     return io::lower(std::move(key));
 }
-
-// Something that is made by a thread of its own. std::async does the same, but its state throws in the
-// destructor when memory runs out inside of it, and that ends the program.
-template <class T>
-class Aside {
-  public:
-    Aside() = default;
-    template <class F>
-    explicit Aside(F make) : slot_(std::make_unique<Slot>()) {
-        thread_ = std::jthread([to = slot_.get(), make = std::move(make)] {
-            try {
-                to->value.emplace(make());
-            } catch (...) {
-                to->error = std::current_exception();
-            }
-        });
-    }
-    [[nodiscard]] bool valid() const noexcept { return slot_ != nullptr; }
-    // Waits for it. Can be called once.
-    [[nodiscard]] T get() {
-        thread_.join();
-        const std::unique_ptr<Slot> slot = std::move(slot_);
-        if (slot->error) std::rethrow_exception(slot->error);
-        return std::move(*slot->value);
-    }
-
-  private:
-    struct Slot {
-        std::optional<T> value;
-        std::exception_ptr error;
-    };
-    std::unique_ptr<Slot> slot_;
-    std::jthread thread_;  // ends before what it writes to
-};
 
 struct Source {
     io::Found found;
@@ -172,6 +143,11 @@ class Writer {
         pool_.each(empty.size(), Priority::normal,
                    [&](usize k) { io::refresh_size(sources[empty[k]].found); });
 
+        u64 bytes = 0;
+        for (const Source& s : sources) bytes += s.found.size;
+        thorough_ = options_.level == Level::maximum ||
+                    (options_.level == Level::balanced && bytes <= sources.size() * patience.file);
+
         std::vector<std::pair<std::wstring, usize>> order;
         for (usize i = 0; i < sources.size(); ++i) order.emplace_back(sort_key(sources[i].found), i);
         std::ranges::sort(order);
@@ -180,19 +156,19 @@ class Writer {
         std::vector<std::vector<PartRef>> plan;
         std::vector<u64> sizes;
         const u64 first = stream_;
-        u64 fill = kGroupSize;
+        const u64 most = thorough_ && bytes > kGroupSize ? kThoroughGroup : kGroupSize;
+        u64 fill = most;
         for (const auto& [key, i] : order) {
             Source& s = sources[i];
             s.start = stream_;
             s.leaves.resize(static_cast<usize>((s.found.size + kHashLeaf - 1) / kHashLeaf));
             for (u64 at = 0; at < s.found.size;) {
-                if (fill >= kGroupSize ||
-                    (at == 0 && fill + s.found.size > kGroupSize && s.found.size <= kGroupSize / 4)) {
+                if (fill >= most || (at == 0 && fill + s.found.size > most && s.found.size <= most / 4)) {
                     plan.emplace_back();
                     sizes.push_back(0);
                     fill = 0;
                 }
-                const u64 room = std::max<u64>((kGroupSize - fill) & ~(kHashLeaf - 1), kHashLeaf);
+                const u64 room = std::max<u64>((most - fill) & ~(kHashLeaf - 1), kHashLeaf);
                 const u64 n = std::min(s.found.size - at, room);
                 plan.back().push_back({i, fill, n, at});
                 at += n;
@@ -241,8 +217,12 @@ class Writer {
 
         const auto load_group = [&](usize g) {
             // the next group only fills the gaps that the current ones leave
+            // If it takes just a look, all the better when it is ready early.
+            const bool look = !thorough_ && plan[g].size() == 1 && sizes[g] >= kWorthMapping;
             return read_group(plan[g], static_cast<usize>(sizes[g]), sources, !second_try,
-                              g ? Priority::background : Priority::urgent);
+                              g == 0 ? Priority::urgent
+                              : look ? Priority::high
+                                     : Priority::background);
         };
         Aside<Loaded> reading;
         std::deque<std::unique_ptr<Flight>> flights;
@@ -257,28 +237,31 @@ class Writer {
             if (!flights.empty()) place(*flights.front(), position_);
         };
         u64 start = first;
+        bool late = false;
         for (usize g = 0; g < plan.size(); ++g) {
             const auto loaded = std::make_shared<Loaded>(reading.valid() ? reading.get() : load_group(g));
             const bool last = g + 1 == plan.size();
-            if (last) {
+            // some checksums are only made while the group is packed
+            late |= !loaded->leaves.empty();
+            if (last && !late) {
                 collect();
-            } else {
+            } else if (!last) {
                 reading = Aside<Loaded>([&load_group, g] { return load_group(g + 1); });
             }
-            // In its last phase a group does not need its raw data any more, and not all threads: time for
-            // the next one.
-            if (!flights.empty()) flights.back()->let_go.wait(false);
+            // In its last phase a group has not enough to do for all threads: time for the next one.
+            if (!flights.empty()) flights.back()->nearly_done.wait(false);
             while (flights.size() > 1) land();
             Flight& f = *flights.emplace_back(std::make_unique<Flight>());
             f.start = start;
+            f.alone = plan.size() == 1;
             start += sizes[g];
             if (flights.size() == 1) f.at = position_;
-            f.group = Aside<Group>([this, &f, loaded, size = static_cast<usize>(sizes[g]), last] {
-                return encode(f, loaded, size, last);
+            f.group = Aside<Group>([this, &f, &sources, loaded, size = static_cast<usize>(sizes[g]), last] {
+                return encode(f, loaded, sources, size, last);
             });
         }
         while (!flights.empty()) land();
-        if (plan.empty()) collect();
+        if (plan.empty() || late) collect();
         return again.empty() ? Result<>{} : add(std::move(again), skipped, true);
     }
 
@@ -325,6 +308,11 @@ class Writer {
         Buffer<u8> raw;
         io::File file;  // together they replace `raw` for a group from the inside of one big file
         io::View view;
+        // If only samples of it have been seen so far: the words in them, and whose checksums are still to be
+        // made.
+        std::vector<text::WordCounter> words;
+        usize source = 0;
+        std::span<u64> leaves;
         std::vector<FilePart> parts;
         std::optional<Survey> survey;
         std::optional<RepeatFinder> repeats;
@@ -335,6 +323,7 @@ class Writer {
     // reason.
     [[nodiscard]] bool map_group(const PartRef& part, Source& source, bool check_sizes, Priority priority,
                                  Loaded& out) {
+        const bool quick = !thorough_;
         if (source.failed || source.read != part.file_offset) return false;
         auto file = io::File::open(source.found.source, true);
         if (!file) return false;
@@ -345,27 +334,29 @@ class Writer {
         const u8* const raw = view.data();
         const usize size = static_cast<usize>(part.size);
         const FilePart whole{0, part.size, part.file_offset};
-        out.survey.emplace(std::span(&whole, 1), size);
+        out.survey.emplace(std::span(&whole, 1), size, quick);
         out.repeats.emplace(size);
         static_assert(kHashLeaf == Survey::kStretch && kHashLeaf == RepeatFinder::kStretch);
         reporter_.current(source.found.name);
         try {
-            pool_.each((size + kSlice - 1) / kSlice, priority, [&](usize s) {
-                if (stop_.stop_requested()) throw Cancelled{};
-                FURL_SPAN("read");
-                const usize end = std::min(size, (s + 1) * kSlice);
-                io::load_soon(raw + s * kSlice, end - s * kSlice);
-                for (usize at = s * kSlice; at < end; at += kHashLeaf) {
-                    source.leaves[static_cast<usize>((part.file_offset + at) / kHashLeaf)] =
-                        hash_leaf({raw + at, std::min(kHashLeaf, end - at)});
-                    out.survey->look(raw, at / kHashLeaf);
-                    out.repeats->sample(raw, at / kHashLeaf, 0);
-                }
-            });
+            // Quick levels only look at samples for now. Whoever needs all of a piece reads it then: to look
+            // at everything here would give the system much work with the pages of the view.
+            if (quick) {
+                see_samples(raw, priority, out);
+            } else {
+                see_everything(raw, size, priority, source, part, out);
+            }
         } catch (const DiskFailed&) {
             out.survey.reset();
             out.repeats.reset();
+            out.words.clear();
             return false;
+        }
+        if (quick) {
+            out.source = part.source;
+            out.leaves = std::span(source.leaves)
+                             .subspan(static_cast<usize>(part.file_offset / kHashLeaf),
+                                      (size + kHashLeaf - 1) / kHashLeaf);
         }
         source.read += part.size;
         out.parts.push_back(whole);
@@ -375,27 +366,68 @@ class Writer {
         return true;
     }
 
+    void see_everything(const u8* raw, usize size, Priority priority, Source& source, const PartRef& part,
+                        Loaded& out) {
+        pool_.each((size + kSlice - 1) / kSlice, priority, [&](usize s) {
+            if (stop_.stop_requested()) throw Cancelled{};
+            FURL_SPAN("read");
+            const usize end = std::min(size, (s + 1) * kSlice);
+            io::load_soon(raw + s * kSlice, end - s * kSlice);
+            for (usize at = s * kSlice; at < end; at += kHashLeaf) {
+                source.leaves[static_cast<usize>((part.file_offset + at) / kHashLeaf)] =
+                    hash_leaf({raw + at, std::min(kHashLeaf, end - at)});
+                out.survey->look(raw, at / kHashLeaf);
+                out.repeats->sample(raw, at / kHashLeaf);
+            }
+        });
+    }
+    // Looks at samples, counts their words and prepares the search for repeats.
+    void see_samples(const u8* raw, Priority priority, Loaded& out) {
+        constexpr usize kBatch = 4;  // stretches whose words are counted together
+        const usize stretches = out.repeats->stretch_count();
+        out.words.resize((stretches + kBatch - 1) / kBatch);
+        pool_.each(out.words.size(), priority, [&](usize b) {
+            if (stop_.stop_requested()) throw Cancelled{};
+            FURL_SPAN("look");
+            for (usize s = b * kBatch; s < std::min(stretches, (b + 1) * kBatch); ++s) {
+                out.survey->look(raw, s);
+                std::vector<RepeatFinder::Window> windows;
+                const auto [first, last] = out.survey->cells_of(s);
+                for (u32 c = first; c < last; ++c) {
+                    const Survey::Cell& cell = out.survey->cells()[c];
+                    out.survey->each_sample(c, [&](u64 at, usize n) {
+                        windows.push_back({raw + at, at, n});
+                        if (is_text(cell.look))
+                            count_words({raw + at, n}, cell.look, cell.wide, out.words[b]);
+                    });
+                }
+                out.repeats->sample(s, windows, true);
+            }
+        });
+    }
+
     // `check_sizes`: files that turn out larger than expected are left out and marked as such.
     [[nodiscard]] Loaded read_group(const std::vector<PartRef>& parts, usize size,
                                     std::vector<Source>& sources, bool check_sizes, Priority priority) {
         Loaded out;
-        constexpr usize kWorthMapping = usize{8} << 20;
-        if (parts.size() == 1 && size >= kWorthMapping && options_.level != Level::store &&
-            map_group(parts[0], sources[parts[0].source], check_sizes, priority, out))
-            return out;
+        const bool alone = parts.size() == 1 && size >= kWorthMapping && options_.level != Level::store;
+        if (alone && map_group(parts[0], sources[parts[0].source], check_sizes, priority, out)) return out;
         out.raw.resize(size + kSlack);
         u8* const raw = out.raw.data();
         std::memset(raw + size, 0, kSlack);
         {
             std::vector<FilePart> planned;
             for (const PartRef& p : parts) planned.push_back({p.offset, p.size, p.file_offset});
-            out.survey.emplace(planned, size);
+            out.survey.emplace(planned, size, !thorough_);
         }
         if (options_.level != Level::store) out.repeats.emplace(size);
+        // Whether the disk allows mappings must not make a difference for the archive, so this group gets the
+        // same look as if it was mapped.
+        const bool samples = alone && !thorough_;
         // A stretch can be looked at and searched for repeats once all of its bytes are there; whoever brings
         // the last ones does it while they are still in the cache.
         static_assert(Survey::kStretch == RepeatFinder::kStretch);
-        std::vector<std::atomic<u64>> missing(out.repeats ? out.repeats->stretch_count() : 0);
+        std::vector<std::atomic<u64>> missing(out.repeats && !samples ? out.repeats->stretch_count() : 0);
         for (usize i = 0; i < missing.size(); ++i)
             missing[i] = std::min<u64>(size - i * RepeatFinder::kStretch, RepeatFinder::kStretch);
         // `bytes`: where the stretch [offset, offset + n) can be read right now
@@ -414,7 +446,7 @@ class Writer {
                         FURL_SPAN("look");
                         out.survey->look(base, i);
                     }
-                    out.repeats->sample(base, i, 0);
+                    out.repeats->sample(base, i);
                 }
                 bytes += here;
                 offset += here;
@@ -442,12 +474,7 @@ class Writer {
                 bytes += parts[i++].size;
             tasks.push_back({first, i, 0, 0});
         }
-        std::mutex mutex;
-        const auto fail = [&](usize source, const Error& e) {
-            std::scoped_lock lock(mutex);
-            if (!sources[source].failed) errors_[source] = e;
-            sources[source].failed = true;
-        };
+        const auto fail = [&](usize source, const Error& e) { this->fail(sources[source], source, e); };
         const auto grown = [&](const io::File& f, const PartRef& p) {
             Source& s = sources[p.source];
             if (!check_sizes || p.file_offset) return false;
@@ -530,6 +557,7 @@ class Writer {
             if (!sources[parts[i].source].failed)
                 reporter_.files_done +=
                     parts[i].file_offset + parts[i].size == sources[parts[i].source].found.size;
+        if (samples) see_samples(raw, priority, out);
         return out;
     }
 
@@ -541,15 +569,17 @@ class Writer {
             Buffer<u8> data;
         };
         u64 start = 0;  // in the stream
+        bool alone = false;
         std::mutex mutex;
         std::optional<u64> at;  // where its payload begins
         std::vector<Waiting> waiting;
-        std::atomic<bool> let_go{false};  // of the raw data
-        std::jthread letting_go;
+        std::atomic<bool> nearly_done{false};  // so that the next one can start
+        std::jthread letting_go, unmapping;
         Aside<Group> group;  // ends before what it uses
     };
 
-    [[nodiscard]] Group encode(Flight& f, std::shared_ptr<Loaded> loaded, usize size, bool last) {
+    [[nodiscard]] Group encode(Flight& f, std::shared_ptr<Loaded> loaded, std::vector<Source>& sources,
+                               usize size, bool last) {
         const Job job{pool_, stop_, reporter_.bytes_done};
         RawGroup raw;
         raw.scratch = !loaded->view.valid();
@@ -563,18 +593,49 @@ class Writer {
                 std::optional<memory::Goodbye> goodbye;
                 if (last) goodbye.emplace();
                 loaded->raw.release();
-                loaded->view = {};
+                if (loaded->leaves.empty()) loaded->view = {};  // else it has gone already
             };
             try {
                 f.letting_go = std::jthread(let_go);
             } catch (...) {  // no memory for another thread, and nothing may get out of here
                 let_go();
             }
-            f.let_go = true;
-            f.let_go.notify_all();
+            f.nearly_done = true;
+            f.nearly_done.notify_all();
         });
+        raw.nearly_done = [&f] {
+            f.nearly_done = true;
+            f.nearly_done.notify_all();
+        };
+        raw.space = &space_;
+        raw.last = last;
+        raw.alone = f.alone;
+        raw.thorough = thorough_;
         const Survey& survey = *loaded->survey;
         RepeatFinder* const repeats = loaded->repeats ? &*loaded->repeats : nullptr;
+        raw.words = loaded->words;
+        if (!loaded->leaves.empty()) {
+            raw.view = std::shared_ptr<const void>(loaded->view.data(), [&f, loaded](const void*) {
+                const auto let_go = [loaded] {
+                    FURL_SPAN("(unmap)");
+                    loaded->view = {};
+                };
+                try {
+                    f.unmapping = std::jthread(let_go);
+                } catch (...) {
+                    let_go();
+                }
+            });
+            raw.leaves = loaded->leaves;
+            raw.read = [this, &sources, from = loaded.get()](u64 at, u8* to, usize n) {
+                const auto got = from->file.read_steps(from->parts[0].file_offset + at, to, n, true);
+                const usize have = got ? *got : 0;
+                if (have == n) return;
+                fail(sources[from->source], from->source,
+                     got ? Error{Errc::io, {}, {}, ERROR_HANDLE_EOF} : got.error());
+                std::memset(to + have, 0, n - have);
+            };
+        }
         return encode_group(
             std::move(raw), loaded->parts, survey, repeats, options_.level, job,
             [this, &f](usize block, u64 at, ByteSpan payload) { write_block(f, block, at, payload); });
@@ -610,7 +671,13 @@ class Writer {
             f.at = at;
             waiting.swap(f.waiting);
         }
-        for (const Flight::Waiting& w : waiting) put_early(at + w.at, {w.data.data(), w.data.size()});
+        // These can be most blocks of the group, and the next one only starts when they are written.
+        pool_.each(waiting.size(), Priority::urgent, [&](usize i) {
+            FURL_SPAN("write");
+            Flight::Waiting& w = waiting[i];
+            put_early(at + w.at, {w.data.data(), w.data.size()});
+            w.data.release();
+        });
     }
 
     static constexpr u64 kWindow = u64{16} << 20;
@@ -655,6 +722,13 @@ class Writer {
         return &window;
     }
 
+    // Leaves a file out that could not be read.
+    void fail(Source& source, usize number, const Error& e) {
+        const std::scoped_lock lock(errors_mutex_);
+        if (!source.failed) errors_[number] = e;
+        source.failed = true;
+    }
+
     fs::path target_;
     const CreateOptions& options_;
     Reporter& reporter_;
@@ -662,6 +736,7 @@ class Writer {
     Pool& pool_;
     std::optional<io::NewFile> new_;
     bool updates_ = false;
+    bool thorough_ = false;  // how to pack what is added, see Patience
     Header header_;
     std::unique_ptr<Cipher> cipher_;
     std::mutex windows_mutex_;
@@ -671,6 +746,8 @@ class Writer {
     Aside<std::vector<u8>> items_;             // that part of the index, packed
     u64 position_ = kHeaderSize;
     u64 stream_ = 0;
+    std::mutex errors_mutex_;
+    Stock<memory::Arena> space_;  // of the tasks of all groups
     std::map<usize, Error> errors_;
 };
 

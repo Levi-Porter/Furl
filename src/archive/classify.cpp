@@ -1,6 +1,7 @@
 #include "archive/classify.hpp"
 
 #include <array>
+#include <utility>
 
 #include "archive/group.hpp"
 #include "codec/text/wide.hpp"
@@ -10,7 +11,12 @@ namespace {
 
 struct Histogram {
     std::array<u32, 256> n{};
-    explicit Histogram(ByteSpan d) noexcept {
+    u64 total = 0;
+    explicit Histogram(std::span<const ByteSpan> parts) noexcept {
+        for (const ByteSpan d : parts) add(d);
+    }
+    void add(ByteSpan d) noexcept {
+        total += d.size();
         std::array<std::array<u32, 256>, 4> h{};
         usize i = 0;
         for (; i + 8 <= d.size(); i += 8) {
@@ -25,7 +31,7 @@ struct Histogram {
             ++h[3][v >> 56];
         }
         for (; i < d.size(); ++i) ++h[0][d[i]];
-        for (usize c = 0; c < 256; ++c) n[c] = h[0][c] + h[1][c] + h[2][c] + h[3][c];
+        for (usize c = 0; c < 256; ++c) n[c] += h[0][c] + h[1][c] + h[2][c] + h[3][c];
     }
 };
 
@@ -53,8 +59,9 @@ struct Histogram {
     return i > 3 && wrong * 200 <= i;
 }
 
+// `d`: some of what was counted.
 [[nodiscard]] Impression judge(ByteSpan d, const Histogram& h) noexcept {
-    const u64 n = d.size();
+    const u64 n = h.total;
     u64 plain = 0, high = 0, control = 0, squares = 0, letters = 0;
     for (u32 c = 0; c < 256; ++c) {
         const u64 k = h.n[c];
@@ -83,24 +90,38 @@ struct Histogram {
 
 }  // namespace
 
-Impression look_at(ByteSpan d) {
-    if (d.empty()) return {};
-    const Histogram h(d);
+Impression look_at(std::span<const ByteSpan> parts) {
+    if (parts.empty() || parts[0].empty()) return {};
+    const Histogram h(parts);
+    const ByteSpan d = parts[0];
     // In UTF-16, every other byte of a letter is 0 in Latin text, and 3 to 6 in Greek, Cyrillic, Hebrew and
     // Arabic. If it is that, the text it becomes tells what kind it is.
-    if (const u64 other = u64{h.n[0]} + h.n[3] + h.n[4] + h.n[5] + h.n[6]; other * 5 > d.size()) {
+    if (const u64 other = u64{h.n[0]} + h.n[3] + h.n[4] + h.n[5] + h.n[6]; other * 5 > h.total) {
         thread_local Buffer<u8> letters;
         thread_local std::vector<u32> runs;
         letters.resize(text::narrow_bound(d.size()) + kSlack);
         if (const usize size = text::narrow(d, letters.data(), runs)) {
             const ByteSpan text{letters.data(), size};
-            if (Impression x = judge(text, Histogram(text)); is_text(x.look)) return x.wide = true, x;
+            if (Impression x = judge(text, Histogram({&text, 1})); is_text(x.look)) return x.wide = true, x;
         }
     }
     return judge(d, h);
 }
 
-Survey::Survey(std::span<const FilePart> files, u64 raw_size) {
+void count_words(ByteSpan sample, Look look, bool wide, text::WordCounter& words) {
+    thread_local Buffer<u8> letters;
+    thread_local std::vector<u32> runs;
+    if (wide) {
+        letters.resize(text::narrow_bound(sample.size()) + kSlack);
+        if (const usize size = text::narrow(sample, letters.data(), runs)) sample = {letters.data(), size};
+    }
+    words.add(sample, look == Look::prose);
+}
+
+Survey::Survey(std::span<const FilePart> files, u64 raw_size, bool quick)
+    : every_(!quick || raw_size <= u64{8} << 20 ? 1
+             : raw_size <= u64{64} << 20        ? 4
+                                                : 8) {
     u64 open = 0, open_size = 0;
     const auto close = [&] {
         if (open_size) cells_.push_back({open, static_cast<u32>(open_size)});
@@ -141,43 +162,72 @@ Survey::Survey(std::span<const FilePart> files, u64 raw_size) {
 
 void Survey::look(const u8* raw, usize stretch) {
     for (u32 i = first_[stretch]; i < first_[stretch + 1]; ++i) {
-        const Impression x = look_at({raw + cells_[i].offset, cells_[i].size});
+        std::array<ByteSpan, 8> parts;
+        usize count = 0;
+        if (every_ == 1)
+            parts[count++] = {raw + cells_[i].offset, cells_[i].size};
+        else
+            each_sample(i, [&](u64 at, usize size) { parts[count++] = {raw + at, size}; });
+        const Impression x = look_at({parts.data(), count});
         cells_[i].look = x.look;
         cells_[i].dense = x.dense;
         cells_[i].wide = x.wide;
     }
 }
 
+namespace {
+
+void take_sample(ByteSpan d, TrialSpace& ws) {
+    ws.sample.resize(d.size() + kSlack);
+    std::memcpy(ws.sample.data(), d.data(), d.size());
+    std::memset(ws.sample.data() + d.size(), 0, kSlack);
+}
+
+}  // namespace
+
+u64 try_numbers(ByteSpan data, const samples::Shape& shape, TrialSpace& ws) {
+    // rows of pictures need some rows to learn from
+    const usize frame = usize{shape.width} * shape.channels;
+    const usize most =
+        std::min(data.size(), std::clamp<usize>(usize{12} * shape.row * frame, kShapeTrial, 4 * kShapeTrial));
+    const usize from = (data.size() - most) / 2 / frame * frame;
+    ws.out.resize(samples::bound(most) + kSlack);
+    const usize coded = samples::encode(data.data() + from, most, shape, ws.out.data(), ws.samples);
+    return coded ? static_cast<u64>(coded) * data.size() / most : data.size();
+}
+
+u64 try_sorting(ByteSpan data, TrialSpace& ws) {
+    const usize size = data.size();
+    take_sample(data, ws);
+    ws.sorted.resize(size + kSlack);
+    ws.out.resize(runs::bound(size) + kSlack);
+    u32 start[1];
+    bwt::forward(ws.sample.data(), size, ws.sorted.data(), start, 1, ws.sort);
+    const usize coded = runs::encode(ws.sorted.data(), size, ws.out.data(), ws.runs);
+    return coded ? std::min(coded, size) : size;
+}
+
+u64 try_matches(ByteSpan data, bool packed, TrialSpace& ws) {
+    const usize size = data.size();
+    take_sample(data, ws);
+    ws.out.resize(std::max(lz::bound(size), quick::bound(size)) + kSlack);
+    const usize coded =
+        packed ? quick::encode(ws.sample.data(), size, ws.out.data(), ws.quick)
+               : lz::encode(ws.sample.data(), 0, size, {}, lz::Effort::quick, ws.out.data(), ws.lz);
+    return coded ? std::min(coded, size) : size;
+}
+
 Trial try_middle(ByteSpan data, usize most_bytes, const samples::Shape* shape, lz::Effort effort,
                  TrialSpace& ws) {
     const usize size = std::min(data.size(), most_bytes);
-    const ByteSpan d = data.subspan((data.size() - size) / 2, size);
-    ws.sample.resize(size + kSlack);
-    std::memcpy(ws.sample.data(), d.data(), size);
-    std::memset(ws.sample.data() + size, 0, kSlack);
-    ws.sorted.resize(size + kSlack);
-    ws.out.resize(std::max(runs::bound(size), lz::bound(size)) + kSlack);
-    u32 start[1];
-    bwt::forward(ws.sample.data(), size, ws.sorted.data(), start, 1, ws.sort);
-    const usize a = runs::encode(ws.sorted.data(), size, ws.out.data(), ws.runs);
-    const usize b = lz::encode(ws.sample.data(), 0, size, {}, lz::Effort::fast, ws.out.data(), ws.lz);
-    // the trial searches the quick way, which leaves some percent behind
-    const usize gain = effort == lz::Effort::fast ? 100 : effort == lz::Effort::normal ? 92 : 88;
-    // what coding makes larger goes out as it is
-    Trial t{size, a ? std::min(a, size) : size, b ? std::min(b * gain / 100, size) : size, size};
-    u64 least = std::min<u64>(t.sorted, b ? b : size);
-    if (shape) {
-        // rows of pictures need some rows to learn from
-        const usize frame = usize{shape->width} * shape->channels;
-        const usize most =
-            std::min(data.size(), std::clamp<usize>(usize{12} * shape->row * frame, kTrial, 4 * kTrial));
-        const usize from = (data.size() - most) / 2 / frame * frame;
-        ws.out.resize(samples::bound(most) + kSlack);
-        const usize c = samples::encode(data.data() + from, most, *shape, ws.out.data(), ws.samples);
-        if (c) t.predicted = static_cast<u64>(c) * size / most;
-        least = std::min(least, t.predicted);
-    }
-    t.hopeless = least * 100 > size * 98;
+    const ByteSpan middle = data.subspan((data.size() - size) / 2, size);
+    Trial t{size, try_sorting(middle, ws), size, size};
+    ws.out.resize(lz::bound(size) + kSlack);
+    const usize coded = lz::encode(ws.sample.data(), 0, size, {}, lz::Effort::fast, ws.out.data(), ws.lz);
+    // the trial searches the fast way, which leaves some percent behind
+    if (coded) t.matched = std::min(coded * (effort == lz::Effort::normal ? 90 : 88) / 100, size);
+    if (shape) t.predicted = try_numbers(data, *shape, ws) * size / data.size();
+    t.hopeless = std::min({t.sorted, u64{coded ? coded : size}, t.predicted}) * 100 > size * 98;
     return t;
 }
 

@@ -52,23 +52,6 @@ struct Container {
     [[nodiscard]] Result<Buffer<u8>> read(const Group& group, usize block) const;
 };
 
-// The payloads of an archive as they lie in the file, mapped into memory once and for all: with many threads
-// at work, mapping every block for itself makes them wait for each other. Reading them raises an exception of
-// the operating system when the disk fails, see run_with_disk().
-class Payloads {
-  public:
-    explicit Payloads(const Container& c);
-    // Empty when the payload has to be read with Container::read(): it is encrypted, the file cannot be
-    // mapped, or somebody is changing it. Readable kSlack bytes past the end; what is there belongs to
-    // something else.
-    [[nodiscard]] ByteSpan of(const Group& group, usize block) const noexcept;
-
-  private:
-    io::File file_;
-    io::View view_;
-    u64 size_ = 0;
-};
-
 // Encrypted payloads are longer than the block says; blocks lie one behind the other.
 [[nodiscard]] constexpr u64 stored_size(const Group& g, bool encrypted) noexcept {
     return g.size + (encrypted ? g.blocks.size() * Cipher::kOverhead : 0);

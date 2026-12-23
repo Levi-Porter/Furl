@@ -94,6 +94,7 @@ class FileTarget final : public Target {
         std::call_once(o.once, [&] { open(i); });
         return !o.failed && o.mapping.valid() ? o.mapping.data() + offset : nullptr;
     }
+    void let_go(u32 i, usize part) override { outs[i].mapping.let_go(part); }
     void close(u32 i, bool good) override {
         Out& o = outs[i];
         o.mapping.close();
@@ -129,7 +130,7 @@ class FileTarget final : public Target {
         o.file = std::move(*f);
         if (i % 16 == 0) reporter_.current(items_[i].path);
         if (!certain_) return;
-        auto m = io::Mapping::for_writing(o.file, 0, items_[i].size);
+        auto m = io::Mapping::in_parts(o.file, items_[i].size);
         if (!m) return fail(i, m.error());
         o.mapping = std::move(*m);
         if (!o.mapping.valid() && items_[i].size > kHashLeaf)

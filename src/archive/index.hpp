@@ -81,7 +81,7 @@ class LiveMap {
     // Number of live bytes before a raw position.
     [[nodiscard]] u64 live_at(u64 raw) const noexcept;
     [[nodiscard]] u64 raw_at(u64 live) const noexcept;
-    // Calls f(raw offset, size, offset within the stretch) for the parts of live [offset, offset + size).
+    // Calls f(raw offset, size) for the parts of live [offset, offset + size), one after the other.
     template <class F>
     void each(u64 offset, u64 size, F&& f) const {
         for (usize i = find(offset); size && i < segments_.size(); ++i) {

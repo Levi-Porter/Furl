@@ -8,25 +8,37 @@ administrator rights, and it can update itself afterwards. The ZIP file has the 
 
 ![An archive in Furl](docs/images/archive.png)
 
-212 MB of mixed files ([Silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia)), on eight cores of a Ryzen 9 5950X:
+**A folder**: Python's source code, 101 MB in 4,498 files, on eight cores of a Ryzen 9 5950X that had some other work to do as well.
+zstd needs tar for that.
 
 | | size | pack | unpack |
 |---|---:|---:|---:|
-| **Furl -1**, fast | 57.3 MB | 0.27 s | 0.11 s |
-| **Furl -2**, balanced (default) | 44.7 MB | 0.82 s | 0.27 s |
-| **Furl -3**, maximum | 44.0 MB | 2.2 s | 0.36 s |
-| zstd (default) | 66.2 MB | 0.33 s | 0.23 s |
-| zstd -T0 | 66.2 MB | 0.20 s | 0.23 s |
-| zstd -19 -T0 | 52.8 MB | 21 s | 0.23 s |
-| 7-Zip (default) | 49.6 MB | 23 s | 1.0 s |
-| 7-Zip -mx9 | 48.7 MB | 59 s | 1.7 s |
+| **Furl -1**, fast | 23.9 MB | 0.31 s | 2.4 s |
+| **Furl -2**, balanced (default) | 19.8 MB | 0.76 s | 2.0 s |
+| **Furl -3**, maximum | 19.7 MB | 1.3 s | 2.2 s |
+| tar + zstd (default) | 26.5 MB | 1.4 s | 2.9 s |
+| 7-Zip (default) | 20.6 MB | 30 s | 4.6 s |
+| 7-Zip -mx9 | 20.0 MB | 40 s | 5.4 s |
+
+**One large file** with mixed contents, 212 MB ([Silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia)), on all 16 cores:
+
+| | size | pack | unpack |
+|---|---:|---:|---:|
+| **Furl -1**, fast | 57.6 MB | 0.16 s | 0.10 s |
+| **Furl -2**, balanced (default) | 48.5 MB | 0.28 s | 0.18 s |
+| **Furl -3**, maximum | 44.0 MB | 1.8 s | 0.31 s |
+| zstd (default) | 66.2 MB | 0.45 s | 0.35 s |
+| zstd -T0 | 66.2 MB | 0.27 s | 0.32 s |
+| 7-Zip (default) | 49.6 MB | 27 s | 1.0 s |
+| 7-Zip -mx9 | 48.7 MB | 99 s | 2.7 s |
 
 Which level is for what:
 
-- `-1` for when time counts: about as quick as zstd at its default level, with clearly smaller archives.
-- `-2` for almost everything: usually smaller than 7-Zip at its strongest setting, in about a second. zstd's default is two to three
-  times as quick to pack and a little quicker to unpack.
-- `-3` for archives that are kept or sent: smaller still, by 1 to 3 % for text.
+- `-1` for when time counts: quicker still, with archives that are clearly smaller than those of zstd at its default level.
+- `-2` for almost everything. Folders usually come out smaller than with 7-Zip at its strongest setting (a few kinds of files up to 0.5 %
+  larger), and sooner than with tar and zstd, in both directions. The same goes for most large files on many cores; with eight, zstd can be
+  up to 1.4 times as quick there.
+- `-3` for archives that are kept or sent: programs and large files get another 9 to 15 % smaller, in two to five times the time.
 
 `docs/BENCHMARKS.md` has all numbers, the conditions, and the cases where Furl does not win.
 
@@ -98,8 +110,8 @@ checksums for the contents of files, so nobody can tell if those are damaged. Fu
 
 Windows 10 or 11 on an x86-64 processor with AVX2 and BMI2 (Intel since 2013, AMD since 2015).
 
-Memory for large inputs, with 32 threads: 1.2 GB to compress at `-1`, 2.2 GB at `-2` and 3.5 GB at `-3`; 0.5 GB to extract what
-`-1` has made, else up to 1.4 GB. With four threads (`-t 4`) it is 0.9, 1.6 and 2.2 GB, and 0.4 to 0.8 GB.
+Memory for a gigabyte and more, with 32 threads: up to 1.7 GB to compress at `-1`, 2.5 GB at `-2` and 2.9 GB at `-3`, and up to 1.9 GB to
+extract. With four threads (`-t 4`) it is 1.4, 1.9 and 2.2 GB, and 1.5 GB. Smaller inputs need less.
 
 ## Limits
 

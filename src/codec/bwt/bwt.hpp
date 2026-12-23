@@ -108,13 +108,16 @@ class ForwardJob {
 // cache of 32 MB: there it is better to do something else until the first one is complete.
 class InverseJob {
   public:
-    // Takes the memory for the table from `ws`. Throws std::bad_alloc.
+    // Takes the memory for the table from `ws`. Throws std::bad_alloc. `crowded`: other threads need the
+    // cache as well. A smaller table is worth its price then, which is a third more work.
     InverseJob(const std::uint8_t* bwt, std::size_t n, const std::uint32_t* starts, unsigned lanes,
-               std::uint8_t* text, Workspace& ws);
+               std::uint8_t* text, Workspace& ws, bool crowded);
     ~InverseJob();
     InverseJob(const InverseJob&) = delete;
     InverseJob& operator=(const InverseJob&) = delete;
 
+    // Bytes that such a job goes through at random: the more of them stay in the cache, the better.
+    [[nodiscard]] static std::size_t memory(std::size_t n, bool crowded) noexcept;
     // For any number of threads, each at any time. Takes part until there is nothing left to begin; others
     // may still be at their last portion then.
     void work() noexcept;

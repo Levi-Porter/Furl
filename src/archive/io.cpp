@@ -81,6 +81,7 @@ inline constexpr usize kMapFrom = 256 * 1024;  // below this a plain read is qui
 }
 
 std::atomic<bool> g_never_map{false};
+std::atomic<u64> g_part_size{u64{16} << 20};
 
 // Whether this driver has a part in getting at the file.
 [[nodiscard]] bool run_by(HANDLE file, std::wstring_view driver) noexcept {
@@ -149,6 +150,12 @@ std::atomic<bool> g_never_map{false};
 
 void never_map(bool never) noexcept {
     g_never_map = never;
+}
+u64 part_size() noexcept {
+    return g_part_size;
+}
+void part_size(u64 bytes) noexcept {
+    g_part_size = bytes;
 }
 
 File::Together::~Together() {
@@ -232,18 +239,6 @@ Result<File> File::create(const fs::path& path, bool replace) {
     return f;
 }
 
-File File::held_still() const {
-    File f;
-    if (!can_map(handle_)) return f;
-    const HANDLE h =
-        ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN);
-    if (h == INVALID_HANDLE_VALUE) return f;
-    f.handle_ = h;
-    f.path_ = path_;
-    f.together_ = std::make_unique<Together>();
-    return f;
-}
-
 void File::close() noexcept {
     together_.reset();
     if (handle_) CloseHandle(std::exchange(handle_, nullptr));
@@ -294,19 +289,28 @@ Result<usize> File::read_steps(u64 offset, void* to, usize n, bool together, usi
     return done;
 }
 
+// Null without an error if the file cannot be mapped.
+Result<void*> Mapping::section_of(const File& file, u64 size) {
+    FURL_SPAN("(map)");
+    const HANDLE section =
+        CreateFileMappingW(file.handle_, nullptr, PAGE_READWRITE, static_cast<DWORD>(size >> 32),
+                           static_cast<DWORD>(size), nullptr);
+    if (!section) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_DISK_FULL || e == ERROR_NOT_ENOUGH_QUOTA)
+            return std::unexpected(last_error(file.path()));
+    }
+    return section;
+}
+
 Result<Mapping> Mapping::for_writing(const File& file, u64 offset, u64 size, bool small_too) {
     Mapping m;
     if ((size < kMapFrom && !small_too) || size == 0 || !can_map(file.handle_)) return m;
     const u64 end = offset + size;
-    FURL_SPAN("(map)");
-    m.section_ = CreateFileMappingW(file.handle_, nullptr, PAGE_READWRITE, static_cast<DWORD>(end >> 32),
-                                    static_cast<DWORD>(end), nullptr);
-    if (!m.section_) {
-        const DWORD e = GetLastError();
-        if (e == ERROR_DISK_FULL || e == ERROR_NOT_ENOUGH_QUOTA)
-            return std::unexpected(last_error(file.path()));
-        return m;
-    }
+    const auto section = section_of(file, end);
+    if (!section) return std::unexpected(section.error());
+    m.section_ = *section;
+    if (!m.section_) return m;
     const u64 base = offset / allocation_granularity() * allocation_granularity();
     m.view_ = MapViewOfFile(m.section_, FILE_MAP_WRITE, static_cast<DWORD>(base >> 32),
                             static_cast<DWORD>(base), static_cast<SIZE_T>(end - base));
@@ -314,12 +318,78 @@ Result<Mapping> Mapping::for_writing(const File& file, u64 offset, u64 size, boo
     return m;
 }
 
+namespace {
+
+// Views of `view` bytes side by side for the first `size` bytes of a section. Null if that does not work: the
+// functions for it came with Windows 10 1803.
+void* map_side_by_side(HANDLE section, u64 size, u64 view) noexcept {
+    using Allocate = void*(WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+    using Map = void*(WINAPI*)(HANDLE, HANDLE, void*, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+    static const HMODULE library = GetModuleHandleW(L"kernelbase.dll");
+    static const auto allocate =
+        reinterpret_cast<Allocate>(reinterpret_cast<void*>(GetProcAddress(library, "VirtualAlloc2")));
+    static const auto map =
+        reinterpret_cast<Map>(reinterpret_cast<void*>(GetProcAddress(library, "MapViewOfFile3")));
+    if (!allocate || !map) return nullptr;
+    constexpr u64 kPage = 4096;
+    const u64 room = (size + kPage - 1) & ~(kPage - 1);
+    u8* const base =
+        static_cast<u8*>(allocate(nullptr, nullptr, static_cast<SIZE_T>(room),
+                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    if (!base) return nullptr;
+    for (u64 at = 0; at < room; at += view) {
+        const bool last = room - at <= view;
+        const bool apart =
+            last || VirtualFree(base + at, static_cast<SIZE_T>(view), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        if (apart && map(section, nullptr, base + at, at, static_cast<SIZE_T>(std::min(view, size - at)),
+                         MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0))
+            continue;
+        if (apart && !last) VirtualFree(base + at + view, 0, MEM_RELEASE);
+        VirtualFree(base + at, 0, MEM_RELEASE);
+        while (at) UnmapViewOfFile(base + (at -= view));
+        return nullptr;
+    }
+    return base;
+}
+
+}  // namespace
+
+Result<Mapping> Mapping::in_parts(const File& file, u64 size) {
+    const u64 part = part_size();
+    if (size <= part || !can_map(file.handle_)) return for_writing(file, 0, size);
+    Mapping m;
+    m.part_ = part;
+    const auto section = section_of(file, size);
+    if (!section) return std::unexpected(section.error());
+    m.section_ = *section;
+    if (!m.section_) return m;
+    m.gone_.resize(static_cast<usize>((size + part - 1) / part));
+    m.view_ = map_side_by_side(m.section_, size, part);
+    if (!m.view_) {
+        m.gone_.clear();
+        m.view_ = MapViewOfFile(m.section_, FILE_MAP_WRITE, 0, 0, static_cast<SIZE_T>(size));
+    }
+    m.data_ = static_cast<u8*>(m.view_);
+    return m;
+}
+
+void Mapping::let_go(usize part) noexcept {
+    if (gone_.empty()) return;
+    FURL_SPAN("let go");
+    UnmapViewOfFile(data_ + part * part_);
+    gone_[part] = 1;
+}
+
 bool Mapping::put(u64 at, const void* from, usize n) const noexcept {
     return guarded_copy(data_ + at, from, n);
 }
 
 void Mapping::close() noexcept {
-    if (view_) UnmapViewOfFile(std::exchange(view_, nullptr));
+    for (usize i = 0; i < gone_.size(); ++i)
+        if (!gone_[i]) UnmapViewOfFile(data_ + i * part_);
+    if (view_ && gone_.empty()) UnmapViewOfFile(view_);
+    gone_.clear();
+    view_ = nullptr;
     if (section_) CloseHandle(std::exchange(section_, nullptr));
     data_ = nullptr;
 }

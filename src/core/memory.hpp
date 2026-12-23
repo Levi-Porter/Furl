@@ -5,6 +5,7 @@
 // reused.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -18,11 +19,11 @@ inline constexpr std::size_t kBig = std::size_t{64} << 10;  // smaller requests 
 [[nodiscard]] void* take(std::size_t bytes);
 // `bytes` as passed to take().
 void give(void* p, std::size_t bytes) noexcept;
-// Returns what nobody uses to the system: at once, or block by block as the caller likes, which allows
+// Returns what nobody uses to the system: at once, or piece by piece as the caller likes, which allows
 // several threads to share the work.
 void trim() noexcept;
 [[nodiscard]] std::vector<void*> drain();
-void release(void* drained) noexcept;
+void release(void* piece) noexcept;
 
 // While one of these lives, what the calling thread gives back goes to the system at once. For memory that
 // nobody is going to need again: threads that are busy anyway then share the cost, instead of one paying it
@@ -36,6 +37,53 @@ class Goodbye {
 
   private:
     bool before_;
+};
+
+// The same for all that the calling thread is still going to give back, because it is about to end.
+void leave() noexcept;
+
+// A stretch of memory that a task uses from its beginning, and the next task again: whatever they do, both
+// touch the same pages, which are there already the second time and perhaps even in the cache.
+class Arena {
+  public:
+    Arena() = default;
+    ~Arena();
+    Arena(const Arena&) = delete;
+    Arena& operator=(const Arena&) = delete;
+
+    // While one of these lives, what the calling thread takes comes from the arena, as long as there is room.
+    // It is only valid until the end of the Use: nothing that lives longer may take memory meanwhile. What is
+    // given back before all that was taken earlier makes room for something else.
+    class Use {
+      public:
+        explicit Use(Arena& arena) noexcept;
+        ~Use();
+        Use(const Use&) = delete;
+        Use& operator=(const Use&) = delete;
+    };
+    // Suspends the Use of the calling thread, for results that others are going to need.
+    class Outside {
+      public:
+        Outside() noexcept;
+        ~Outside();
+        Outside(const Outside&) = delete;
+        Outside& operator=(const Outside&) = delete;
+
+      private:
+        Arena* before_;
+    };
+    [[nodiscard]] void* take(std::size_t bytes) noexcept;  // null when there is no room
+    static bool give(void* block) noexcept;                // false if it is not from an arena
+
+  private:
+    struct Head {
+        std::size_t none;  // where other blocks have their size
+        Arena* arena;
+        std::size_t begin, end;
+    };
+    static constexpr std::size_t kSize = std::size_t{128} << 20;  // of address space
+    std::byte* base_ = nullptr;
+    std::size_t used_ = 0, there_ = 0;
 };
 
 struct Usage {
@@ -56,6 +104,11 @@ class Stock {
     void expect(std::size_t tasks) noexcept {
         const std::scoped_lock lock(mutex_);
         expected_ += tasks;
+    }
+    // Corrects that: no more than so often from now on.
+    void expect_at_most(std::size_t tasks) noexcept {
+        const std::scoped_lock lock(mutex_);
+        expected_ = std::min(expected_, tasks);
     }
 
     class Lease {

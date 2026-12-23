@@ -65,18 +65,14 @@ class SequenceSink {
 
 // Splits [base, base + n) into literals and matches. `before` bytes precede it. Returns the number of
 // literals after the last match. ws.literal_prices holds what every byte would cost as a literal after every
-// other one, in 1/16 bit, by the two bytes as they lie in memory: the parser makes a first estimate, the sink
-// may improve on it. passes(effort) says how often this should be done for the best result; only the last
-// pass counts.
+// other one, in 1/16 bit, by the two bytes as they lie in memory: the parser makes a first estimate, and the
+// sink improves on it as it goes.
 [[nodiscard]] u32 parse(const u8* base, u32 n, usize before, std::span<const FarMatch> hints, Effort effort,
-                        u32 pass, SequenceSink& sink, Workspace& ws);
-[[nodiscard]] constexpr u32 passes(Effort effort) noexcept {
-    return effort == Effort::thorough ? 2 : 1;
-}
+                        SequenceSink& sink, Workspace& ws);
 
 // The parts of it.
 void estimate_literal_prices(const u8* p, u32 n, Workspace& ws);
 [[nodiscard]] u32 parse_optimal(const u8* base, u32 n, usize before, std::span<const FarMatch> hints,
-                                Effort effort, u32 pass, SequenceSink& sink, Workspace& ws);
+                                Effort effort, SequenceSink& sink, Workspace& ws);
 
 }  // namespace furl::lz

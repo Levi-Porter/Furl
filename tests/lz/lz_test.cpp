@@ -10,12 +10,15 @@
 #include <fstream>
 #include <iterator>
 #include <new>
+#include <optional>
 #include <random>
+#include <ranges>
 #include <string>
 #include <vector>
 
 #include "codec/lz/far.hpp"
 #include "codec/lz/lz.hpp"
+#include "codec/quick/quick.hpp"
 
 static std::atomic<long> g_allocations{0};
 void* operator new(std::size_t n) {
@@ -48,7 +51,8 @@ int failures = 0;
         }                                                               \
     } while (false)
 
-constexpr lz::Effort kEfforts[] = {lz::Effort::fast, lz::Effort::normal, lz::Effort::thorough};
+constexpr lz::Effort kEfforts[] = {lz::Effort::quick, lz::Effort::fast, lz::Effort::normal,
+                                   lz::Effort::thorough};
 constexpr usize kGuard = 64;
 
 // ---- things to compress
@@ -128,16 +132,29 @@ struct Packed {
 usize round_trip(Rng& rng, const Bytes& stream, const std::vector<usize>& borders, lz::Effort effort,
                  Pool& pool, lz::Workspace& ws, const char* what, std::vector<Packed>* keep = nullptr) {
     const usize n = stream.size(), blocks = borders.size() - 1;
+    // the quickest way only looks within a block, which must not be large
+    const bool alone = effort == lz::Effort::quick;
+    if (alone) {
+        std::vector<usize> finer{borders.front()};
+        for (const usize b : borders | std::views::drop(1)) {
+            while (b - finer.back() > quick::kMaxBlock) finer.push_back(finer.back() + quick::kMaxBlock);
+            finer.push_back(b);
+        }
+        if (finer.size() != borders.size())
+            return round_trip(rng, stream, finer, effort, pool, ws, what, keep);
+    }
     Bytes in(n + kSlack, 0xEE);
     std::memcpy(in.data(), stream.data(), n);
-    const lz::FarIndex far({in.data(), n}, borders, effort, pool, Priority::normal);
+    std::optional<lz::FarIndex> far;
+    if (!alone) far.emplace(ByteSpan{in.data(), n}, borders, effort, pool, Priority::normal);
     std::vector<Packed> packed(blocks);
     usize total = 0;
     for (usize b = 0; b < blocks; ++b) {
         const usize size = borders[b + 1] - borders[b];
         Bytes out(lz::bound(size) + kGuard, 0xA5);
-        const usize k = lz::encode(in.data(), borders[b], borders[b + 1], far.matches(b, ws.hints), effort,
-                                   out.data(), ws);
+        const usize k = lz::encode(in.data(), borders[b], borders[b + 1],
+                                   alone ? std::span<const lz::FarMatch>{} : far->matches(b, ws.hints),
+                                   effort, out.data(), ws);
         CHECK(k <= lz::bound(size), "%s: %zu bytes became %zu", what, size, k);
         for (usize i = lz::bound(size); i < out.size(); ++i)
             CHECK(out[i] == 0xA5, "%s: wrote past the output", what);
@@ -313,7 +330,7 @@ void test_working_memory(int rounds) {
             buffer.resize(kRoom);
             std::memset(static_cast<void*>(buffer.data()), kMark, kRoom * sizeof *buffer.data());
         });
-        const lz::Effort effort = kEfforts[static_cast<usize>(round) % 3];
+        const lz::Effort effort = kEfforts[static_cast<usize>(round) % std::size(kEfforts)];
         Bytes out(lz::bound(n) + kGuard, 0xA5), back(n);
         const usize size = lz::encode(b.data(), 0, n, {}, effort, out.data(), ws);
         each([&](const char* name, auto& buffer) {
@@ -427,7 +444,7 @@ void test_distances(Pool& pool, int rounds) {
         const usize cut = rng() % (n + 1), same = std::min({cut, n - cut, usize{1} + rng() % 200});
         std::memmove(b.data() + cut, b.data(), same);
         round_trip(rng, b, cut && cut < n ? std::vector<usize>{0, cut, n} : std::vector<usize>{0, n},
-                   kEfforts[static_cast<usize>(round) % 3], pool, ws, "distances");
+                   kEfforts[static_cast<usize>(round) % std::size(kEfforts)], pool, ws, "distances");
     }
 }
 
@@ -447,7 +464,7 @@ void test_far(Pool& pool, int rounds) {
         b.resize(n + kSlack);
         std::vector<usize> borders{0};
         while (borders.back() < n) borders.push_back(std::min(n, borders.back() + 1 + rng() % 400000));
-        const lz::Effort effort = kEfforts[static_cast<usize>(round) % 3];
+        const lz::Effort effort = kEfforts[1 + static_cast<usize>(round) % 3];  // not the quickest
         const lz::FarIndex index({b.data(), n}, borders, effort, pool, Priority::normal);
         std::vector<std::vector<lz::FarMatch>> lists;
         if (effort == lz::Effort::normal) lz::find_far({b.data(), n}, borders, pool, Priority::normal, lists);
@@ -467,12 +484,13 @@ void test_far(Pool& pool, int rounds) {
                           place >= usize{m.distance} + lz::kHintReach,
                       "round %d: impossible match", round);
                 last = m.at;
-                real += std::memcmp(&b[place], &b[place - m.distance], 8) == 0;
+                real += std::memcmp(&b[place], &b[place - m.distance], 6) == 0;
                 ++all;
                 found |= place >= to && place < to + len && m.distance == to - from;
             }
         }
-        CHECK(all - real <= n / 1000 + 10, "round %d, %zu bytes: only %zu of %zu matches are real", round, n,
+        // places are compared by 29 bits of a hash, every one with all before it
+        CHECK(all - real <= n / 500 + 10, "round %d, %zu bytes: only %zu of %zu matches are real", round, n,
               real, all);
         if (round % 3 && from >= lz::kHintReach && to - from > 40000)
             CHECK(found, "round %d: a repeat of %zu bytes at distance %zu was missed", round, len, to - from);

@@ -80,7 +80,7 @@ FURL_INLINE void copy_wide(u8* to, const u8* from, usize n) noexcept {
 
 }  // namespace
 
-usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& ws) {
+usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& ws, bool if_promising) {
     const auto [esc, escape_needed] = rarest(in, n);
     u8* o = out;
     *o++ = esc;
@@ -99,7 +99,10 @@ usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& w
     u32* const table = cleared_table(ws);
     const u8* const end = in + n;
     usize written = 0;  // everything before is in the output, and no match may start before
+    usize saved = 0;
+    const usize probe = if_promising ? kFirst + n / 64 * 8 : ~usize{0};
     for (usize base = kFirst; base < n; base += 8) {
+        if FURL_UNLIKELY (base == probe && saved < base / 64) return n;
         for (u32 m = considered(in + base); m; m &= m - 1) {
             const usize i = base + static_cast<usize>(std::countr_zero(m));
             if FURL_UNLIKELY (i >= n) break;
@@ -124,6 +127,7 @@ usize lzp_encode(const u8* in, usize n, u32 min_length, u8* out, LzpWorkspace& w
                 *o++ = static_cast<u8>(x & 63);
             }
             written = i + len;
+            saved += len;
         }
     }
     if (written < n) literals(written, n);

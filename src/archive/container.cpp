@@ -111,20 +111,4 @@ Result<Buffer<u8>> Container::read(const Group& group, usize block) const {
     return plain;
 }
 
-Payloads::Payloads(const Container& c) {
-    if (c.cipher || c.header.index_at <= kHeaderSize) return;
-    file_ = c.file.held_still();
-    if (!file_) return;
-    view_ = io::View::of(file_, 0, c.header.index_at);  // the index behind it serves as slack
-    if (view_.valid()) size_ = c.header.index_at;
-}
-
-ByteSpan Payloads::of(const Group& group, usize block) const noexcept {
-    const u64 at = stored_at(group, block, false), n = group.blocks[block].size;
-    if (at > size_ || n > size_ - at) return {};
-    const u8* const p = view_.data() + at;
-    if (n >= (u64{64} << 10)) io::load_soon(p, static_cast<usize>(n));
-    return {p, static_cast<usize>(n)};
-}
-
 }  // namespace furl::archive

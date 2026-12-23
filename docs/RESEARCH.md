@@ -8,8 +8,21 @@ moment; a percent here is a percent of the archive.
 - The run coder behind the block sort is close to what can be had: a much stronger model (more contexts, two passes) gained
   0.7 %. What PPMd is ahead by on markup and tables with a structure (up to 15 % on XML) comes from contexts that a block
   sort does not have.
-- Sorting or LZ is decided for every piece of 2 MB on a sample, with what both really make of it, and a price for changing
-  the way (`choose_ways()`).
+- Sorting or LZ is decided for every piece on a sample, with what both really make of it, and a price for changing the way
+  (`choose_ways()`). What a sample of 128 KB says is not what comes out in the end, though. By how many percent LZ needs more (+) or
+  less (-) than sorting, for samples of 32, 128 and 1,024 KB, and in the end:
+
+  | | 32 KB | 128 KB | 1 MB | true |
+  |---|---:|---:|---:|---:|
+  | nci (chemical structures) | -3.7 | +6.4 | +27.5 | +33.9 |
+  | dickens (prose) | -2.6 | -0.1 | +1.2 | +14.4 |
+  | webster (dictionary) | +0.4 | +5.4 | +10.9 | +16.7 |
+  | C sources and headers | -4.2 | -1.7 | -1.9 | -6.8 |
+  | C headers | +0.1 | +3.1 | +4.8 | -2.2 |
+  | JSON | +1.0 | +3.8 | +5.9 | -0.7 |
+
+  No limit on the value for 128 KB is right for all of them. The trend is: twice the value for 128 KB less that for 32 KB separates them
+  with room to spare, and the second trial costs 2 % of the time (`Coder::guess()`).
 - Only repeats of 192 bytes and more are taken out before the sort. From shorter ones on the sort would be quicker (up to
   13 % of the time of `-2`), but the result larger.
 
@@ -19,17 +32,87 @@ moment; a percent here is a percent of the archive.
 - A long match is best followed back to where it begins, and one of 17 to 63 bytes also offered to the position where it
   ends (`Finder`, `optimal.cpp`): together 2.3 % at `-2` and 1.6 % at `-3`.
 - Several ways per position in the search: 0.26 % at most.
-- Exact longest matches for every position: 0.67 % on average at `-3`. Most of that lies more than 64 KB away, and the first
-  24 bytes decide. The most promising next step is to let `far.cpp` look at every position with windows of about 6, 8 and
-  11 bytes at `-3`.
-- Not worth it: a second pass at `-2` (0.1 %), a fourth candidate (0.07 % for 6 % of the time), a table for 16 bytes (0.07 %),
-  prices for the low bits of distances (0.25 % for a single kind of file).
-- The second pass at `-3` takes almost half of the encoder's time for 0.07 %.
+- Not worth it: a second pass (0.07 %, and almost half of the encoder's time, so since 1.1.0 there is only one at `-3`, too), a
+  fourth candidate (0.07 % for 6 % of the time), a table for 16 bytes (0.07 %), prices for the low bits of distances (0.25 % for a
+  single kind of file).
+- How many tables the search has, on 62 MB of source code with its words replaced, with 16 threads: two (3 and 5 bytes) 14.17 MB in
+  187 ms, three (3, 4, 6) 13.97 in 229, four (2, 3, 4, 6) 13.95 in 259, eight 13.87 in 397. Four are the normal search now.
+- What the search over the whole stream (`far.cpp`) looks for, on the same: repeats of 8 bytes 14.17 MB, of 6 bytes 14.10, of 6 and 12
+  14.02, of 6 and 16 14.01, all in every second position. The six bytes in every position save another 0.4 %, a third length 0.1 %.
+- Half of what it finds says the same as the match one position before, and what is closer than 16 KB the block's own tables find
+  as well. Without both, coding takes 7 to 13 % less time for the same size.
 - Nothing but a comparison of what both compilers make finds decisions that depend on the compiler (`tools/same.py`).
+
+## One level that is ahead of 7-Zip in size and of zstd in speed
+
+Since 1.1.0 that is `-2`: for folders, and with 16 cores for large mixed files as well. On Silesia it needs 2.7 seconds of processor time to
+pack and 2.0 to unpack where 1.0.0 needed 8 to 9 and 2.4, for archives that are 8.6 % larger. zstd's default needs a good second, so with
+eight cores it is quicker to pack such a file. What it took:
+
+- One task per block from reading to payload (`direct_encoder.cpp`) instead of a chain of steps over all data. Every step finds
+  its input in the cache, and there is no waiting between steps.
+- Looking at an eighth of the data. All decisions come from samples of 8 KB. For 200 MB that takes 4 ms through a mapping, and 15 to
+  20 with a call for each.
+- The vectorised search of the quick codec in front of the adaptive LZ coder: 4 to 6 % larger than with the normal search, in a
+  third of the time.
+- Text in blocks of 2 MB. All of Silesia with blocks of 1.5, 2, 3 and 4 MB: 48.56, 48.29, 48.02 and 47.80 MB.
+
+Tried and left out:
+
+- Coding runs by the rank of their byte (how many others came since) with short lengths in the same symbol: 3 and 6 % larger on
+  two texts.
+- rANS encoding with reciprocals instead of a division: slower on Zen 3.
+- Sorting and coding side by side on purpose, because one waits for the memory and the other for the processor. Alone in a loop
+  that brings 15 %, in the program nothing that can be measured.
+- Trials on less than 128 KB: with 96 the wrong way is chosen for one of the twelve files of Silesia, which costs 0.5 %.
+
+- What waits for whom: with 31 threads and blocks of 1 MB, a file of 70 MB is little more than two rounds of work. The longest blocks
+  have to come first, and the filter for machine code takes longer than all else that is done to a block (`Task::cost()`: 2.5 %).
+  Programs need no trial, so without text they begin while samples of the rest are tried (2.3 %; with text it was 3 % slower, because
+  then the text should begin). A single LZ block of text that came last made all threads wait for 26 ms.
+- Not to give photographs to the strong coder: it makes a literal of nearly every byte, takes four times as long as the quick codec
+  and gains 0.3 to 1.5 %. In a tar file they come in small stretches, for which that was not asked before (7 % of the time for such a file).
+
+Text is where this has its price. In source code, style sheets and the like, files repeat each other at a distance, and blocks of 2 MB
+that know nothing of each other do not see that. Up to 32 % more than with 7-Zip was the result for folders of a few megabytes. LZ with a
+full search and distant matches, or blocks of 8 MB, bring it back, but need two to three times the processor time. In two cases that
+hardly shows:
+- For up to 64 MB of text: there are not enough blocks for all threads anyway.
+- For small files, 48 KB on average or less, however many there are. A virus scanner looks at each one when it is opened, which takes
+  0.2 ms and more. `tar | zstd` opens one after the other and needs a second for 100 MB of source code in 4,500 files; Furl reads them
+  side by side and has most of that second left. This made the archive 7 % smaller, and smaller than that of 7-Zip. What counts is the
+  average of all files: the libraries in a folder of Python packages (835 MB in 21,739 files, half of them programs) are large files, and
+  packed the direct way they made the archive 9 % larger than that of 7-Zip instead of 5 % smaller.
+
+What is left is a single large file full of source code, such as a tar file: there 7-Zip stays ahead by 10 %. By kind of file, in KB, text
+sorted in blocks of 2 MB / 16 MB / LZ with a full search / 7-Zip -mx9: Python 5,228 / 5,013 / 5,002 / 5,014, C 2,119 / 1,981 / 2,127 /
+2,141, headers 1,423 / 1,442 / 1,231 / 1,242, reStructuredText 2,198 / 2,027 / 2,241 / 2,310.
+
+Tried for source code and left out:
+
+- More words in the dictionary: 0.02 %. A dictionary of its own for every kind of file is worth as much as it takes.
+- To take repeats from 64 bytes on out of the group, so that blocks do not have to see each other: 0.3 %. Each one takes about five
+  bytes in the index and tears apart what surrounds it. Where LZ sees all the text, even those from 512 bytes on are better left to it:
+  in a folder of style sheets the list of them took 2.4 % of the archive. There it is 2 KB now.
 
 ## Speed
 
+- The thorough way holds a group several times over: its bytes, the streams made of them, and what the search over the whole stream
+  finds. 835 MB in groups of 256 / 192 / 128 / 96 MB: 131.03 / 131.19 / 131.66 / 131.67 MB in 5.6 / 4.8 / 4.8 / 4.8 s with
+  3.1 / 2.0 / 1.8 / 1.6 GB of memory.
 - With all processors busy, memory decides: tables that fit into the L2 cache, buffers that are used again, and few changes of
   the address space.
-- `-2` needs 8 to 9 seconds of processor time for 200 MB, so no single level can be ahead of zstd in speed and of
-  7-Zip in size on few cores.
+- Undoing a block sort is a walk through a table at random. With 16 threads and a block of 1 MB each, a table of 4 bytes per row
+  makes them wait for the memory: 45 ms per block. In the packed one with 2 bytes it takes 18, with 8 threads 7 instead of 20. Alone,
+  a thread is quicker with the large table (3.5 against 5.3 ms).
+- A new page of a mapped file costs 2 microseconds with one thread and 25 with 31 that want one at the same time. So a single
+  thread touches the pages of the output ahead of the others.
+- To unmap 200 MB takes 10 to 25 ms, and several threads doing it at the same time take longer than one. In parts of 16 MB, each as soon
+  as it is complete, it goes unnoticed. `MEM_DECOMMIT` of parts of a block does not run side by side either, `MEM_RELEASE` of separate
+  allocations does.
+- Destructors of `thread_local` objects run under a lock of the system, one thread at a time: 31 threads with a few megabytes each
+  took 10 ms to end.
+- Ways to get 10 MB of fresh memory in every one of 16 threads, together with a block sort that takes 23.3 ms in memory that is there
+  already: touched as needed 30.5 ms, `PrefetchVirtualMemory` 30.4, `VirtualLock` 65.3, `MEM_RESET` and used again 25.2. So keep it.
+- With all threads at work an eighth of the time goes into fresh pages. Most of that is the memory itself, which is busy; to have
+  other threads touch the pages beforehand changes nothing.

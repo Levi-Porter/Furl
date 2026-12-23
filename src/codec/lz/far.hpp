@@ -1,7 +1,7 @@
-// Finds distant repeats: for places in a block, the latest earlier place with the same bytes (eight; six and
-// twelve if effort is no object), in an earlier block or farther back in the same one than the block's own
-// search remembers. Works on the whole stream at once by sorting sampled hashes, so no block needs to index
-// what came before it.
+// Finds distant repeats: for places in a block, the latest earlier places with the same six and the same
+// sixteen bytes, in an earlier block or farther back in the same one than the block's own search remembers.
+// Works on the whole stream at once by sorting sampled hashes, so no block needs to index what came before
+// it.
 #pragma once
 
 #include <vector>

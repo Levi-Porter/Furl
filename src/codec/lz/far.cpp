@@ -19,9 +19,12 @@
 namespace furl::lz {
 namespace {
 
-inline constexpr u32 kNear = 1u << 11;  // closer repeats are for the block's own search
-inline constexpr u32 kChunkBits = 17;   // chunks are small enough to spread evenly over the threads
+// Closer repeats are for the block's own search, which knows the last places with the same six bytes. It does
+// not see that well which of them go on for long.
+inline constexpr u32 kNearShort = 1u << 14, kNearLong = 1u << 11;
+inline constexpr u32 kChunkBits = 17;  // chunks are small enough to spread evenly over the threads
 inline constexpr u32 kMinPartitionBits = 6, kMaxPartitionBits = 12;
+inline constexpr usize kSmall = usize{64} << 20;  // a stream that is searched more closely
 
 // ---- which positions are sampled
 // -------------------------------------------------------------------------------
@@ -288,7 +291,7 @@ void sample(const u8* stream, usize size, Chunk& c, u32 partition_bits, Scratch&
 inline constexpr u32 kGroup = 8;  // partitions that share a task: their bounds share a cache line
 
 void match(std::span<const Chunk> chunks, std::span<const usize> borders, u32 partition_bits, u32 group,
-           FarIndex::Finds& out, Scratch& s) {
+           u32 near, FarIndex::Finds& out, Scratch& s) {
     const usize blocks = borders.size() - 1;
     const u32 first = group * kGroup;
     usize most = 0, all = 0;
@@ -341,7 +344,7 @@ void match(std::span<const Chunk> chunks, std::span<const usize> borders, u32 pa
                 // the match backwards, which must not lead out of the stream.
                 const u32 distance = here - last;
                 *f = {here - begin, distance};
-                f += known & ((last < begin) | (distance > kNear)) & (distance <= kMaxDistance) &
+                f += known & ((last < begin) | (distance > near)) & (distance <= kMaxDistance) &
                      (last >= kHintReach);
             }
         }
@@ -407,7 +410,7 @@ usize order(std::span<const FarIndex::Finds> finds, usize block, FarMatch* const
 
 FarIndex::FarIndex(ByteSpan stream, std::span<const usize> borders, Effort effort, Pool& pool,
                    Priority priority) {
-    if (stream.size() < 2 * usize{kNear}) return;
+    if (stream.size() < 2 * usize{kNearLong}) return;
     std::vector<Chunk> chunks;
     for (usize b = 0; b + 1 < borders.size(); ++b) {
         const usize size = borders[b + 1] - borders[b],
@@ -421,7 +424,7 @@ FarIndex::FarIndex(ByteSpan stream, std::span<const usize> borders, Effort effor
     const u32 partition_bits = std::clamp(log2_floor(static_cast<u32>((stream.size() >> 13) / row)),
                                           kMinPartitionBits, kMaxPartitionBits);
     const usize groups = (usize{1} << partition_bits) / kGroup;
-    const auto search = [&](auto* const sample) {
+    const auto search = [&](auto* const sample, u32 near) {
         Scratches scratch;
         pool.each(chunks.size(), priority, [&](usize c) {
             FURL_SPAN("far sample");
@@ -431,40 +434,51 @@ FarIndex::FarIndex(ByteSpan stream, std::span<const usize> borders, Effort effor
         finds_.resize(done + groups);
         pool.each(groups, priority, [&](usize g) {
             FURL_SPAN("far match");
-            match(chunks, borders, partition_bits, static_cast<u32>(g), finds_[done + g], scratch.mine());
+            match(chunks, borders, partition_bits, static_cast<u32>(g), near, finds_[done + g],
+                  scratch.mine());
         });
         for (const auto& s : scratch.all())
             for (Buffer<u8>& piece : s->finds.all) memory_.push_back(std::move(piece));
         ends_.push_back(finds_.size());
     };
-    if (effort == Effort::fast)
-        search(&sample<16, 8>);
-    else if (effort == Effort::normal)
-        search(&sample<2, 8>);
-    else {
-        // the latest place with the same six bytes is the nearest one, that with the same twelve often better
-        search(&sample<2, 6>);
-        search(&sample<2, 12>);
+    if (effort == Effort::fast) {
+        search(&sample<16, 8>, kNearLong);
+        return;
     }
+    // The latest place with the same six bytes is the nearest one, that with the same sixteen often better.
+    // To look at every position is worth 0.3 %, but takes five bytes of memory for each of them.
+    if (stream.size() <= kSmall)
+        search(&sample<1, 6>, kNearShort);
+    else
+        search(&sample<2, 6>, kNearShort);
+    search(&sample<2, 16>, kNearLong);
 }
 
 std::span<const FarMatch> FarIndex::matches(usize block, Buffer<FarMatch>& room) const {
     FURL_SPAN("far order");
     usize n = 0;
     for (const Finds& x : finds_) n += x.first[block + 1] - x.first[block];
-    room.resize(ends_.size() > 1 ? 2 * n : n);
-    FarMatch* list = room.data();
-    usize begin = 0, middle = 0;
-    for (const usize end : ends_) {
-        const usize count = order(std::span(finds_).subspan(begin, end - begin), block, list);
-        if (begin == 0) middle = count;
-        list += count;
-        begin = end;
+    Buffer<FarMatch> all(n + 1);
+    std::array<std::span<const FarMatch>, 2> lists{};
+    usize begin = 0, used = 0;
+    for (usize k = 0; k < ends_.size(); ++k) {
+        FarMatch* const list = all.data() + used;
+        const usize count = order(std::span(finds_).subspan(begin, ends_[k] - begin), block, list);
+        // A long repeat is found at most of its positions. The parser follows it on its own, so to tell it
+        // now and then is enough: half of the matches can go.
+        constexpr u32 kAgain = 32;
+        usize kept = 0;
+        FarMatch last{0, 0};
+        for (const FarMatch& m : std::span(list, count))
+            if (m.distance != last.distance || m.at - last.at >= kAgain) list[kept++] = last = m;
+        lists[k] = {list, kept};
+        used += count;
+        begin = ends_[k];
     }
-    if (ends_.size() < 2) return {room.data(), n};
-    std::merge(room.data(), room.data() + middle, room.data() + middle, list, list,
-               [](const FarMatch& a, const FarMatch& b) { return a.at < b.at; });
-    return {list, n};
+    room.resize(lists[0].size() + lists[1].size() + 1);
+    const auto end =
+        std::ranges::merge(lists[0], lists[1], room.data(), {}, &FarMatch::at, &FarMatch::at).out;
+    return {room.data(), end};
 }
 
 void find_far(ByteSpan stream, std::span<const usize> borders, Pool& pool, Priority priority,

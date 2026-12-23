@@ -1,5 +1,6 @@
 // Splits a block into literals and matches: the fast way, and what all parsers share.
 #include "codec/lz/parse.hpp"
+#include "codec/quick/search.hpp"
 
 namespace furl::lz {
 namespace {
@@ -140,6 +141,32 @@ class FastParser {
     i32 literal_;
     std::array<u32, 2> rep_{1, 1};
 };
+
+// The search of the quick codec, segment by segment.
+[[nodiscard]] u32 parse_quickly(const u8* base, u32 n, SequenceSink& sink, Workspace& ws) {
+    // Twice as many entries as the quick codec has: that saves 1 % and still fits the L2 cache.
+    using Finder = quick::Finder<16>;
+    ws.tables.resize(Finder::kEntries);
+    // a match covers at least two bytes
+    ws.search.resize((quick::kSegment / 2 + 1) * sizeof(Sequence));
+    struct Found {
+        Sequence* const first;
+        Sequence* next = first;
+        u32 waiting = 0;  // literals from the segment before
+        FURL_INLINE void add(const u8*, u32 literals, u32 length, u32 distance, u32) noexcept {
+            *next++ = {literals + waiting, length, distance};
+            waiting = 0;
+        }
+        void add_literals(const u8*, usize count) noexcept { waiting += static_cast<u32>(count); }
+    } found{reinterpret_cast<Sequence*>(ws.search.data())};
+    Finder finder(base, ws.tables.data());
+    for (usize begin = 0; begin < n; begin += quick::kSegment) {
+        quick::search(finder, begin, std::min<usize>(n, begin + quick::kSegment), found);
+        sink.take({found.first, found.next});
+        found.next = found.first;
+    }
+    return found.waiting;
+}
 }  // namespace
 
 void estimate_literal_prices(const u8* p, u32 n, Workspace& ws) {
@@ -160,10 +187,11 @@ void estimate_literal_prices(const u8* p, u32 n, Workspace& ws) {
                 (totals[a] - log2_16(count[b << 8 | a] * 32 + 1)) * 5 / 8 + 5 * kBit / 2, 12 * kBit));
 }
 
-u32 parse(const u8* base, u32 n, usize before, std::span<const FarMatch> hints, Effort effort, u32 pass,
+u32 parse(const u8* base, u32 n, usize before, std::span<const FarMatch> hints, Effort effort,
           SequenceSink& sink, Workspace& ws) {
-    if (effort == Effort::fast) return FastParser(base, n, before, hints, ws).run(sink);
-    return parse_optimal(base, n, before, hints, effort, pass, sink, ws);
+    if (effort == Effort::quick && n <= quick::kMaxBlock) return parse_quickly(base, n, sink, ws);
+    if (effort <= Effort::fast) return FastParser(base, n, before, hints, ws).run(sink);
+    return parse_optimal(base, n, before, hints, effort, sink, ws);
 }
 
 }  // namespace furl::lz

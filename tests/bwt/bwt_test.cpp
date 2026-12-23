@@ -142,7 +142,7 @@ enum class Against { definition, suffix_sort, proof };
 
 bool by_job(const std::uint8_t* bwt, std::size_t n, const Starts& starts, std::uint8_t* text,
             bwt::Workspace& ws) {
-    bwt::InverseJob job(bwt, n, starts.data(), static_cast<unsigned>(starts.size()), text, ws);
+    bwt::InverseJob job(bwt, n, starts.data(), static_cast<unsigned>(starts.size()), text, ws, n % 3 == 0);
     if (n % 2) job.work();
     return job.finish();
 }
@@ -671,7 +671,7 @@ void inverse_jobs(const std::vector<Block>& blocks, std::size_t cases, std::uint
                   " helpers=" + std::to_string(helpers) + (damaged ? " damaged" : "");
         bool ok = false;
         {
-            bwt::InverseJob job(out.get(), n, starts.data(), lanes, back.get(), workspace);
+            bwt::InverseJob job(out.get(), n, starts.data(), lanes, back.get(), workspace, rng() % 2);
             std::vector<std::thread> pool;
             for (unsigned t = 0; t < helpers; ++t) {
                 const std::uint64_t kind = rng() % 8,

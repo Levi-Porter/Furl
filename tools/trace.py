@@ -13,7 +13,7 @@ print(f"{'stage':16}{'thread ms':>10}{'running':>9}{'calls':>7}{'longest':>9}{'f
 for n, x in sorted(names.items(), key=lambda k: k[1][2]):
     print(f"{n:16}{x[0]:10.0f}{100 * R[n] / max(x[0], .001):7.0f} %{x[1]:7}{x[4]:9.1f}{x[2]:8.0f}{x[3]:8.0f}")
 # nested spans: subtract inner ones when counting busy threads
-cols = 60; w = end / cols
+cols = int(sys.argv[2]) if len(sys.argv) > 2 else 60; w = end / cols
 print(f"\nwall {end:.0f} ms, one column = {w:.1f} ms; busy threads by stage")
 order = [n for n, _ in sorted(names.items(), key=lambda k: k[1][2]) if not n.startswith("(")]
 tot = [0.0] * cols

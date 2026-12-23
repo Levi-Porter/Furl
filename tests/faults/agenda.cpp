@@ -72,7 +72,7 @@ class T final : public Agenda::Team {
         ++c_.alive;
     }
     ~T() override { --c_.alive; }
-    bool large() const noexcept override { return big_; }
+    size_t memory() const noexcept override { return big_ ? size_t{1} << 40 : 5 << 20; }
     void begin() override {
         if (began_.exchange(true)) bad("begun twice");
         if (id_ == plan_.throw_begin) trouble(plan_.disk);

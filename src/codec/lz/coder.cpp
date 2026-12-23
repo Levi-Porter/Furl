@@ -669,14 +669,12 @@ usize encode(const u8* stream, usize begin, usize end, std::span<const FarMatch>
     ws.lit_at.resize(listed);
     ws.lit_event.resize(listed);
     ws.lit_expected.resize(listed);
-    if (effort != Effort::fast) ws.literal_prices.resize(65536);
-    u8* const prices = effort != Effort::fast ? ws.literal_prices.data() : nullptr;
-    const u8* stop = nullptr;
-    for (u32 pass = 0; pass < passes(effort); ++pass) {
-        BlockEncoder encoder(block, n, known_in(ws, n), out, out + bound(n), prices, ws);
-        const u32 rest = parse(block, static_cast<u32>(n), begin, far, effort, pass, encoder, ws);
-        stop = encoder.finish(rest);
-    }
+    const bool priced = effort >= Effort::normal;
+    if (priced) ws.literal_prices.resize(65536);
+    u8* const prices = priced ? ws.literal_prices.data() : nullptr;
+    BlockEncoder encoder(block, n, known_in(ws, n), out, out + bound(n), prices, ws);
+    const u32 rest = parse(block, static_cast<u32>(n), begin, far, effort, encoder, ws);
+    const u8* const stop = encoder.finish(rest);
     return stop ? static_cast<usize>(stop - out) : 0;
 }
 

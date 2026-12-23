@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "archive/group.hpp"
 #include "archive/io.hpp"
 #include "furl/furl.hpp"
 
@@ -51,11 +53,12 @@ void install(R (*&slot)(A...), const char* name, R failure, DWORD error) {
 #define SLOT(name) extern "C" decltype(&name) __imp_##name;
 SLOT(ReadFile)
 SLOT(WriteFile)
-SLOT(CreateFileW) SLOT(CreateFileMappingW) SLOT(MapViewOfFile) SLOT(ReOpenFile) SLOT(GetFileSizeEx)
-    SLOT(SetFileInformationByHandle) SLOT(MoveFileExW) SLOT(CreateDirectoryW) SLOT(GetOverlappedResult)
-        SLOT(CreateThread) SLOT(CreateEventW) SLOT(GetFileInformationByHandleEx) SLOT(SetFileTime)
-            SLOT(SetFileAttributesW) SLOT(FindFirstFileExW) SLOT(FindNextFileW)
-                SLOT(VirtualAlloc) void install_all() {
+SLOT(CreateFileW)
+SLOT(CreateFileMappingW)
+SLOT(MapViewOfFile) SLOT(ReOpenFile) SLOT(GetFileSizeEx) SLOT(SetFileInformationByHandle) SLOT(MoveFileExW)
+    SLOT(CreateDirectoryW) SLOT(GetOverlappedResult) SLOT(CreateThread) SLOT(CreateEventW)
+        SLOT(GetFileInformationByHandleEx) SLOT(SetFileTime) SLOT(SetFileAttributesW) SLOT(FindFirstFileExW)
+            SLOT(FindNextFileW) SLOT(VirtualAlloc) SLOT(GetProcAddress) void install_all() {
     int dummy = 0;
     (void)dummy;
 #define FAIL(id, name, failure, error) install<id>(__imp_##name, #name, failure, error)
@@ -89,8 +92,7 @@ std::atomic<unsigned char*> g_bad_page{nullptr};
 std::atomic<long long> g_pages{0};  // in that view
 decltype(&MapViewOfFile) g_map = nullptr;
 std::thread g_late;  // spoils a page after a while; waited for at the end of every round
-LPVOID WINAPI map_with_bad_page(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T size) {
-    const LPVOID p = g_map(h, access, hi, lo, size);
+LPVOID spoil(LPVOID p, DWORD access) {
     if (!p || access != (DWORD)g_kind || g_views.fetch_add(1) != g_view) return p;
     MEMORY_BASIC_INFORMATION m{};
     VirtualQuery(p, &m, sizeof m);
@@ -113,6 +115,35 @@ LPVOID WINAPI map_with_bad_page(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE
         go_bad();
     });
     return p;
+}
+LPVOID WINAPI map_with_bad_page(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T size) {
+    return spoil(g_map(h, access, hi, lo, size), access);
+}
+// Functions that only newer systems have, which the program asks for by name: they map files in several
+// parts.
+bool g_spoils_pages = false;
+using Map3 = void*(WINAPI*)(HANDLE, HANDLE, void*, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+using Alloc2 = void*(WINAPI*)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+Map3 g_map3 = nullptr;
+Alloc2 g_alloc2 = nullptr;
+decltype(&GetProcAddress) g_find = nullptr;
+void* WINAPI map3(HANDLE h, HANDLE process, void* base, ULONG64 at, SIZE_T size, ULONG type, ULONG protect,
+                  void* more, ULONG count) {
+    if (hit("MapViewOfFile3")) return SetLastError(ERROR_NOT_ENOUGH_MEMORY), nullptr;
+    void* const p = g_map3(h, process, base, at, size, type, protect, more, count);
+    return g_spoils_pages ? spoil(p, FILE_MAP_WRITE) : p;
+}
+void* WINAPI alloc2(HANDLE process, void* base, SIZE_T size, ULONG type, ULONG protect, void* more,
+                    ULONG count) {
+    if (hit("VirtualAlloc2")) return SetLastError(ERROR_NOT_ENOUGH_MEMORY), nullptr;
+    return g_alloc2(process, base, size, type, protect, more, count);
+}
+FARPROC WINAPI find_function(HMODULE library, LPCSTR name) {
+    const FARPROC there = g_find(library, name);
+    if (!there || (ULONG_PTR)name < 65536) return there;
+    if (!strcmp(name, "MapViewOfFile3")) return g_map3 = (Map3)(void*)there, (FARPROC)(void*)&map3;
+    if (!strcmp(name, "VirtualAlloc2")) return g_alloc2 = (Alloc2)(void*)there, (FARPROC)(void*)&alloc2;
+    return there;
 }
 std::atomic<int> g_page_errors{0};
 LONG CALLBACK as_page_error(EXCEPTION_POINTERS* e) {
@@ -158,6 +189,13 @@ Bytes load(const std::filesystem::path& p, bool& there) {
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     const std::string mode = argv[1];
+    {  // before the engine asks for the first one
+        g_find = __imp_GetProcAddress;
+        DWORD old = 0;
+        VirtualProtect(&__imp_GetProcAddress, 8, PAGE_READWRITE, &old);
+        __imp_GetProcAddress = &find_function;
+    }
+    furl::io::part_size(1 << 20);  // big files are made in many parts
     const long long from = atoll(argv[2]);
     const double seconds = atof(argv[3]);
     furl::io::never_map(argc > 4 && atoi(argv[4]));
@@ -238,6 +276,8 @@ int main(int argc, char** argv) {
     o.threads = 6;
     o.password = password;
     if (const char* level = getenv("LEVEL")) o.level = (furl::Level)atoi(level);
+    if (getenv("MUCH_TEXT")) furl::archive::patience.text = 0;
+    if (getenv("MUCH_TEXT") || getenv("LARGE_FILES")) furl::archive::patience.file = 0;
     if (const char* threads = getenv("THREADS")) o.threads = (unsigned)atoi(threads);
     if (!furl::create(target, {&in, 1}, o)) return printf("create fails\n"), 1;
     std::unique_ptr<furl::Archive> archive;
@@ -336,6 +376,7 @@ int main(int argc, char** argv) {
         DWORD old = 0;
         VirtualProtect(&__imp_MapViewOfFile, 8, PAGE_READWRITE, &old);
         __imp_MapViewOfFile = &map_with_bad_page;
+        g_spoils_pages = true;
         g_which = "page";
         g_views = 0;
         if (once() != furl::Errc::ok) return printf("%s fails\n", mode.c_str()), 1;

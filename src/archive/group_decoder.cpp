@@ -18,6 +18,7 @@
 #include "codec/text/words.hpp"
 #include "core/agenda.hpp"
 #include "core/hash.hpp"
+#include "core/per_thread.hpp"
 #include "core/topology.hpp"
 #include "core/trace.hpp"
 
@@ -58,10 +59,25 @@ class Ranges {
     std::map<u64, u64> r_;  // beginnings and ends
 };
 
+// What a thread needs for the different kinds of blocks.
+struct Space {
+    lz::Workspace lz;
+    std::vector<lz::Sequence> copies;
+    quick::Workspace quick;
+    runs::Workspace runs;
+    text::LzpWorkspace repeats;
+    exe::Decoder filter;
+    Buffer<u8> tokens, narrow, plain, code, aside;
+};
+[[nodiscard]] Space& own_space() {
+    thread_local PerThread<Space> space;
+    return *space;
+}
+
 struct Decoder {
     const Group& group;
     const std::function<u8*()>& raw;
-    const std::function<ByteSpan(usize)>& payload;
+    const std::function<Buffer<u8>(usize)>& payload;
     const std::function<void(u64, u64)>& ready;
     const Job& job;
     LiveMap live{group.copies, group.raw_size};
@@ -72,6 +88,9 @@ struct Decoder {
     mutable Stock<samples::Workspace> samples_space{};
     mutable Stock<bwt::Workspace> sort_space{};
 
+    // Whether so many threads work at the same time that the caches they share are too small for all.
+    [[nodiscard]] bool crowded() const noexcept { return job.pool.size() > 4; }
+
     [[nodiscard]] bool needed(const Piece& p) const {
         if (everything) return true;
         bool any = false;
@@ -81,14 +100,14 @@ struct Decoder {
     [[nodiscard]] bool needed(const Block& b) const {
         return std::ranges::any_of(b.pieces, [&](const Piece& p) { return needed(p); });
     }
-    [[nodiscard]] ByteSpan checked(usize block) const {
+    // The payload of a block, readable kSlack bytes past its end.
+    [[nodiscard]] Buffer<u8> checked(usize block) const {
         job.check();
-        const ByteSpan p = payload(block);
-        if (p.size() != group.blocks[block].size ||
-            static_cast<u32>(hash_leaf(p)) != group.blocks[block].check)
-            throw Damaged{};
+        Buffer<u8> p = payload(block);
+        if (static_cast<u32>(hash_leaf(bytes_of(p))) != group.blocks[block].check) throw Damaged{};
         return p;
     }
+    [[nodiscard]] static ByteSpan bytes_of(const Buffer<u8>& b) noexcept { return {b.data(), b.size()}; }
     // The words of the group, read when somebody needs them. None if there is no dictionary.
     [[nodiscard]] const text::Dictionary& dictionary() const {
         std::call_once(words_read, [&] {
@@ -100,9 +119,8 @@ struct Decoder {
             // here.
             run_with_disk([&] {
                 std::vector<u8> plain;
-                if (!unpack_small(checked(static_cast<usize>(block - group.blocks.begin())), plain) ||
-                    !words.parse(plain))
-                    throw Damaged{};
+                const Buffer<u8> packed = checked(static_cast<usize>(block - group.blocks.begin()));
+                if (!unpack_small(bytes_of(packed), plain) || !words.parse(plain)) throw Damaged{};
             });
         });
         return words;
@@ -116,7 +134,7 @@ struct Decoder {
             live.raw_at(p.offset + p.size - 1) == at + p.size - 1) {
             write(raw() + at);
         } else {
-            thread_local Buffer<u8> aside;
+            Buffer<u8>& aside = own_space().aside;
             aside.resize(p.size + kSlack);
             write(aside.data());
             const u8* from = aside.data();
@@ -134,15 +152,14 @@ struct Decoder {
     // ---------------------------------------------------------------------------------------
 
     void restore_sorted(const Piece& p, const u8* data) const {
-        thread_local text::LzpWorkspace space;
-        thread_local Buffer<u8> tokens;
+        Buffer<u8>& tokens = own_space().tokens;
         FURL_SPAN("restore text");
         ByteSpan in{data, p.coded};
         if (p.transform & kRepeats) {
             const usize text = p.transform & kNarrow ? p.narrow : p.size;
             const usize room = p.transform & kWords ? text::Dictionary::bound(text) : text;
             tokens.resize(room + kSlack);
-            const usize n = text::lzp_decode(in.data(), in.size(), tokens.data(), room, space);
+            const usize n = text::lzp_decode(in.data(), in.size(), tokens.data(), room, own_space().repeats);
             if (n == SIZE_MAX) throw Damaged{};
             in = {tokens.data(), n};
         }
@@ -163,7 +180,7 @@ struct Decoder {
             std::memcpy(to, in.data(), in.size());
             return;
         }
-        thread_local Buffer<u8> narrow;
+        Buffer<u8>& narrow = own_space().narrow;
         if (p.transform & kWords) {
             narrow.resize(p.narrow + kSlack);
             put_words(narrow.data(), p.narrow);
@@ -174,6 +191,7 @@ struct Decoder {
 
     struct SortedBlock {
         const Block* block = nullptr;
+        Buffer<u8> payload;
         usize n = 0;
         u32 lanes = 0;
         std::array<u32, bwt::kMaxLanes> starts{};
@@ -188,7 +206,8 @@ struct Decoder {
     [[nodiscard]] SortedBlock open_sorted(usize index) const {
         SortedBlock x;
         x.block = &group.blocks[index];
-        ByteReader r(checked(index));
+        x.payload = checked(index);
+        ByteReader r(bytes_of(x.payload));
         const usize total = r.left();
         x.n = static_cast<usize>(r.number(bwt::kMaxBlock));
         x.lanes = static_cast<u32>(r.number(bwt::kMaxLanes));
@@ -221,14 +240,16 @@ struct Decoder {
       public:
         Unsorting(const Decoder& decoder, SortedBlock& block, Agenda& agenda)
             : d_(decoder), x_(block), agenda_(agenda) {}
-        [[nodiscard]] bool large() const noexcept override { return x_.n > (usize{3} << 20); }
+        [[nodiscard]] usize memory() const noexcept override {
+            return bwt::InverseJob::memory(x_.n, d_.crowded());
+        }
         void begin() override {
             d_.job.check();
             space_.emplace(d_.sort_space.take());
             x_.text.resize(x_.n + kSlack);  // often what another block has just given back
             std::memset(x_.text.data() + x_.n, 0, kSlack);
             unsort_ = std::make_unique<bwt::InverseJob>(x_.sorted.data(), x_.n, x_.starts.data(), x_.lanes,
-                                                        x_.text.data(), **space_);
+                                                        x_.text.data(), **space_, d_.crowded());
         }
         void work() override {
             FURL_SPAN("unsort");
@@ -258,20 +279,12 @@ struct Decoder {
         std::unique_ptr<bwt::InverseJob> unsort_;
     };
 
-    [[nodiscard]] std::vector<SortedBlock> open_all_sorted() const {
-        std::vector<usize> list;
-        for (usize i = 0; i < group.blocks.size(); ++i)
-            if (group.blocks[i].codec == Codec::sorted && needed(group.blocks[i])) list.push_back(i);
-        std::vector<SortedBlock> blocks(list.size());
-        job.pool.each(list.size(), Priority::urgent, [&](usize i) { blocks[i] = open_sorted(list[i]); });
-        return blocks;
-    }
     // From the archive back to the sorted text. The last part is followed by the unsorting.
     void decode_part(SortedBlock& x, usize part, Agenda& agenda) const {
         job.check();
         {
             FURL_SPAN("runs");
-            thread_local runs::Workspace space;
+            runs::Workspace& space = own_space().runs;
             const usize a = x.border(part), size = x.border(part + 1) - a;
             if (x.plain[part]) {
                 std::memcpy(x.sorted.data() + a, x.coded[part].data(), size);
@@ -280,15 +293,23 @@ struct Decoder {
                 throw Damaged{};
             }
         }
-        if (x.parts_left->fetch_sub(1, std::memory_order_acq_rel) == 1)
-            agenda.add(std::make_unique<Unsorting>(*this, x, agenda));
+        if (x.parts_left->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        x.payload.release();
+        agenda.add(std::make_unique<Unsorting>(*this, x, agenda));
+    }
+    // Large blocks have several parts, which are tasks of their own. Any others are read by the thread that
+    // decodes them, so that few are in memory at a time.
+    [[nodiscard]] static bool is_large(const Block& b) noexcept { return b.content() > (u64{3} << 20); }
+    void decode_all_parts(SortedBlock& x, usize index, Agenda& agenda) const {
+        x = open_sorted(index);
+        for (usize part = 0; part < x.coded.size(); ++part) decode_part(x, part, agenda);
     }
     // ---- pictures and sound
     // ----------------------------------------------------------------------------------
 
     void restore_samples(usize index) const {
-        const ByteSpan in = checked(index);
-        ByteReader r(in);
+        const Buffer<u8> in = checked(index);
+        ByteReader r(bytes_of(in));
         samples::Shape s;
         const u32 kind = r.byte();
         s.width = static_cast<u8>(1 + (kind & 1));
@@ -308,7 +329,7 @@ struct Decoder {
     }
 
     void restore_stored(usize index) const {
-        const ByteSpan in = checked(index);
+        const Buffer<u8> in = checked(index);
         usize at = 0;
         for (const Piece& p : group.blocks[index].pieces) {
             if (needed(p)) restore(p, [&](u8* to) { std::memcpy(to, in.data() + at, p.size); });
@@ -318,23 +339,23 @@ struct Decoder {
 
     // Everything in such a block is there at once, and nothing else has to wait for it.
     void restore_quick(usize index) const {
-        const ByteSpan in = checked(index);
+        const Buffer<u8> in = checked(index);
         const Block& b = group.blocks[index];
         const usize content = static_cast<usize>(b.content());
-        ByteReader r(in);
+        ByteReader r(bytes_of(in));
         const usize size = static_cast<usize>(r.number(in.size()));
         const ByteSpan body = r.bytes(size ? size : content);
         std::vector<ByteSpan> sides;
         for (const Piece& p : b.pieces) sides.push_back(p.transform & kCode ? r.sized() : ByteSpan{});
         if (!r.ok() || !r.at_end()) throw Damaged{};
-        thread_local quick::Workspace space;
+        quick::Workspace& space = own_space().quick;
         if (size && b.pieces.size() == 1 && !b.pieces[0].transform) {
             FURL_SPAN("quick");
             return restore(b.pieces[0], [&](u8* to) {
                 if (!quick::decode(body.data(), size, to, content, space)) throw Damaged{};
             });
         }
-        thread_local Buffer<u8> plain;
+        Buffer<u8>& plain = own_space().plain;
         const u8* from = body.data();
         if (size) {
             FURL_SPAN("quick");
@@ -356,7 +377,9 @@ struct Decoder {
         usize size = 0;
         bool take = false;  // to be decoded
         bool decoded = false;
-        bool open = false;  // has copies from before the block
+        bool restored = false;  // nothing left to do
+        bool open = false;      // has copies from before the block
+        Buffer<u8> payload;     // with the side streams
         Buffer<lz::Sequence> copies;
         std::vector<ByteSpan> sides;
     };
@@ -365,9 +388,9 @@ struct Decoder {
         FURL_SPAN("restore code");
         restore(p, [&](u8* to) {
             if (p.transform & kCode) {
-                thread_local exe::Decoder filter;
-                thread_local Buffer<u8>
-                    code;  // the filter may write a little past the end, which can belong to a neighbour
+                exe::Decoder& filter = own_space().filter;
+                // it may write a little past the end, which can belong to a neighbour
+                Buffer<u8>& code = own_space().code;
                 code.resize(p.size + kSlack);
                 if (!filter.decode({main, p.coded}, side, {code.data(), p.size})) throw Damaged{};
                 std::memcpy(to, code.data(), p.size);
@@ -415,21 +438,49 @@ struct Decoder {
         // the agenda.
         void decode(usize k) {
             LzBlock& x = lane_[order_[k]];
-            if (!x.decoded) {
-                decode_one(x);
+            if (x.decoded) return finish_ready();
+            decode_one(x);
+            if (x.open) {
+                {
+                    const std::scoped_lock lock(mutex_);
+                    x.decoded = true;
+                }
+                return finish_ready();
+            }
+            // Without copies from other blocks it is complete, and this thread has it in its cache. But
+            // others may be waiting for it, so its first piece comes last and the rest is for whoever has
+            // time.
+            x.copies.release();
+            struct {
+                const Piece* piece = nullptr;
+                const u8* main = nullptr;
+                ByteSpan side;
+            } mine;
+            bool alone = true;
+            each_piece(x, [&](const Piece& p, const u8* main, ByteSpan side) {
+                if (!mine.piece) {
+                    mine = {&p, main, side};
+                    return;
+                }
+                agenda_.add([&d = d_, &p, main, side] { d.restore_matched(p, main, side); });
+                alone = false;
+            });
+            {
                 const std::scoped_lock lock(mutex_);
-                x.decoded = true;
+                x.restored = x.decoded = true;
             }
             finish_ready();
+            if (mine.piece) d_.restore_matched(*mine.piece, mine.main, mine.side);
+            if (alone) x.payload.release();
         }
 
       private:
         void decode_one(LzBlock& x) {
-            thread_local lz::Workspace space;
+            lz::Workspace& space = own_space().lz;
             FURL_SPAN("lz");
-            const ByteSpan in = d_.checked(x.index);
-            ByteReader r(in);
-            const usize size = static_cast<usize>(r.number(in.size()));
+            x.payload = d_.checked(x.index);
+            ByteReader r(bytes_of(x.payload));
+            const usize size = static_cast<usize>(r.number(x.payload.size()));
             const ByteSpan body = r.bytes(size ? size : x.size);
             for (const Piece& p : d_.group.blocks[x.index].pieces)
                 if (p.transform & kCode) x.sides.push_back(r.sized());
@@ -437,7 +488,7 @@ struct Decoder {
             if (size) {
                 // One list per thread that keeps its size: growing lists for every block would mean big
                 // blocks of memory coming and going, for which all other threads have to wait.
-                thread_local std::vector<lz::Sequence> copies;
+                std::vector<lz::Sequence>& copies = own_space().copies;
                 copies.reserve(x.size / 8);
                 if (!lz::decode(body.data(), body.size(), stream_.data() + x.at, x.size, x.at, copies, x.open,
                                 space))
@@ -486,6 +537,17 @@ struct Decoder {
                 fresh = std::move(next);
             }
         }
+        // Calls f(piece, its bytes, its side stream) for all pieces of a block that are wanted.
+        template <class F>
+        void each_piece(const LzBlock& x, F&& f) const {
+            const u8* main = stream_.data() + x.at;
+            usize side = 0;
+            for (const Piece& p : d_.group.blocks[x.index].pieces) {
+                const ByteSpan s = p.transform & kCode ? x.sides[side++] : ByteSpan{};
+                if (d_.needed(p)) f(p, main, s);
+                main += p.coded;
+            }
+        }
         // Fills in what blocks have from other blocks and hands their pieces on, strictly in lane order, as
         // far as blocks are decoded. By one thread, whichever gets there: nearly every block needs the end of
         // the one before it, so several threads would only wait for each other.
@@ -501,13 +563,10 @@ struct Decoder {
                     lz::resolve(stream_.data() + x.at, x.size, {x.copies.data(), x.copies.size()});
                 }
                 x.copies.release();
-                usize at = x.at, side = 0;
-                for (const Piece& p : d_.group.blocks[x.index].pieces) {
-                    const ByteSpan s = p.transform & kCode ? x.sides[side++] : ByteSpan{};
-                    if (d_.needed(p))
-                        agenda_.add([this, at, s, &p] { d_.restore_matched(p, stream_.data() + at, s); });
-                    at += p.coded;
-                }
+                if (!x.restored)
+                    each_piece(x, [&](const Piece& p, const u8* main, ByteSpan side) {
+                        agenda_.add([&d = d_, &p, main, side] { d.restore_matched(p, main, side); });
+                    });
                 lock.lock();
                 ++next_;
             }
@@ -593,7 +652,7 @@ struct Decoder {
         }
     }
 
-    void run(std::span<const Stretch> want) {
+    void run(std::span<const Stretch> want, bool chained) {
         everything = want.empty();
         for (const Stretch& s : want) wanted.add(s.offset, s.size);
         // Copies may build on each other, but always on something earlier: going backwards finds all of them.
@@ -606,16 +665,23 @@ struct Decoder {
         std::ranges::reverse(copies);
 
         Agenda agenda(job.pool);
-        std::vector<SortedBlock> sorted = open_all_sorted();
+        std::vector<usize> sorted_list;
+        for (usize i = 0; i < group.blocks.size(); ++i)
+            if (group.blocks[i].codec == Codec::sorted && needed(group.blocks[i])) sorted_list.push_back(i);
+        std::vector<SortedBlock> sorted(sorted_list.size());
+        job.pool.each(sorted.size(), Priority::urgent, [&](usize i) {
+            if (is_large(group.blocks[sorted_list[i]])) sorted[i] = open_sorted(sorted_list[i]);
+        });
         LzLane code(*this, Lane::code, agenda), text(*this, Lane::text, agenda);
 
-        // The entropy coding takes longest, and what follows it can only begin when a whole block is there.
-        // So this comes first, the longest tasks in front. How long they take depends mostly on the size they
-        // are coded in. Only LZ blocks keep their order and come before the others: what follows them has to
-        // be done one by one, and so it can go on while the rest of the list is worked on.
+        // The longest tasks come first. How long they take depends mostly on the size they are coded in, and
+        // when a sorted block has been read, half of the work on it is still to be done. LZ blocks may need
+        // the ones before them. If that is likely, they come before all others and in their order: what
+        // follows them has to be done one by one, and so it can go on while the rest of the list is worked
+        // on.
         struct Task {
             u64 cost;
-            enum : u8 { words, part, code, text, other } kind;
+            enum : u8 { words, sorted, part, code, text, other } kind;
             u32 index, part_index;
         };
         std::vector<Task> tasks;
@@ -624,14 +690,19 @@ struct Decoder {
                                            [&](const Piece& p) { return p.transform & kWords && needed(p); });
             }))
             tasks.push_back({~u64{0}, Task::words, 0, 0});  // others will wait for it
-        for (u32 i = 0; i < sorted.size(); ++i)
+        for (u32 i = 0; i < sorted.size(); ++i) {
+            if (sorted[i].coded.empty())
+                tasks.push_back({u64{group.blocks[sorted_list[i]].size} * 2, Task::sorted, i, 0});
             for (u32 k = 0; k < sorted[i].coded.size(); ++k)
-                tasks.push_back({sorted[i].coded[k].size(), Task::part, i, k});
+                tasks.push_back({u64{sorted[i].coded[k].size()} * 2, Task::part, i, k});
+        }
         const auto cost_of = [](const Block& b) {
             return (b.codec == Codec::stored ? b.size / 32 : u64{b.size}) + b.content() / 64;
         };
-        for (u32 k = 0; k < code.count(); ++k) tasks.push_back({~u64{0}, Task::code, k, 0});
-        for (u32 k = 0; k < text.count(); ++k) tasks.push_back({~u64{0}, Task::text, k, 0});
+        for (u32 k = 0; k < code.count(); ++k)
+            tasks.push_back({chained ? ~u64{0} : cost_of(code.block(k)), Task::code, k, 0});
+        for (u32 k = 0; k < text.count(); ++k)
+            tasks.push_back({~u64{0}, Task::text, k, 0});  // only made in chains
         usize samples_blocks = 0;
         for (u32 i = 0; i < group.blocks.size(); ++i) {
             const Block& b = group.blocks[i];
@@ -650,6 +721,8 @@ struct Decoder {
             switch (t.kind) {
                 case Task::words:
                     return static_cast<void>(dictionary());
+                case Task::sorted:
+                    return decode_all_parts(sorted[t.index], sorted_list[t.index], agenda);
                 case Task::part:
                     return decode_part(sorted[t.index], t.part_index, agenda);
                 case Task::code:
@@ -669,10 +742,11 @@ struct Decoder {
 }  // namespace
 
 void decode_group(const Group& group, std::span<const Stretch> wanted, const std::function<u8*()>& raw,
-                  const std::function<ByteSpan(usize)>& payload, const std::function<void(u64, u64)>& ready,
-                  const Job& job) {
+                  const std::function<Buffer<u8>(usize)>& payload, const std::function<void(u64, u64)>& ready,
+                  const Job& job, bool chained) {
+    FURL_SPAN("(decode)");
     Decoder d{group, raw, payload, ready, job};
-    d.run(wanted);
+    d.run(wanted, chained);
 }
 
 bool unpack_small(ByteSpan packed, std::vector<u8>& data) {
