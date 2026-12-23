@@ -1,0 +1,36 @@
+[package]
+name = "furl-engine"
+description = "The archive engine of Furl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Records what every thread does, see base/trace.rs
+trace = []
+# Checks every step of the block sort and makes its rare cases common, for tests
+bwt-checks = []
+# Lets tests refuse memory, see base/memory.rs
+faults = []
+
+[dependencies.windows-sys]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+]
+
+[lints]
+workspace = true

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/furl-engine"]
+
+[workspace.package]
+version = "1.2.0" # the version of Furl: the programs, the installer and the updater all take it from here
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/rockenrooster/Furl"
+publish = false
+
+[workspace.dependencies]
+furl-engine = { path = "crates/furl-engine" }
+windows-sys = "0.101"
+
+[workspace.lints.rust]
+# The kernels of the codecs are unsafe from end to end; a second marker inside each of them says nothing new.
+unsafe_op_in_unsafe_fn = "allow"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+new_without_default = "allow"
+missing_safety_doc = "allow"
+needless_range_loop = "allow"
+precedence = "allow"
+manual_is_multiple_of = "allow"
+wrong_self_convention = "allow"
+
+# Unwind, not abort: when memory runs out, or something in here is wrong after all, the job fails and the window
+# stays.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+debug = false
+
+# The same without the long wait for the linker, for tests and measurements.
+[profile.quick]
+inherits = "release"
+lto = "thin"
+codegen-units = 8
+strip = false
+
+[profile.dev]
+opt-level = 1

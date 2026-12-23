@@ -1,0 +1,4 @@
+# Static C runtime: the programs must start on a clean Windows with no VC++ redistributable.
+# Processors with AVX2 and BMI2 are required; the programs look for that before anything else runs (processor.rs).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v3"]

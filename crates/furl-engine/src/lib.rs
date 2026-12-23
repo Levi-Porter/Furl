@@ -1,0 +1,12 @@
+//! The engine of Furl: makes, opens and changes archives. The command line tool and the app use nothing but what
+//! this crate exports.
+//!
+//! Everything here is synchronous: call it from a worker thread, pass a function to follow the progress and a
+//! `StopToken` to cancel.
+mod api;
+#[doc(hidden)]
+pub mod base;
+#[doc(hidden)]
+pub mod codec;
+
+pub use api::*;

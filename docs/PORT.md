@@ -1,0 +1,45 @@
+# The port to Rust
+
+Working notes; goes away when the C++ version does. The measure is Furl 1.1.1 in C++: byte-identical archives, the same speed, the
+same look. The result replaces it under the same name, format, AppId and update key.
+
+## Wishes that came with it
+- Installs into Program Files for the whole PC (admin rights), not into AppData. Copies of 1.0.0 to 1.1.1 in
+  `%LOCALAPPDATA%\Programs\Furl` move over; settings stay in the profile.
+- The installer registers file associations (`.furl` opens with Furl, ticked) and offers Furl for the other kinds of archives, next to the
+  right-click menu (ticked).
+- Jobs from the right-click menu get a small window of their own, like 7-Zip's. It shows the result for 1 second and closes (a setting changes
+  that: at once, 1, 3, 5 seconds, never). Failures stay open.
+- Cancelling was buggy. Known causes: LZMA parts of 16 to 64 MB (7z, TAR.XZ) and Zstandard parts go to the library in one call, which takes up to
+  half a minute to notice: feed small steps. Furl's own worst cases were 0.8 s (`-2`) and 1.1 s (`-3`): look more often. After "Cancel" the
+  close button asks once more: it must not. Closing while a job runs must feel immediate.
+
+## Layout
+- `crates/furl-engine`: `base` (C++ `core`), `codec`, `archive`, `api.rs` (C++ `furl.hpp`). `crates/furl-cli`, `crates/furl-app`: to come.
+- The C++ tree stays in the branch until everything is ported, then it is deleted.
+
+## Conventions
+- Expected failures are `Res<T>` = `Result<T, Fault>` inside the engine (`base/mod.rs`) and `Result<T, Error>` outside. No memory (`memory::take`) and
+  texts that the block sort gives up on unwind; `pool::attempt` and the public functions catch that.
+- Kernels are `unsafe` with raw pointers like the original; the rest is safe code. Encoder and decoder share one kernel with a trait `Io`.
+- `SLACK` readable bytes behind every buffer. `memory::Arena::enter` is unsafe: everything taken in it is given back before the next one.
+- Archive names are `String` (files whose names are no valid Unicode are skipped, as before). C++ sorted names by UTF-16 units: keep that order.
+
+## Checking against C++
+`furl-test\wt` on the SP SSD has the C++ 1.1.1 tree with a release build, `furl-test\old\v111.exe` its program. `furl-test\xref` builds the C++
+codecs as a DLL (`python build.py`) and a Rust program that runs both and compares bytes and time: `xref bwt|bwtjob|lzp|quick|runs|samples|...
+files`, with BLOCK, MOST, LANES, EFFORT, KIND, ROUNDS in the environment. `furl-test\prof` is a sampling profiler: `prof -n 40 program arguments...`,
+`-l` for source lines; it needs `_NT_SYMBOL_PATH` to find the names in Rust programs. `cargo fmt` and clippy's configuration do not work on a disk that is mounted
+into a folder: `tools/check.sh` in `furl-test` calls the tools directly.
+
+## State
+| Part | State |
+|---|---|
+| base: memory, pool, agenda, disk failures, topology, trace, hash | done, unit tests |
+| codec: all of them (`xref` compares) | done, identical to C++, same speed within 5 % |
+| archive | |
+| archive/other | |
+| cli | |
+| app | |
+| tests, fuzzers, benches | |
+| installer, release script, CI, documents | |
