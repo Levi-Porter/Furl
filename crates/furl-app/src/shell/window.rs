@@ -256,6 +256,10 @@ impl Window {
         if !o.test && old && explorer::are_free(&settings.old_records, &platform::own_path()) {
             self.renew_explorer(&mut settings);
         }
+        // For everybody the installer does that.
+        if !o.test && !is_installed_copy() && explorer::renew(&mut self.software(false), &platform::own_path()) {
+            explorer::notify();
+        }
         if !o.test && is_installed_copy() {
             old_copy::leave_quietly(ENTRY);
         }

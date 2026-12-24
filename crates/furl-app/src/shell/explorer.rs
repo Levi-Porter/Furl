@@ -17,11 +17,11 @@ use super::processes::same_place;
 pub enum Part {
     /// .furl files open with Furl.
     OpenFiles,
-    /// Right-click entries for packing anything and for .furl files.
+    /// The right-click entry on anything, and on .furl files.
     Menu,
     /// "Open with" offers Furl for archives of other kinds; what opens them stays as it is.
     OpenOthers,
-    /// Right-click entries for extracting those.
+    /// The right-click entry on those also extracts.
     MenuOthers,
 }
 
@@ -143,6 +143,17 @@ fn other_extensions() -> impl Iterator<Item = &'static str> {
     ARCHIVE_EXTENSIONS.iter().map(|e| e.0).filter(|&e| e != EXTENSION && e.rfind('.') == Some(0))
 }
 
+/// The one right-click entry, "Furl", which opens to these. All menus have it under the same name: then Windows shows only that of the
+/// extension on an archive, and not that of all files as well. So it needs everything that can be done with the file.
+const ENTRY: &str = "Furl";
+/// Name, text, argument, and whether it takes any number of files. Windows sorts by the names.
+type Command = (&'static str, &'static str, &'static str, bool);
+const EXTRACT: [Command; 2] =
+    [("1Extract", "Unfurl here", "--extract-here", false), ("2ExtractTo", "Unfurl to...", "--extract", false)];
+const TEST: [Command; 1] = [("3Test", "Test archive", "--test", false)];
+const CREATE: [Command; 2] =
+    [("4Create", "Furl here", "--create-here", true), ("5CreateTo", "Furl into an archive...", "--create", true)];
+
 /// What a part writes for a program at `exe`.
 pub fn values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
     let mut out = Out { values: Vec::new(), exe: exe.display().to_string() };
@@ -160,12 +171,9 @@ pub fn values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
         }
         Part::Menu => {
             for what in ["*", "Directory"] {
-                // All selected files at once; each arrives in its own process, which hands it to the first one.
-                out.verb(&format!("{what}\\shell\\Furl.Create1Here"), "Furl here", "--create-here", true);
-                out.verb(&format!("{what}\\shell\\Furl.Create2To"), "Furl into an archive...", "--create", true);
+                out.menu(&format!("{what}\\shell\\"), &CREATE);
             }
-            out.extract(EXTENSION);
-            out.verb(&format!("{}Furl.Extract3Test", shell_of(EXTENSION)), "Test archive", "--test", false);
+            out.menu(&shell_of(EXTENSION), &[&EXTRACT[..], &TEST, &CREATE].concat());
         }
         Part::OpenOthers => {
             out.program(OTHER_PROGRAM, "Archive");
@@ -174,7 +182,31 @@ pub fn values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
                 out.put(&format!("{CAPABILITIES}\\FileAssociations"), extension, OTHER_PROGRAM);
             }
         }
-        Part::MenuOthers => other_extensions().for_each(|extension| out.extract(extension)),
+        Part::MenuOthers => {
+            other_extensions().for_each(|e| out.menu(&shell_of(e), &[&EXTRACT[..], &CREATE].concat()));
+        }
+    }
+    out.values
+}
+/// What versions 1.2 and 1.3 have written in its place: each command as an entry of its own.
+fn former_values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
+    let mut out = Out { values: Vec::new(), exe: exe.display().to_string() };
+    let extract = |out: &mut Out, extension| {
+        let shell = shell_of(extension);
+        out.verb(&format!("{shell}Furl.Extract1Here"), "Unfurl here", "--extract-here", false);
+        out.verb(&format!("{shell}Furl.Extract2To"), "Unfurl to...", "--extract", false);
+    };
+    match part {
+        Part::Menu => {
+            for what in ["*", "Directory"] {
+                out.verb(&format!("{what}\\shell\\Furl.Create1Here"), "Furl here", "--create-here", true);
+                out.verb(&format!("{what}\\shell\\Furl.Create2To"), "Furl into an archive...", "--create", true);
+            }
+            extract(&mut out, EXTENSION);
+            out.verb(&format!("{}Furl.Extract3Test", shell_of(EXTENSION)), "Test archive", "--test", false);
+        }
+        Part::MenuOthers => other_extensions().for_each(|e| extract(&mut out, e)),
+        Part::OpenFiles | Part::OpenOthers => {}
     }
     out.values
 }
@@ -199,18 +231,25 @@ impl Out {
         self.class(&format!("{id}\\DefaultIcon"), "", &format!("\"{}\",-2", self.exe));
         self.class(&format!("{id}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", self.exe));
     }
-    fn verb(&mut self, key: &str, text: &str, argument: &str, many: bool) {
+    /// `many`: for more than 15 selected files, too. Each arrives in its own process, which hands it to the first one.
+    fn entry(&mut self, key: &str, text: &str, many: bool) {
         self.class(key, "MUIVerb", text);
         self.class(key, "Icon", &format!("\"{}\",0", self.exe));
         if many {
             self.class(key, "MultiSelectModel", "Player");
         }
+    }
+    fn verb(&mut self, key: &str, text: &str, argument: &str, many: bool) {
+        self.entry(key, text, many);
         self.class(&format!("{key}\\command"), "", &format!("\"{}\" {argument} \"%1\"", self.exe));
     }
-    fn extract(&mut self, extension: &str) {
-        let shell = shell_of(extension);
-        self.verb(&format!("{shell}Furl.Extract1Here"), "Unfurl here", "--extract-here", false);
-        self.verb(&format!("{shell}Furl.Extract2To"), "Unfurl to...", "--extract", false);
+    fn menu(&mut self, shell: &str, commands: &[Command]) {
+        let key = format!("{shell}{ENTRY}");
+        self.entry(&key, "Furl", true);
+        self.class(&key, "SubCommands", ""); // they are in the key itself
+        for (name, text, argument, many) in commands {
+            self.verb(&format!("{key}\\shell\\{name}"), text, argument, *many);
+        }
     }
 }
 
@@ -218,17 +257,21 @@ impl Out {
 fn levels(key: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(key), |key| key.rfind('\\').map(|i| &key[..i]))
 }
-/// The key of the command that tells whose a value is: copies of Furl in other places use the same names.
-fn command_of(part: Part, key: &str) -> String {
-    const VERB: &str = "\\shell\\Furl.";
+/// The key of the command that tells whose a value is: copies of Furl in other places use the same names. For all of a menu it is the
+/// first one in there.
+fn command_of(part: Part, key: &str, values: &[RegistryValue]) -> String {
+    const VERB: &str = "\\shell\\Furl";
     if let Some(at) = key.find(VERB) {
         let name = at + VERB.len();
         let end = key[name..].find('\\').map_or(key.len(), |i| name + i);
-        return format!("{}\\command", &key[..end]);
+        let entry = format!("{}\\", &key[..end]);
+        let command = values.iter().find(|v| v.key.starts_with(&entry) && v.key.ends_with(COMMAND));
+        return command.map_or_else(String::new, |v| v.key.clone());
     }
     let program = if matches!(part, Part::OpenFiles | Part::Menu) { PROGRAM } else { OTHER_PROGRAM };
     format!("Classes\\{program}\\shell\\open\\command")
 }
+const COMMAND: &str = "\\command";
 /// False when Windows has refused; then nothing of it is there.
 fn add(store: &mut dyn RegistryStore, part: Part, values: &[RegistryValue]) -> bool {
     for v in values {
@@ -248,7 +291,7 @@ fn add(store: &mut dyn RegistryStore, part: Part, values: &[RegistryValue]) -> b
 /// the parts of it that look the same.
 fn remove(store: &mut dyn RegistryStore, part: Part, values: &[RegistryValue]) {
     let is_theirs = |v: &&RegistryValue| {
-        let command = command_of(part, &v.key);
+        let command = command_of(part, &v.key, values);
         let ours = values.iter().find(|x| x.key == command && x.name.is_empty());
         store.read(&command, "").is_some_and(|there| ours.is_some_and(|ours| ours.data != there))
     };
@@ -276,8 +319,21 @@ pub fn state(store: &dyn RegistryStore, exe: &Path) -> ExplorerWish {
 }
 /// The same, if another version of it has written the entries, which had others or not all of them.
 pub fn state_of_any_version(store: &dyn RegistryStore, exe: &Path) -> ExplorerWish {
-    let here = |v: &RegistryValue| v.is_ours() && store.read(&v.key, &v.name).as_ref() == Some(&v.data);
-    state_by(|part| values_of(part, exe).iter().any(here))
+    state_by(|part| has_command(store, &values_of(part, exe)) || has_command(store, &former_values_of(part, exe)))
+}
+/// Only commands tell which copy has written them.
+fn has_command(store: &dyn RegistryStore, values: &[RegistryValue]) -> bool {
+    let mut commands = values.iter().filter(|v| v.key.ends_with(COMMAND));
+    commands.any(|v| store.read(&v.key, &v.name).as_ref() == Some(&v.data))
+}
+/// Gives the entries of an earlier version the form they have now. False if there are none.
+pub fn renew(store: &mut dyn RegistryStore, exe: &Path) -> bool {
+    let former = has_command(store, &former_values_of(Part::Menu, exe));
+    if former {
+        let wish = state_of_any_version(store, exe);
+        apply(store, wish, exe);
+    }
+    former
 }
 fn state_by(on: impl Fn(Part) -> bool) -> ExplorerWish {
     let (open, menu) = (on(Part::OpenFiles), on(Part::Menu));
@@ -288,6 +344,7 @@ pub fn apply(store: &mut dyn RegistryStore, wish: ExplorerWish, exe: &Path) -> b
     let parts = wish.parts();
     // The last ones first: they may use a key that an earlier one made, and that has to be empty to go.
     for (part, on) in parts.into_iter().rev() {
+        remove(store, part, &former_values_of(part, exe));
         if !on {
             remove(store, part, &values_of(part, exe));
         }
@@ -432,7 +489,7 @@ mod tests {
         assert!(apply(&mut store, ALL, exe()));
         assert_eq!(state(&store, exe()), ALL);
         let command = "\"C:\\Program Files\\Furl\\FurlApp.exe\" --extract-here \"%1\"";
-        let key = "Classes\\SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here\\command";
+        let key = "Classes\\SystemFileAssociations\\.zip\\shell\\Furl\\shell\\1Extract\\command";
         assert_eq!(store.read(key, "").unwrap(), command);
         assert_eq!(store.read("Classes\\.furl", "").unwrap(), "Furl.Archive");
         assert_eq!(store.read("Classes\\.zip", "").unwrap(), "CompressedFolder", "what opens them stays as it is");
@@ -505,11 +562,51 @@ mod tests {
         assert!(apply(&mut store, ExplorerWish { open: true, ..Default::default() }, old));
         assert_eq!(state(&store, old), ExplorerWish { open: true, ..Default::default() });
         assert_eq!(state(&store, exe()).text(), "menu,others");
-        assert_eq!(store.read("Classes\\*\\shell\\Furl.Create1Here", "MUIVerb").unwrap(), "Furl here");
+        assert_eq!(store.read("Classes\\*\\shell\\Furl\\shell\\4Create", "MUIVerb").unwrap(), "Furl here");
         // and both together leave nothing behind
         assert!(apply(&mut store, ExplorerWish::default(), exe()) && apply(&mut store, ExplorerWish::default(), old));
         assert!(store.keys.is_empty(), "{:?}", store.keys);
     }
+    /// Wherever somebody clicks there is one entry, which has everything.
+    #[test]
+    fn one_entry() {
+        let mut store = Pretend::default();
+        assert!(apply(&mut store, ALL, exe()));
+        let below = |shell: &str| -> Vec<String> {
+            let names = store.keys.keys().filter_map(|k| k.strip_prefix(&format!("Classes\\{shell}\\")));
+            names.filter(|n| !n.contains('\\')).map(Into::into).collect()
+        };
+        for (what, count) in
+            [("*", 2), ("Directory", 2), ("SystemFileAssociations\\.furl", 5), ("SystemFileAssociations\\.7z", 4)]
+        {
+            assert_eq!(below(&format!("{what}\\shell")), ["Furl"], "{what}");
+            let commands = below(&format!("{what}\\shell\\Furl\\shell"));
+            assert!(commands.len() == count && commands.contains(&"4Create".into()), "{what}: {commands:?}");
+        }
+    }
+    /// 1.2 and 1.3 had several entries, which must not stay beside the one.
+    #[test]
+    fn entries_of_former_versions() {
+        let elsewhere = Path::new("D:\\old\\FurlApp.exe");
+        for wish in [ALL, ExplorerWish { others: false, ..ALL }, ExplorerWish { open: false, ..ALL }] {
+            let (mut store, mut fresh) = (Pretend::default(), Pretend::default());
+            for (part, _) in wish.parts().into_iter().filter(|p| p.1) {
+                let former = former_values_of(part, exe());
+                let same = if former.is_empty() { values_of(part, exe()) } else { former };
+                assert!(add(&mut store, part, &same));
+            }
+            assert!(apply(&mut fresh, wish, exe()));
+            assert_eq!(state_of_any_version(&store, exe()), wish);
+            assert_eq!(state_of_any_version(&store, elsewhere), ExplorerWish::default());
+            let before = store.clone();
+            assert!(!renew(&mut store, elsewhere) && store == before, "those of another copy are not ours to change");
+            let mut off = store.clone();
+            assert!(apply(&mut off, ExplorerWish::default(), exe()) && off.keys.is_empty(), "{:?}", off.keys);
+            assert!(renew(&mut store, exe()) && store == fresh);
+            assert!(!renew(&mut store, exe()) && store == fresh, "once is enough");
+        }
+    }
+
     #[test]
     fn whose_records() {
         let command = |exe: &str| RegistryValue {

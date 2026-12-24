@@ -7,7 +7,7 @@
     Nothing of the real Furl is touched: AppId, folder, shortcuts and all places in the registry are others, and everything is
     gone in the end. Windows of Furl open and close a few times. Run build.ps1 first.
 
-    .\installer\test.ps1                everything, takes about two minutes
+    .\installer\test.ps1                everything, takes about three minutes
     .\installer\test.ps1 -Only move     only the cases with this in their names
 #>
 param([string]$Only = '')
@@ -103,6 +103,38 @@ function Write-OldMenu {
         $k.Dispose()
     }
 }
+# As 1.2 and 1.3 have written it, each command by itself.
+function Write-FormerMenu {
+    $all = [ordered]@{}
+    foreach ($what in '*', 'Directory') { $all["$what\shell\Furl.Create1Here"] = 'Furl here', '--create-here'; $all["$what\shell\Furl.Create2To"] = 'Furl into an archive...', '--create' }
+    foreach ($e in '.furl', '.zip') {
+        $all["SystemFileAssociations\$e\shell\Furl.Extract1Here"] = 'Unfurl here', '--extract-here'
+        $all["SystemFileAssociations\$e\shell\Furl.Extract2To"] = 'Unfurl to...', '--extract'
+    }
+    foreach ($key in $all.Keys) {
+        $k = $new.Root.CreateSubKey("Software\FurlTest\Classes\$key")
+        $k.SetValue('MUIVerb', $all[$key][0])
+        $k.SetValue('Icon', "`"$($new.App)\FurlApp.exe`",0")
+        if ($key -like '*Create*') { $k.SetValue('MultiSelectModel', 'Player') }
+        $c = $k.CreateSubKey('command')
+        $c.SetValue('', "`"$($new.App)\FurlApp.exe`" $($all[$key][1]) `"%1`"")
+        $c.Dispose(); $k.Dispose()
+    }
+}
+# What Explorer shows of Furl: a single entry everywhere, with these commands in it.
+function Test-Menu {
+    $create = 'Furl here', 'Furl into an archive...'
+    $extract = 'Unfurl here', 'Unfurl to...'
+    New-Item -ItemType Directory "$work\menu\folder" -Force | Out-Null
+    'a.txt', 'b.txt', 'a.zip', 'a.furl' | ForEach-Object { Set-Content "$work\menu\$_" 'x' }
+    $cases = [ordered]@{ 'a.txt' = $create; 'folder' = $create; 'a.txt,b.txt,folder' = $create; 'a.zip' = $extract + $create; 'a.furl' = $extract + 'Test archive' + $create }
+    foreach ($case in $cases.Keys) {
+        $files = ($case -split ',' | ForEach-Object { "'$work\menu\$_'" }) -join ','
+        $lines = @(pwsh -NoProfile -STA -Command "& '$PSScriptRoot\menu.ps1' '$($new.Registry)\Classes' $files")
+        $ours = @($lines | Where-Object { $_ -match 'furl|Test archive' })
+        Check "one entry on $case" (($ours -join '|') -ceq ((@('Furl') + ($cases[$case] | ForEach-Object { "    $_" })) -join '|')) ($lines -join '|')
+    }
+}
 
 $tests = [ordered]@{
     'PATH'              = {
@@ -140,7 +172,8 @@ $tests = [ordered]@{
         $all = 'FurlApp.exe', 'furl.exe', '7z.dll', 'License.txt', '7-Zip License.txt' | ForEach-Object { "$($new.App)\$_" }
         Check 'everything is in Program Files and in the start menu' (!($all + $menu | Where-Object { !(Test-Path $_) }))
         Check 'Windows knows where' ((Get-ItemProperty $new.Entry).InstallLocation.TrimEnd('\') -eq $new.App)
-        Check 'Explorer has all entries' ((Read-State) -eq 14) (Read-State)
+        Check 'Explorer has everything' ((Read-State) -eq 14) (Read-State)
+        Test-Menu
         $about = Get-ItemProperty "$($new.Registry)\Furl\Capabilities\FileAssociations"
         Check 'and offers Furl for other archives' ($about.'.furl' -eq 'Furl.Archive' -and $about.'.zip' -eq 'Furl.OtherArchive')
         Check 'PATH has it, the desktop does not' ((Read-Path $new) -eq "C:\Tools;$($new.App)" -and !(Test-Path $desktop))
@@ -158,6 +191,16 @@ $tests = [ordered]@{
         Check 'and opens it again' ($null -ne $app)
         Uninstall $new
         Check 'the uninstaller does, too' $app.HasExited
+        Test-Gone $new
+    }
+    'menu of 1.3'       = {
+        Install '/TASKS="open"'
+        Write-FormerMenu
+        Install
+        Check 'an update knows what was switched on' ((Read-State) -eq 14) (Read-State)
+        Test-Menu
+        Write-FormerMenu
+        Uninstall $new
         Test-Gone $new
     }
     'move from AppData' = {

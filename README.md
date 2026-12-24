@@ -65,9 +65,9 @@ Which level is for what:
 to unfurl it. Each archive is drawn as a roll whose stripes show what is inside. Light, dark and high contrast themes, keyboard
 and screen reader support.
 
-**Right-click menu.** On files and folders, "Furl here" packs them at once, and "Furl into an archive..." asks for name and kind first.
-Archives of all kinds have "Unfurl here" and "Unfurl to...". A job from there has a small window, which closes by itself a second after all
-went well. Windows 11 shows the entries under "Show more options".
+**Right-click menu.** One entry, "Furl", opens to all commands. "Furl here" packs files and folders at once, and "Furl into an archive..." asks for
+name and kind first. Archives of all kinds also have "Unfurl here" and "Unfurl to...". A job from there has a small window, which closes by itself a second after all
+went well. Windows 11 shows the entry under "Show more options".
 
 **Installing.** Furl goes into Program Files. The installer has a tick for the right-click menu, for opening `.furl` files with Furl, for offering
 Furl under "Open with" for ZIP, 7z, RAR and other archives, and for the `furl` command in the command line (PATH). Untick what you do not want;

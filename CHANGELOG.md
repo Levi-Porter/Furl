@@ -2,6 +2,10 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.3.1
+
+- The right-click menu has one entry now, "Furl", with all commands in its submenu. Up to now there were as many as five on an archive.
+
 ## 1.3.0
 
 - Archives of more than 256 MB get smaller, often by a lot: whatever repeats anywhere in them is stored only once now, however far apart it is. Before,

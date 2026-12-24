@@ -205,11 +205,11 @@ the same way. After an error, or when somebody cancels, the form is back with ev
 
 ### Settings (sheet)
 Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use
-(slider up to all cores), Explorer: open `.furl` with Furl, right-click menu entries, both also for archives of other
+(slider up to all cores), Explorer: open `.furl` with Furl, right-click menu, both also for archives of other
 kinds, and when the small window closes. Changes apply at once.
 
-The Explorer entries are "Furl here" and "Furl into an archive..." on files and folders, "Unfurl here", "Unfurl to..." and "Test archive"
-on `.furl` files. "Furl here" asks nothing: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
+The right-click menu of Explorer has a single entry, "Furl", with everything else in its submenu: "Furl here" and "Furl into an archive..." on files and
+folders, and before these "Unfurl here", "Unfurl to..." and "Test archive" on `.furl` files. "Furl here" asks nothing: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
 level is that from the settings, its kind the one chosen last. Several selected files become one archive, although Explorer starts Furl once
 for each: the first one waits a moment for more. Switching off removes exactly what was written.
 
@@ -218,7 +218,7 @@ that is refused the switch goes back, with the message "Windows did not allow th
 and nobody is asked.
 
 The third Explorer switch, "Also for ZIP, 7z, RAR, TAR and others", is set in under the first two and adds to each of them
-that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to...". While the first two are off it is
+that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to..." in the submenu. While the first two are off it is
 off too, but keeps its position. It never decides what opens those files. Windows lets only people do that, in its own settings; an
 installed copy has a quiet button "Default apps..." at the right end of the heading "Explorer", which opens these at Furl.
 

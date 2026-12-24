@@ -1027,7 +1027,7 @@ fn explorer_switches(r: &Report) {
     let before = registry.0.borrow().clone();
     let unchanged = || registry.0.borrow().keys == before.keys;
     let zip_offered = || registry.exists("Classes\\Furl.OtherArchive");
-    let zip_extracts = || registry.exists("Classes\\SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here");
+    let zip_extracts = || registry.exists("Classes\\SystemFileAssociations\\.zip\\shell\\Furl");
     let on_registry = |s: &Stage| {
         *s.host.registry.borrow_mut() = Some(Box::new(registry.clone()));
         s.app.show_settings();
