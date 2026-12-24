@@ -7,7 +7,7 @@ use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, name_wi
 use super::reader::{Manner, Reader, tidy_name};
 use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
-use crate::archive::index::{Item, MOST_RAW};
+use crate::archive::index::Item;
 use crate::archive::io::File;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::{Fault, Res};
@@ -153,13 +153,10 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
                 r.content(|_, _| Ok(false))?;
             }
         }
-        if item.size > MOST_RAW {
-            return Err(Error::new(Errc::Corrupt, "", path).into());
-        }
         a.sizes.add(item.size);
         a.begins.add(r.begin());
         // in TAR archives a backslash is a letter like any other
-        a.catalog.add(&name, !is_tar(r.format()), item, 0);
+        a.catalog.add(&name, !is_tar(r.format()), item, 0)?;
     }
     a.begins.add(r.begin());
     let corrupt = || Some(Error::new(Errc::Corrupt, "", path));
@@ -171,7 +168,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
         if !manner.one_file {
             return Ok(Err(Manner { one_file: true, ..manner }));
         }
-        a.catalog.add(&name_without_ending(path), false, Item::default(), 0);
+        a.catalog.add(&name_without_ending(path), false, Item::default(), 0)?;
         a.sizes.add(0);
     }
     info.format = r.format();

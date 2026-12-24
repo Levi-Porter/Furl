@@ -64,12 +64,24 @@ fn filter_name(filter: c_int) -> &'static str {
     }
 }
 
+/// What old programs on this PC write in: ANSI, and OEM as in the command line. Asked in the usual way, the system says UTF-8 when that
+/// has been switched on for this program or for everything, but the files are still what they are.
+pub fn old_code_pages() -> [u32; 2] {
+    [(LOCALE_IDEFAULTANSICODEPAGE, CP_ACP), (LOCALE_IDEFAULTCODEPAGE, CP_OEMCP)].map(|(what, usual)| {
+        let mut page = 0u32;
+        let (what, to) = (what | LOCALE_RETURN_NUMBER, (&raw mut page).cast());
+        let known = unsafe { GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, what, to, 2) } != 0;
+        // small numbers stand for "none"
+        if known && page > 3 { page } else { usual }
+    })
+}
 /// Nobody has ever laid down which bytes a password with letters beyond ASCII stands for. These are the ways it is done,
 /// the one that programs for Windows use for ZIP files first, if it can express all letters.
 pub fn password_bytes(password: &str) -> Vec<Vec<u8>> {
     let wide: Vec<u16> = password.encode_utf16().collect();
     let mut ways: Vec<Vec<u8>> = Vec::new();
-    for code_page in [CP_ACP, CP_UTF8, CP_OEMCP] {
+    let [ansi, oem] = old_code_pages();
+    for code_page in [ansi, CP_UTF8, oem] {
         let mut s = password.as_bytes().to_vec();
         if code_page != CP_UTF8 {
             s = vec![0; wide.len() * 4];
@@ -515,7 +527,7 @@ impl Reader {
                 support(a);
             }
             // Names that do not say what they are written in are in UTF-8 nowadays.
-            let charset = if manner.old_names { format!("CP{}", GetOEMCP()) } else { "UTF-8".into() };
+            let charset = if manner.old_names { format!("CP{}", old_code_pages()[1]) } else { "UTF-8".into() };
             let options = ["zip", "tar", "cpio"].map(|kind| format!("{kind}:hdrcharset={charset}")).join(",");
             (lib.read_set_options)(a, c_string(&options).as_ptr());
             if r.has_password {

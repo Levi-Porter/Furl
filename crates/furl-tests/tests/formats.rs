@@ -70,12 +70,6 @@ fn salvage(s: &Scratch, a: &dyn Archive) -> (Files, bool) {
     remove_all(&to).unwrap();
     (files, r.map_or(true, |r| !r.skipped.is_empty()))
 }
-fn in_code_page(s: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
-    let mut w = [0u16; 100];
-    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, s.as_ptr(), s.len() as i32, w.as_mut_ptr(), 100) };
-    String::from_utf16_lossy(&w[..n as usize])
-}
 fn contains(all: &[u8], part: impl AsRef<[u8]>) -> bool {
     let part = part.as_ref();
     all.windows(part.len()).any(|w| w == part)
@@ -542,7 +536,7 @@ fn zip_files_with_peculiarities() {
     let nothing = [nothing, archive::other::crc32(0, "ü.txt".as_bytes()).to_le_bytes().to_vec()].concat();
     let u = Member { extra: nothing, ..old("ü.txt".as_bytes(), "5") };
     save(&p, zip(&[old(old_name, "1"), old(b"plain.txt", "2"), euro, z, u]));
-    let mut want = files([(&in_code_page(old_name)[..], "1"), ("plain.txt", "2"), ("€.txt", "3"), ("ż.txt", "4")]);
+    let mut want = files([(&in_old_letters(old_name)[..], "1"), ("plain.txt", "2"), ("€.txt", "3"), ("ż.txt", "4")]);
     want.insert("ü.txt".into(), "5".into());
     expect(&s, &p, just(&want), "names of all ages");
     // folders and links of other systems
@@ -789,7 +783,7 @@ fn tar_archives() {
     drop(a);
     // names in the character set of the command line
     save(&p, tar(&[entry(b"\x84\x94.txt", "1"), entry("plain", "2")]));
-    let want = files([(&in_code_page(b"\x84\x94.txt")[..], "1"), ("plain", "2")]);
+    let want = files([(&in_old_letters(b"\x84\x94.txt")[..], "1"), ("plain", "2")]);
     expect(&s, &p, just(&want), "TAR with old names");
     // cut off in the middle: what is there can be had, and somebody hears of it
     let whole = tar(&[entry("a.txt", "1"), entry("b.txt", &large), entry("c.txt", "3")]);

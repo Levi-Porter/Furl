@@ -14,7 +14,7 @@ use super::Originals;
 use super::reader::{plain_path, tidy_name};
 use super::volumes::Volumes;
 use crate::archive::contents::{Listing, Target, not_good};
-use crate::archive::index::Item;
+use crate::archive::index::{Item, MOST_RAW};
 use crate::archive::io;
 use crate::archive::progress::Status;
 use crate::base::heap::{self, Roomy, RoomyTable};
@@ -46,18 +46,24 @@ pub struct Catalog {
     pub belongs: Vec<Belongs>,
     /// By item.
     pub packed: Vec<u64>,
+    /// Bytes of all files.
+    total: u64,
 }
 /// Stands for a name that is missing.
 const NO_NAME: &str = "/";
 impl Catalog {
-    /// Entries have to be added in their order.
-    pub fn add(&mut self, name: &str, backslash_separates: bool, mut item: Item, packed: u64) {
+    /// Entries have to be added in their order. An error if there is more in them than anybody can have.
+    pub fn add(&mut self, name: &str, backslash_separates: bool, mut item: Item, packed: u64) -> Res {
+        self.total = self.total.saturating_add(item.size);
+        if self.total > MOST_RAW {
+            return Err(Fault::Damaged);
+        }
         let mut tidy = tidy_name(name, backslash_separates);
         item.path = plain_path(&tidy);
         if item.path.is_empty() {
             if item.folder {
                 self.belongs.add(Belongs::Nowhere); // "./" and the like
-                return;
+                return Ok(());
             }
             item.path = "unnamed".into();
         }
@@ -72,6 +78,7 @@ impl Catalog {
         self.belongs.add(Belongs::To(self.items.len() as u32));
         self.items.add(item);
         self.packed.add(packed);
+        Ok(())
     }
 
     /// Settles which of them stay and what they are called.
@@ -363,12 +370,18 @@ mod tests {
     fn catalog(entries: &[(&str, bool)]) -> Catalog {
         let mut c = Catalog::default();
         for (name, folder) in entries {
-            c.add(name, true, Item { folder: *folder, ..Default::default() }, 1);
+            c.add(name, true, Item { folder: *folder, ..Default::default() }, 1).unwrap();
         }
         c.finish();
         c
     }
 
+    #[test]
+    fn nobody_has_that_much() {
+        let mut c = Catalog::default();
+        let mut add = |size| c.add("a", true, Item { size, ..Default::default() }, 1);
+        assert!(add(MOST_RAW - 5).is_ok() && add(5).is_ok() && add(1).is_err() && add(u64::MAX).is_err());
+    }
     #[test]
     fn names_work_and_come_once() {
         let c = catalog(&[

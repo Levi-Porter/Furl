@@ -14,7 +14,8 @@ use furl_tests::{Quietly, Rng, change, input, open_with};
 
 use crate::desk::files_below;
 use crate::watch::{
-    begin_case, check, clear, count as tally, end_case, literal, note, options, print_tally, run_cases, save_file,
+    allow_more_memory, begin_case, check, clear, count as tally, end_case, literal, note, options, print_tally,
+    run_cases, save_file,
 };
 
 type Bytes = Vec<u8>;
@@ -331,7 +332,10 @@ fn tar(rng: &mut Rng) -> Bytes {
         if rng.one_in(7) {
             let shift = rng.below(64);
             let value = if rng.one_in(2) { some_name(rng) } else { (rng.number() >> shift).to_string().into_bytes() };
-            let facts = pax(rng.pick(&KEYS), &value, rng);
+            let key = *rng.pick(&KEYS);
+            // Whatever the library does not know here changes how it reads other files, behind and even after an update.
+            let value = if key == "GNU.sparse.major" { rng.below(2).to_string().into_bytes() } else { value };
+            let facts = pax(key, &value, rng);
             all.extend(about(b"x", facts, b'x', gnu, rng));
         }
         if rng.one_in(16) {
@@ -588,6 +592,8 @@ pub fn run(seconds: f64) {
         let bytes = make(rng);
         note(name);
         tally(name);
+        // 7-Zip's library takes as much for its dictionary as the archive says, and that may be up to 4 GB
+        allow_more_memory(if name == "a.7z" { 4200 } else { 0 });
         let file = base.join(name);
         save_file(&file, &bytes);
         if options().keep {
@@ -597,5 +603,6 @@ pub fn run(seconds: f64) {
         examine(&base, &file, &bytes);
         end_case();
     });
+    allow_more_memory(0);
     print_tally();
 }

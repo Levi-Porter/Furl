@@ -19,6 +19,7 @@ mod zip_archive;
 mod zip_writer;
 
 pub use open::{Other, open};
+pub use reader::old_code_pages;
 pub use seven_zip::SevenZip;
 pub use write::{Task, Written, write};
 pub use zip::crc32;

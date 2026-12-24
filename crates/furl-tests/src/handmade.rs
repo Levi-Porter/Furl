@@ -1,5 +1,6 @@
 //! Archives put together by hand, with everything that can be unusual, old or broken about them.
-use furl_engine::archive::other::crc32;
+use furl_engine::archive::other::{crc32, old_code_pages};
+use windows_sys::Win32::Globalization::MultiByteToWideChar;
 
 /// The lowest `bytes` of a number, little-endian.
 pub fn number(v: u64, bytes: usize) -> Vec<u8> {
@@ -7,6 +8,13 @@ pub fn number(v: u64, bytes: usize) -> Vec<u8> {
 }
 fn crc(data: &[u8]) -> Vec<u8> {
     crc32(0, data).to_le_bytes().to_vec()
+}
+/// What old programs meant with these bytes, as far as this PC is concerned.
+pub fn in_old_letters(s: &[u8]) -> String {
+    let mut w = [0u16; 100];
+    let (n, page) = (s.len() as i32, old_code_pages()[1]);
+    let n = unsafe { MultiByteToWideChar(page, 0, s.as_ptr(), n, w.as_mut_ptr(), 100) };
+    String::from_utf16_lossy(&w[..n as usize])
 }
 /// Everything one behind the other.
 pub fn join(parts: &[&[u8]]) -> Vec<u8> {

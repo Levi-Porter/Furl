@@ -10,6 +10,7 @@ pub mod handmade;
 pub use content::*;
 pub use folders::*;
 pub use guarded::Guarded;
+pub use handmade::in_old_letters;
 
 use std::env::var;
 

@@ -11,6 +11,8 @@ What is new in each version, for people who use Furl. The app shows these lines 
 - New in the right-click menu: "Furl here" packs files and folders at once and asks nothing.
 - `.furl` files open with Furl from now on. The installer can also offer Furl for ZIP, 7z, RAR and other archives.
 - Cancelling and closing work at once, whatever kind of archive Furl is busy with.
+- Old ZIP archives: the app shows names with letters like ä or é correctly now, as the command line did before, and it takes passwords with
+  such letters that other programs have set.
 - Damaged ZIP archives: every file that cannot be extracted is reported now.
 - Furl no longer changes TAR archives with several global headers in a way that makes them unreadable.
 - Furl is written in Rust now, no longer in C++. It makes the same archives as before, just as fast.

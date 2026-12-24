@@ -195,6 +195,7 @@ fn usage() -> PROCESS_MEMORY_COUNTERS_EX {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RECORD: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MORE: AtomicUsize = AtomicUsize::new(0);
 /// Milliseconds after `start()`, 0 while there is no case.
 static SINCE: AtomicU64 = AtomicU64::new(0);
 fn now() -> u64 {
@@ -210,6 +211,10 @@ pub fn begin_case() {
     PEAK.store(0, Relaxed);
     SINCE.store(now(), Relaxed);
 }
+/// Megabytes, for the cases that follow.
+pub fn allow_more_memory(megabytes: usize) {
+    MORE.store(megabytes, Relaxed);
+}
 pub fn end_case() {
     SINCE.store(0, Relaxed);
     // the thread below may have missed a short peak, but the system does not
@@ -218,7 +223,7 @@ pub fn end_case() {
         PEAK.fetch_max(record.saturating_sub(BASE.load(Relaxed)), Relaxed);
     }
     let megabytes = PEAK.load(Relaxed) >> 20;
-    check(megabytes <= options().memory, format!("took {megabytes} MB of memory"));
+    check(megabytes <= options().memory + MORE.load(Relaxed), format!("took {megabytes} MB of memory"));
     look_for_carelessness();
 }
 /// If there was no memory for one of these, the program would end.

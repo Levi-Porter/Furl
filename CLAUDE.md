@@ -138,6 +138,9 @@ works for everybody who uses the PC. All it wants to have done in Explorer or to
 - Files that are not mapped are written from front to back (`io::FrontToBack`): a write behind a gap makes NTFS fill it with zeros first.
 - In the app no `RefCell` may stay borrowed while a widget or a handler is called: it may come back to the same place.
 - Look for empty slices before they go to functions of Windows: a length of 0 often means "up to the next zero" there (`update/web.rs`, `trust.rs`).
+- The programs' manifest (`crates/furl.manifest`) must not switch the character set of the process to UTF-8. What old ZIP files are written in,
+  and passwords for them, is ANSI and OEM (`old_code_pages()`), for 7-Zip's and Windows' libraries as well. Tests have no manifest, so
+  what depends on one belongs in `crates/furl-cli/tests/cli.rs`, which runs the real program.
 - Programs for others come from `build.ps1`. It builds `-p furl-app -p furl-cli` and nothing else: cargo joins the features of all it builds at a
   time, and the engine's `testing`, with which memory can be refused, is for the fuzzer alone. It also takes the paths of this PC, with the
   name of its user, out of them.

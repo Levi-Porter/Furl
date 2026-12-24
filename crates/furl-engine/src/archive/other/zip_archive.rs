@@ -7,7 +7,7 @@ use super::catalog::{Catalog, Outcome};
 use super::reader::{Manner, Reader};
 use super::zip::{ZipDirectory, ZipFacts, headers_agree, unpack};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
-use crate::archive::index::{Item, MOST_RAW};
+use crate::archive::index::Item;
 use crate::archive::io::File;
 use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::Priority;
@@ -46,19 +46,16 @@ pub fn open(
         let record = directory.record(e);
         let f = ZipFacts::of(e, record);
         let size = if f.folder || f.link { 0 } else { e.size };
-        if size > MOST_RAW {
-            return Err(error(Errc::Corrupt));
-        }
         let (folder, modified, attributes) = (f.folder, f.modified, f.attributes);
         info.encrypted |= f.encrypted;
-        catalog.add(&f.name, true, Item { folder, size, modified, attributes, ..Default::default() }, e.packed);
+        catalog.add(&f.name, true, Item { folder, size, modified, attributes, ..Default::default() }, e.packed)?;
         facts.push(f);
         let m = &mut shares[match record.method() {
             8 => 0,
             0 => 1,
             _ => 2,
         }];
-        m.bytes_in += e.size;
+        m.bytes_in += size;
         m.bytes_packed += e.packed;
     }
     info.methods = shares.into_iter().filter(|m| m.bytes_in != 0).collect();

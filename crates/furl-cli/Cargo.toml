@@ -28,6 +28,9 @@ features = [
     "Win32_System_Time",
 ]
 
+[dev-dependencies]
+furl-tests = { path = "../furl-tests" }
+
 [build-dependencies]
 embed-resource.workspace = true
 

@@ -8,7 +8,7 @@ use super::catalog::{Belongs, Catalog, Handover, Outcome, Parcel, SMALL, name_wi
 use super::seven_zip::{Opened, SevenZip};
 use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
-use crate::archive::index::{Item, MOST_RAW};
+use crate::archive::index::Item;
 use crate::base::heap::{self, Roomy};
 use crate::base::{Fault, Res};
 use crate::{ArchiveInfo, Errc, Error, Format, StopToken};
@@ -43,15 +43,12 @@ pub fn open(
             return Err(Error::new(Errc::Unsupported, detail, path).into());
         }
         let size = if x.folder || x.link { 0 } else { x.size.unwrap_or(0) };
-        if size > MOST_RAW {
-            return Err(error(Errc::Corrupt));
-        }
         let (folder, modified, attributes) = (x.folder, x.modified, x.attributes);
         let item = Item { folder, size, modified, attributes, ..Default::default() };
         info.encrypted |= x.encrypted;
         links |= x.link && !x.folder;
         let own = if x.name.is_empty() && all.len() == 1 { name_without_ending(path) } else { x.name.clone() };
-        catalog.add(&own, true, item, x.packed);
+        catalog.add(&own, true, item, x.packed)?;
     }
     if info.encrypted {
         try_password(&mut opened, &all, path, stop)?;

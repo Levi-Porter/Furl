@@ -62,6 +62,7 @@ version = "1.2.0"
 dependencies = [
  "embed-resource",
  "furl-engine",
+ "furl-tests",
  "windows-sys 0.101.0",
 ]
 

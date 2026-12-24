@@ -1,12 +1,12 @@
 //! ZIP files. Windows' library can write them as well, but only with one thread, and it cannot change them.
 
 use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::Globalization::{CP_OEMCP, CP_UTF8};
+use windows_sys::Win32::Globalization::CP_UTF8;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::WindowsProgramming::DosDateTimeToFileTime;
 
 use super::library::{FOLDER, KIND_MASK, LINK};
-use super::reader::decoded;
+use super::reader::{decoded, old_code_pages};
 use crate::StopToken;
 use crate::archive::io::File;
 use crate::base::heap::{self, Roomy};
@@ -292,7 +292,7 @@ impl ZipFacts {
             {
                 known = Some(String::from_utf8_lossy(better).into_owned());
             }
-            name = known.filter(|n| !n.is_empty()).or_else(|| decoded(raw, CP_OEMCP)).unwrap_or_default();
+            name = known.filter(|n| !n.is_empty()).or_else(|| decoded(raw, old_code_pages()[1])).unwrap_or_default();
         }
         let unix_like = made_by == 3 || made_by == 19;
         let kind = if unix_like { outside >> 16 & KIND_MASK } else { 0 };
