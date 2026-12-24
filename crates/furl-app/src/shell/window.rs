@@ -29,7 +29,8 @@ use windows::core::*;
 
 use super::accessibility::Accessibility;
 use super::drag_drop::{DropCalls, drop_target, run_drag};
-use super::explorer::{self, Classes, ExplorerWish};
+use super::explorer::{self, ExplorerWish, Software};
+use super::old_copy;
 use super::platform;
 use crate::base::geom::*;
 use crate::core::app::App;
@@ -44,7 +45,7 @@ use crate::ui::controls::{DRAG_LABEL_HEIGHT, DRAG_LABEL_ROOM, draw_drag_label};
 use crate::ui::host::{Command, DragOut, Host, Post, TaskbarState};
 use crate::ui::widget::{Cursor, KeyEvent, Mods, MouseEvent, Role, WheelEvent, key, when, when_told};
 use crate::update::Updates;
-use crate::update::installer::is_installed_copy;
+use crate::update::installer::{ENTRY, is_installed_copy};
 use crate::update::updates::Changed;
 use crate::views::title_bar::CaptionPart;
 
@@ -252,6 +253,9 @@ impl Window {
         if !o.test && settings.old_records.iter().any(|r| !r.is_empty()) {
             self.renew_explorer(&mut settings);
         }
+        if !o.test && is_installed_copy() {
+            old_copy::leave_quietly(ENTRY);
+        }
         let app = App::new(&host, self.text.clone(), settings, o.settings.clone());
         _ = self.app.set(app.clone());
         self.read_system_settings();
@@ -317,7 +321,7 @@ impl Window {
     }
     /// Versions up to 1.1 have written to the registry in another way, and only for the user.
     fn renew_explorer(&self, settings: &mut Settings) {
-        let mut store = Classes::of_user();
+        let mut store = Software::of_user();
         let wish = explorer::take_over(&mut store, &mut settings.old_records);
         // For everybody the installer has done that.
         if !is_installed_copy() {
@@ -1301,7 +1305,7 @@ impl Host for Window {
         if self.options.test {
             return ExplorerWish::default();
         }
-        let store = if self.explorer_is_shared() { Classes::of_everybody() } else { Classes::of_user() };
+        let store = if self.explorer_is_shared() { Software::of_everybody() } else { Software::of_user() };
         explorer::state(&store, &platform::own_path())
     }
     fn set_explorer(&self, wish: ExplorerWish) -> bool {
@@ -1311,7 +1315,7 @@ impl Host for Window {
         if self.explorer_is_shared() {
             return platform::run_as_administrator(self.hwnd.get(), &format!("--register \"{}\"", wish.text()));
         }
-        let done = explorer::apply(&mut Classes::of_user(), wish, &platform::own_path());
+        let done = explorer::apply(&mut Software::of_user(), wish, &platform::own_path());
         explorer::notify();
         done
     }

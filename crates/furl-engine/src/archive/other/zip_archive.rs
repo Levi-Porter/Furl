@@ -124,7 +124,8 @@ impl ZipArchive {
                     Ok(got < size || limit.is_none())
                 });
                 match done {
-                    Ok(()) => outcome.close(i, got == size)?,
+                    // who is here has a checksum, so nothing at all is not what it should be
+                    Ok(()) => outcome.close(i, got == size && (got != 0 || limit.is_some()))?,
                     Err(Fault::Error(e)) => {
                         match e.code {
                             Errc::Unsupported => outcome.refuse(i, *e)?,

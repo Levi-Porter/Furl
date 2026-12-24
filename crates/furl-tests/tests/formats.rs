@@ -960,6 +960,26 @@ fn damage() {
     }
 }
 
+/// A file that claims to be empty but has a checksum is damaged, however it is packed, and somebody has to say so.
+#[test]
+fn empty_files_with_a_checksum() {
+    let s = Scratch::new("not-empty");
+    for method in [0, 8, 9, 12, 14, 93, 95] {
+        let mut b = zip(&[Member { method, ..member("a.txt", "whatever this is") }, member("b.txt", "good")]);
+        for (record, size) in [(b"PK\x01\x02", 24), (b"PK\x03\x04", 22)] {
+            let at = size + b.windows(4).position(|w| w == record).unwrap();
+            b[at..at + 4].fill(0);
+        }
+        let p = s.join("a.zip");
+        save(&p, b);
+        let a = good(open_with(&p, ""), "open");
+        fails(a.check(), Errc::Corrupt, &format!("method {method}"));
+        let (have, complaint) = salvage(&s, &*a);
+        assert!(complaint, "method {method}: nobody says that something is missing");
+        same_files(&have, &files([("b.txt", "good")]), &format!("method {method}"));
+    }
+}
+
 /// One archive object in the hands of several threads.
 #[test]
 fn several_threads_with_one_archive() {

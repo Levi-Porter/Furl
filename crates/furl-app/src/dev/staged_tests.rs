@@ -918,15 +918,15 @@ fn explorer_switches(r: &Report) {
     {
         // Other programs have been here before us.
         let mut all = registry.0.borrow_mut();
-        all.set(".furl", "Content Type", "application/x-furl");
-        all.set(".zip", "", "CompressedFolder");
-        all.set(".zip\\OpenWithProgids", "Other.zip", "");
-        all.set("SystemFileAssociations\\.zip\\shell\\Other", "MUIVerb", "Unzip");
+        all.set("Classes\\.furl", "Content Type", "application/x-furl");
+        all.set("Classes\\.zip", "", "CompressedFolder");
+        all.set("Classes\\.zip\\OpenWithProgids", "Other.zip", "");
+        all.set("Classes\\SystemFileAssociations\\.zip\\shell\\Other", "MUIVerb", "Unzip");
     }
     let before = registry.0.borrow().clone();
     let unchanged = || registry.0.borrow().keys == before.keys;
-    let zip_offered = || registry.exists("Furl.OtherArchive");
-    let zip_extracts = || registry.exists("SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here");
+    let zip_offered = || registry.exists("Classes\\Furl.OtherArchive");
+    let zip_extracts = || registry.exists("Classes\\SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here");
     let on_registry = |s: &Stage| {
         *s.host.registry.borrow_mut() = Some(Box::new(registry.clone()));
         s.app.show_settings();
@@ -956,7 +956,7 @@ fn explorer_switches(r: &Report) {
             "it adds to the one that is on, by keyboard too",
         );
         s.click("explorer-open");
-        let zip = registry.read(".zip", "").unwrap();
+        let zip = registry.read("Classes\\.zip", "").unwrap();
         r.check(zip_offered() && zip_extracts() && zip == "CompressedFolder", "and to the other one once that is on");
         s.click("explorer-menu");
         r.check(zip_offered() && !zip_extracts() && others.enabled(), "and goes with it again");
@@ -974,7 +974,7 @@ fn explorer_switches(r: &Report) {
             is_on(&s, "explorer-open") && is_on(&s, "explorer-others") && !is_on(&s, "explorer-menu"),
             "the next start shows them as they were left",
         );
-        registry.0.borrow_mut().erase(".7z\\OpenWithProgids", "Furl.OtherArchive");
+        registry.0.borrow_mut().erase("Classes\\.7z\\OpenWithProgids", "Furl.OtherArchive");
         escape(&s);
         s.app.show_settings();
         s.advance(0.4);
@@ -983,7 +983,7 @@ fn explorer_switches(r: &Report) {
             "what somebody else took out shows as off",
         );
         s.click("explorer-others");
-        r.check(registry.read(".7z\\OpenWithProgids", "Furl.OtherArchive").is_some(), "and can be repaired");
+        r.check(registry.read("Classes\\.7z\\OpenWithProgids", "Furl.OtherArchive").is_some(), "and can be repaired");
         s.click("explorer-open");
         r.check(unchanged(), "without leaving anything behind in the end");
         let said = listen(&s);
@@ -1004,7 +1004,7 @@ fn explorer_switches(r: &Report) {
         s.focus("default-apps");
         s.key(key::ENTER);
         r.check(
-            *s.host.page.borrow() == explorer::default_apps_page(),
+            *s.host.page.borrow() == explorer::default_apps_page(true),
             "and leads to where Windows wants to have it said what opens other archives",
         );
     }

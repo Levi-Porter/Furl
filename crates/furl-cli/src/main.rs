@@ -487,5 +487,6 @@ fn main() {
         }
     });
     drop(span);
+    trace::write();
     exit(code)
 }

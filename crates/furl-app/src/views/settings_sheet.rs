@@ -211,7 +211,9 @@ impl SettingsBody {
         self.show_explorer(app, false);
         self.add(self.defaults.clone()).set_tag("default-apps");
         self.defaults.set_tooltip("Windows only lets you say yourself what opens ZIP, 7z, RAR and others");
-        self.defaults.on_click(when(&self.app, |app: &App| app.host().open_page(default_apps_page())));
+        self.defaults.on_click(when(&self.app, |app: &App| {
+            app.host().open_page(default_apps_page(app.host().explorer_is_shared()))
+        }));
         self.defaults.show(app.host().explorer_is_shared());
         self.add(self.close_after.clone()).set_tag("close-after");
         self.close_after.set_tooltip("The window for jobs from the right-click menu, when everything went well");

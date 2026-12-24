@@ -29,11 +29,14 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::core::job::wait_for_all;
 use crate::core::settings::{Settings, local_folder};
-use crate::shell::explorer::{self, Classes, ExplorerWish};
+use crate::shell::explorer::{self, ExplorerWish, Software};
+use crate::shell::old_copy;
 use crate::shell::platform::own_path;
+use crate::shell::processes::{ask_to_close, running};
 use crate::shell::window::{CLASS, Options, Window};
 use crate::ui::widget::next_id;
 use crate::update::Updates;
+use crate::update::installer::ENTRY;
 use crate::update::updates::Changed;
 
 furl_engine::checks_processor!();
@@ -156,17 +159,58 @@ fn keep_crash_log() {
 }
 
 /// What the uninstaller wants to have gone, for everybody and for this user.
-fn clean_up(settings_file: Option<&Path>) {
+fn clean_up(settings_file: Option<&Path>, below: Option<&str>) {
     let exe = own_path();
-    for store in [&mut Classes::of_everybody(), &mut Classes::of_user()] {
-        explorer::apply(store, ExplorerWish::default(), &exe);
+    // its files could not be deleted otherwise
+    close_others(&exe);
+    for store in [Software::of_everybody(), Software::of_user()] {
+        explorer::apply(&mut store.below(below), ExplorerWish::default(), &exe);
     }
     let mut settings = Settings::load(settings_file);
     if settings.old_records.iter().any(|r| !r.is_empty()) {
-        explorer::take_over(&mut Classes::of_user(), &mut settings.old_records);
+        explorer::take_over(&mut Software::of_user().below(below), &mut settings.old_records);
         settings_file.map(|file| settings.save(file));
     }
     explorer::notify();
+}
+/// Waits a while for other windows of this program to close, which may have to ask somebody first.
+fn close_others(exe: &Path) {
+    let others = || -> Vec<u32> { running(exe).into_iter().filter(|&p| p != std::process::id()).collect() };
+    ask_to_close(&others());
+    for _ in 0..100 {
+        if others().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+/// What the installer wants, and the switches in the settings of an installed copy: always for everybody. `below`: another
+/// place in the registry, for its test. Nothing if it is about something else.
+fn for_everybody(verb: &str, more: &[String], settings: Option<&Path>, below: Option<&str>) -> Option<i32> {
+    let wish = more.first().map_or("", String::as_str);
+    let mut store = Software::of_everybody().below(below);
+    Some(match verb {
+        "--register" => {
+            // "keep" after an update: this version may write more than the one before
+            let any = || explorer::state_of_any_version(&store, &own_path());
+            let wish = if wish == "keep" { any() } else { ExplorerWish::from_text(wish) };
+            let done = explorer::apply(&mut store, wish, &own_path());
+            explorer::notify();
+            i32::from(!done)
+        }
+        "--state" => old_copy::as_number(explorer::state_of_any_version(&store, &own_path())),
+        "--leave-old-copy" => {
+            // the test has a copy of another name
+            let (entry, name) = if let [entry, name] = more { (&entry[..], &name[..]) } else { (ENTRY, "Furl") };
+            let environment = below.map_or("Environment".into(), |key| format!("{key}\\Environment"));
+            old_copy::leave_for_installer(entry, name, &Settings::load(settings), &environment)
+        }
+        "--clean-up" => {
+            clean_up(settings, below);
+            0
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(feature = "mock")]
@@ -187,20 +231,11 @@ fn run() -> i32 {
     // for trying things out without touching the real ones
     let settings = take(&mut arguments, "--settings").map(PathBuf::from).or_else(Settings::default_file);
     let warp = arguments.iter().position(|a| a == "--warp").map(|i| arguments.remove(i));
+    let below = take(&mut arguments, "--below");
     let verb = arguments.first().cloned().unwrap_or_default();
-    match &verb[..] {
-        // the installer, and the switches in the settings of an installed copy: for everybody
-        "--register" => {
-            let wish = ExplorerWish::from_text(arguments.get(1).map_or("", String::as_str));
-            let done = explorer::apply(&mut Classes::of_everybody(), wish, &own_path());
-            explorer::notify();
-            return i32::from(!done);
-        }
-        "--clean-up" => {
-            clean_up(settings.as_deref());
-            return 0;
-        }
-        _ => {}
+    let more = arguments.get(1..).unwrap_or_default();
+    if let Some(code) = for_everybody(&verb, more, settings.as_deref(), below.as_deref()) {
+        return code;
     }
     keep_crash_log();
 

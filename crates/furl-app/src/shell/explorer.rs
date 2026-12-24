@@ -1,8 +1,8 @@
 //! Furl in Explorer: opening archives and the right-click entries.
 //!
-//! Everything here lies below `Software\Classes`: of the whole PC for a copy that the installer has put into Program Files
-//! (which only administrators may change, so that Windows asks), of the user for any other. Nothing is written unless somebody
-//! wants it, and taking it back removes exactly what is ours.
+//! Everything here lies below `Software` in the registry: of the whole PC for a copy that the installer has put into Program
+//! Files (which only administrators may change, so that Windows asks), of the user for any other. Nothing is written unless
+//! somebody wants it, and taking it back removes exactly what is ours.
 use std::path::Path;
 
 use furl_engine::{ARCHIVE_EXTENSIONS, EXTENSION};
@@ -51,7 +51,7 @@ impl ExplorerWish {
     }
 }
 
-/// One string value; `key` is relative to `Software\Classes`, an empty `name` is the key's default value.
+/// One string value; `key` is relative to `Software`, an empty `name` is the key's default value.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RegistryValue {
     pub key: String,
@@ -59,9 +59,9 @@ pub struct RegistryValue {
     pub data: String,
 }
 impl RegistryValue {
-    /// Nobody else has a key with a name like that.
+    /// Nobody else has a key or value with a name like that.
     fn is_ours(&self) -> bool {
-        self.key.split('\\').any(|part| part.starts_with("Furl."))
+        self.key.split('\\').any(|part| part == "Furl" || part.starts_with("Furl.")) || self.name.starts_with("Furl")
     }
 }
 
@@ -75,24 +75,31 @@ pub trait RegistryStore {
     fn prune(&mut self, key: &str);
 }
 /// The real one.
-pub struct Classes(HKEY);
-impl Classes {
+pub struct Software {
+    root: HKEY,
+    /// "Software", or another key in which tests try things out.
+    below: String,
+}
+impl Software {
     pub fn of_user() -> Self {
-        Self(HKEY_CURRENT_USER)
+        Self { root: HKEY_CURRENT_USER, below: "Software".into() }
     }
     pub fn of_everybody() -> Self {
-        Self(HKEY_LOCAL_MACHINE)
+        Self { root: HKEY_LOCAL_MACHINE, below: "Software".into() }
     }
-    fn full(key: &str) -> HSTRING {
-        HSTRING::from(format!("Software\\Classes\\{key}"))
+    pub fn below(self, key: Option<&str>) -> Self {
+        Self { below: key.map_or(self.below, Into::into), ..self }
+    }
+    fn full(&self, key: &str) -> HSTRING {
+        HSTRING::from(format!("{}\\{key}", self.below))
     }
     fn open(&self, key: &str) -> Option<HKEY> {
         let mut handle = HKEY::default();
-        let opened = unsafe { RegOpenKeyExW(self.0, &Self::full(key), None, KEY_READ, &mut handle) };
+        let opened = unsafe { RegOpenKeyExW(self.root, &self.full(key), None, KEY_READ, &mut handle) };
         (opened == ERROR_SUCCESS).then_some(handle)
     }
 }
-impl RegistryStore for Classes {
+impl RegistryStore for Software {
     fn exists(&self, key: &str) -> bool {
         let handle = self.open(key);
         if let Some(handle) = handle {
@@ -101,15 +108,15 @@ impl RegistryStore for Classes {
         handle.is_some()
     }
     fn read(&self, key: &str, name: &str) -> Option<String> {
-        super::platform::registry_text(self.0, &Self::full(key), name)
+        super::platform::registry_text(self.root, &self.full(key), name)
     }
     fn write(&mut self, v: &RegistryValue) -> bool {
         let data: Vec<u16> = v.data.encode_utf16().chain([0]).collect();
-        let (key, name, size) = (Self::full(&v.key), HSTRING::from(&v.name), data.len() as u32 * 2);
-        unsafe { RegSetKeyValueW(self.0, &key, &name, REG_SZ.0, Some(data.as_ptr().cast()), size) == ERROR_SUCCESS }
+        let (key, name, size) = (self.full(&v.key), HSTRING::from(&v.name), data.len() as u32 * 2);
+        unsafe { RegSetKeyValueW(self.root, &key, &name, REG_SZ.0, Some(data.as_ptr().cast()), size) == ERROR_SUCCESS }
     }
     fn erase(&mut self, key: &str, name: &str) {
-        _ = unsafe { RegDeleteKeyValueW(self.0, &Self::full(key), &HSTRING::from(name)) };
+        _ = unsafe { RegDeleteKeyValueW(self.root, &self.full(key), &HSTRING::from(name)) };
     }
     fn prune(&mut self, key: &str) {
         let Some(handle) = self.open(key) else { return };
@@ -119,7 +126,7 @@ impl RegistryStore for Classes {
             _ = RegQueryInfoKeyW(handle, None, None, None, some, None, None, more, None, None, None, None);
             _ = RegCloseKey(handle);
             if keys == 0 && values == 0 {
-                _ = RegDeleteKeyExW(self.0, &Self::full(key), 0, None);
+                _ = RegDeleteKeyExW(self.root, &self.full(key), 0, None);
             }
         }
     }
@@ -136,54 +143,73 @@ fn other_extensions() -> impl Iterator<Item = &'static str> {
 
 /// What a part writes for a program at `exe`.
 pub fn values_of(part: Part, exe: &Path) -> Vec<RegistryValue> {
-    let exe = exe.display();
-    let mut out: Vec<RegistryValue> = Vec::new();
-    let mut put = |key: &str, name: &str, data: &str| {
-        out.push(RegistryValue { key: key.into(), name: name.into(), data: data.into() });
-    };
-    let verb = |put: &mut dyn FnMut(&str, &str, &str), key: &str, text: &str, argument: &str, many: bool| {
-        put(key, "MUIVerb", text);
-        put(key, "Icon", &format!("\"{exe}\",0"));
-        if many {
-            // All selected files at once; each arrives in its own process, which hands it to the first one.
-            put(key, "MultiSelectModel", "Player");
-        }
-        put(&format!("{key}\\command"), "", &format!("\"{exe}\" {argument} \"%1\""));
-    };
-    let program = |put: &mut dyn FnMut(&str, &str, &str), id: &str, kind: &str| {
-        put(id, "", kind);
-        put(&format!("{id}\\DefaultIcon"), "", &format!("\"{exe}\",-2"));
-        put(&format!("{id}\\shell\\open\\command"), "", &format!("\"{exe}\" \"%1\""));
-    };
-    // Attached to the extension, so they show up whichever program opens these files.
-    let shell_of = |extension: &str| format!("SystemFileAssociations\\{extension}\\shell\\");
-    let extract = |put: &mut dyn FnMut(&str, &str, &str), extension: &str| {
-        let shell = shell_of(extension);
-        verb(put, &format!("{shell}Furl.Extract1Here"), "Unfurl here", "--extract-here", false);
-        verb(put, &format!("{shell}Furl.Extract2To"), "Unfurl to...", "--extract", false);
-    };
+    let mut out = Out { values: Vec::new(), exe: exe.display().to_string() };
     match part {
         Part::OpenFiles => {
-            program(&mut put, PROGRAM, "Furl archive");
-            put(&format!("{EXTENSION}\\OpenWithProgids"), PROGRAM, "");
-            put(EXTENSION, "", PROGRAM);
+            out.program(PROGRAM, "Furl archive");
+            out.class(&format!("{EXTENSION}\\OpenWithProgids"), PROGRAM, "");
+            out.class(EXTENSION, "", PROGRAM);
+            // so that the settings of Windows have a page about us
+            out.put("RegisteredApplications", "Furl", "Software\\Furl\\Capabilities");
+            out.put(CAPABILITIES, "ApplicationName", "Furl");
+            out.put(CAPABILITIES, "ApplicationDescription", "Makes and opens archives");
+            out.put(CAPABILITIES, "ApplicationIcon", &format!("\"{}\",0", exe.display()));
+            out.put(&format!("{CAPABILITIES}\\FileAssociations"), EXTENSION, PROGRAM);
         }
         Part::Menu => {
-            verb(&mut put, "*\\shell\\Furl.Create", "Furl into an archive", "--create", true);
-            verb(&mut put, "Directory\\shell\\Furl.Create", "Furl into an archive", "--create", true);
-            extract(&mut put, EXTENSION);
-            let test = format!("{}Furl.Extract3Test", shell_of(EXTENSION));
-            verb(&mut put, &test, "Test archive", "--test", false);
+            for what in ["*", "Directory"] {
+                // All selected files at once; each arrives in its own process, which hands it to the first one.
+                out.verb(&format!("{what}\\shell\\Furl.Create1Here"), "Furl here", "--create-here", true);
+                out.verb(&format!("{what}\\shell\\Furl.Create2To"), "Furl into an archive...", "--create", true);
+            }
+            out.extract(EXTENSION);
+            out.verb(&format!("{}Furl.Extract3Test", shell_of(EXTENSION)), "Test archive", "--test", false);
         }
         Part::OpenOthers => {
-            program(&mut put, OTHER_PROGRAM, "Archive");
+            out.program(OTHER_PROGRAM, "Archive");
             for extension in other_extensions() {
-                put(&format!("{extension}\\OpenWithProgids"), OTHER_PROGRAM, "");
+                out.class(&format!("{extension}\\OpenWithProgids"), OTHER_PROGRAM, "");
+                out.put(&format!("{CAPABILITIES}\\FileAssociations"), extension, OTHER_PROGRAM);
             }
         }
-        Part::MenuOthers => other_extensions().for_each(|extension| extract(&mut put, extension)),
+        Part::MenuOthers => other_extensions().for_each(|extension| out.extract(extension)),
     }
-    out
+    out.values
+}
+const CAPABILITIES: &str = "Furl\\Capabilities";
+/// Attached to the extension, so that entries in there show up whichever program opens these files.
+fn shell_of(extension: &str) -> String {
+    format!("SystemFileAssociations\\{extension}\\shell\\")
+}
+struct Out {
+    values: Vec<RegistryValue>,
+    exe: String,
+}
+impl Out {
+    fn put(&mut self, key: &str, name: &str, data: &str) {
+        self.values.push(RegistryValue { key: key.into(), name: name.into(), data: data.into() });
+    }
+    fn class(&mut self, key: &str, name: &str, data: &str) {
+        self.put(&format!("Classes\\{key}"), name, data);
+    }
+    fn program(&mut self, id: &str, kind: &str) {
+        self.class(id, "", kind);
+        self.class(&format!("{id}\\DefaultIcon"), "", &format!("\"{}\",-2", self.exe));
+        self.class(&format!("{id}\\shell\\open\\command"), "", &format!("\"{}\" \"%1\"", self.exe));
+    }
+    fn verb(&mut self, key: &str, text: &str, argument: &str, many: bool) {
+        self.class(key, "MUIVerb", text);
+        self.class(key, "Icon", &format!("\"{}\",0", self.exe));
+        if many {
+            self.class(key, "MultiSelectModel", "Player");
+        }
+        self.class(&format!("{key}\\command"), "", &format!("\"{}\" {argument} \"%1\"", self.exe));
+    }
+    fn extract(&mut self, extension: &str) {
+        let shell = shell_of(extension);
+        self.verb(&format!("{shell}Furl.Extract1Here"), "Unfurl here", "--extract-here", false);
+        self.verb(&format!("{shell}Furl.Extract2To"), "Unfurl to...", "--extract", false);
+    }
 }
 
 /// A key and all those that it lies in, the innermost first.
@@ -226,7 +252,14 @@ fn is_there(store: &dyn RegistryStore, values: &[RegistryValue]) -> bool {
 
 /// What is switched on for a program at `exe`.
 pub fn state(store: &dyn RegistryStore, exe: &Path) -> ExplorerWish {
-    let on = |part| is_there(store, &values_of(part, exe));
+    state_by(|part| is_there(store, &values_of(part, exe)))
+}
+/// The same, if another version of it has written the entries, which had others or not all of them.
+pub fn state_of_any_version(store: &dyn RegistryStore, exe: &Path) -> ExplorerWish {
+    let here = |v: &RegistryValue| v.is_ours() && store.read(&v.key, &v.name).as_ref() == Some(&v.data);
+    state_by(|part| values_of(part, exe).iter().any(here))
+}
+fn state_by(on: impl Fn(Part) -> bool) -> ExplorerWish {
     let (open, menu) = (on(Part::OpenFiles), on(Part::Menu));
     ExplorerWish { open, menu, others: (open && on(Part::OpenOthers)) || (menu && on(Part::MenuOthers)) }
 }
@@ -252,6 +285,7 @@ pub fn apply(store: &mut dyn RegistryStore, wish: ExplorerWish, exe: &Path) -> b
 /// What Furl 1.0 and 1.1 wrote down in their settings about what they had put into the registry of the user.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct OldRecord {
+    /// Here keys are relative to `Software\Classes`.
     pub values: Vec<RegistryValue>,
     pub keys: Vec<String>,
 }
@@ -260,19 +294,24 @@ impl OldRecord {
         self.values.is_empty() && self.keys.is_empty()
     }
     pub fn take_back(&self, store: &mut dyn RegistryStore) {
+        let full = |key: &str| format!("Classes\\{key}");
         for v in &self.values {
-            if store.read(&v.key, &v.name).as_ref() == Some(&v.data) {
-                store.erase(&v.key, &v.name);
+            if store.read(&full(&v.key), &v.name).as_ref() == Some(&v.data) {
+                store.erase(&full(&v.key), &v.name);
             }
         }
-        self.keys.iter().rev().for_each(|key| store.prune(key));
+        self.keys.iter().rev().for_each(|key| store.prune(&full(key)));
     }
 }
 
+/// What an old version had switched on.
+pub fn state_of_old(records: &[OldRecord; 4]) -> ExplorerWish {
+    let on = |i: usize| !records[i].is_empty();
+    ExplorerWish { open: on(0), menu: on(1), others: on(2) || on(3) }
+}
 /// Takes back everything that is in the records of an old version. Returns what that was.
 pub fn take_over(store: &mut dyn RegistryStore, records: &mut [OldRecord; 4]) -> ExplorerWish {
-    let on = |i: usize| !records[i].is_empty();
-    let wish = ExplorerWish { open: on(0), menu: on(1), others: on(2) || on(3) };
+    let wish = state_of_old(records);
     for record in records.iter_mut().rev() {
         std::mem::take(record).take_back(store);
     }
@@ -285,9 +324,13 @@ pub fn notify() {
 }
 
 /// Where archives are offered to be opened with Furl in the settings of Windows. Only there somebody can say that they always
-/// should be. The installer writes what that needs.
-pub fn default_apps_page() -> &'static str {
-    "ms-settings:defaultapps?registeredAppMachine=Furl"
+/// should be.
+pub fn default_apps_page(for_everybody: bool) -> &'static str {
+    if for_everybody {
+        "ms-settings:defaultapps?registeredAppMachine=Furl"
+    } else {
+        "ms-settings:defaultapps?registeredAppUser=Furl"
+    }
 }
 
 /// A registry in memory.
@@ -353,18 +396,18 @@ mod tests {
     #[test]
     fn on_and_off() {
         let mut store = Pretend::default();
-        store.set(".zip", "", "CompressedFolder");
-        store.set("*\\shell", "", "");
+        store.set("Classes\\.zip", "", "CompressedFolder");
+        store.set("Classes\\*\\shell", "", "");
         let before = store.clone();
         assert_eq!(state(&store, exe()), ExplorerWish::default());
         assert!(apply(&mut store, ALL, exe()));
         assert_eq!(state(&store, exe()), ALL);
         let command = "\"C:\\Program Files\\Furl\\FurlApp.exe\" --extract-here \"%1\"";
-        let key = "SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here\\command";
+        let key = "Classes\\SystemFileAssociations\\.zip\\shell\\Furl.Extract1Here\\command";
         assert_eq!(store.read(key, "").unwrap(), command);
-        assert_eq!(store.read(".furl", "").unwrap(), "Furl.Archive");
-        assert_eq!(store.read(".zip", "").unwrap(), "CompressedFolder", "what opens them stays as it is");
-        assert_eq!(store.read(".zip\\OpenWithProgids", "Furl.OtherArchive").unwrap(), "");
+        assert_eq!(store.read("Classes\\.furl", "").unwrap(), "Furl.Archive");
+        assert_eq!(store.read("Classes\\.zip", "").unwrap(), "CompressedFolder", "what opens them stays as it is");
+        assert_eq!(store.read("Classes\\.zip\\OpenWithProgids", "Furl.OtherArchive").unwrap(), "");
         for wish in [
             ExplorerWish { open: false, ..ALL },
             ExplorerWish { menu: false, ..ALL },
@@ -394,22 +437,25 @@ mod tests {
         assert!(seen.iter().all(Option::is_some));
         // Windows would take any ".001" for the first part of a ZIP archive.
         let all = seen[7].as_ref().unwrap();
-        assert!(all.exists(".rar\\OpenWithProgids") && !all.exists(".001") && !all.exists(".tar.gz"));
+        assert!(
+            all.exists("Classes\\.rar\\OpenWithProgids")
+                && !all.exists("Classes\\.001")
+                && !all.exists("Classes\\.tar.gz")
+        );
         // What opens a file is only ever set for .furl.
-        let taken = |(key, values): (&String, &std::collections::BTreeMap<String, String>)| {
-            (!key.contains('\\') && key.starts_with('.') && values.contains_key("")).then(|| key.clone())
-        };
-        assert_eq!(all.keys.iter().filter_map(taken).collect::<Vec<_>>(), [".furl"]);
+        let opened = all.keys.iter().filter(|(_, values)| values.contains_key(""));
+        let extensions = opened.filter_map(|(key, _)| key.strip_prefix("Classes\\."));
+        assert_eq!(extensions.filter(|e| !e.contains('\\')).collect::<Vec<_>>(), ["furl"]);
     }
 
     #[test]
     fn others_keep_what_is_theirs() {
         let mut store = Pretend::default();
-        store.set(".furl", "", "Somebody.Else");
-        store.set(".furl\\OpenWithProgids", "Somebody.Else", "");
+        store.set("Classes\\.furl", "", "Somebody.Else");
+        store.set("Classes\\.furl\\OpenWithProgids", "Somebody.Else", "");
         let before = store.clone();
         assert!(apply(&mut store, ALL, exe()));
-        assert_eq!(store.read(".furl", "").unwrap(), "Somebody.Else");
+        assert_eq!(store.read("Classes\\.furl", "").unwrap(), "Somebody.Else");
         assert_eq!(state(&store, exe()), ALL);
         assert!(apply(&mut store, ExplorerWish::default(), exe()));
         assert_eq!(store, before);
@@ -425,7 +471,7 @@ mod tests {
         assert_eq!((state(&store, exe()), state(&store, old)), (ALL, ExplorerWish::default()));
         // the old one cannot take away what the new one has written
         assert!(apply(&mut store, ExplorerWish::default(), old));
-        let command = store.read("*\\shell\\Furl.Create\\command", "").unwrap();
+        let command = store.read("Classes\\*\\shell\\Furl.Create2To\\command", "").unwrap();
         assert!(command.contains("Program Files"));
     }
 
@@ -443,11 +489,11 @@ mod tests {
     #[test]
     fn what_old_versions_have_written() {
         let mut store = Pretend::default();
-        store.set("*", "x", "y");
+        store.set("Classes\\*", "x", "y");
         let before = store.clone();
         let value = RegistryValue { key: "*\\shell\\Furl.Create".into(), name: "Icon".into(), data: "old".into() };
         let keys = vec!["*\\shell".into(), "*\\shell\\Furl.Create".into()];
-        store.write(&value);
+        store.write(&RegistryValue { key: format!("Classes\\{}", value.key), ..value.clone() });
         let changed = RegistryValue { data: "other".into(), key: "*".into(), name: "x".into() };
         let mut records: [OldRecord; 4] = Default::default();
         assert_eq!(take_over(&mut store, &mut records), ExplorerWish::default());
