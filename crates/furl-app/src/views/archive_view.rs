@@ -1,0 +1,943 @@
+//! Inside an archive: what it is at the top, what can be done with it, where we are, and the files.
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use furl_engine::{Format, StopToken};
+
+use super::archive_list::{ArchiveList, HEADER};
+use super::dialogs::{confirm, info_dialog};
+use super::{DragFiles, View};
+use crate::base::format;
+use crate::base::geom::*;
+use crate::core::app::{App, Session};
+use crate::core::archive_model::{ArchiveModel, Column, NodeId, ROOT, Sort};
+use crate::core::names::{Query, folder_name};
+use crate::core::scan::name_of;
+use crate::core::worker::LatestWorker;
+use crate::gfx::canvas::Canvas;
+use crate::gfx::icons::Icon;
+use crate::gfx::roll::{Roll, band, bands_of};
+use crate::gfx::text::Type;
+use crate::gfx::theme::Tok;
+use crate::ui::anim::*;
+use crate::ui::controls::{Button, CompositionBar, Look};
+use crate::ui::list::List;
+use crate::ui::menu::{MenuItem, open_menu, open_menu_under};
+use crate::ui::text_field::TextField;
+use crate::ui::widget::*;
+
+/// Listings up to this size are sorted between two frames; anything bigger goes to another thread.
+const SYNC_LIMIT: usize = 30_000;
+/// Seconds before anything says "please wait".
+const PATIENCE: f64 = 0.15;
+
+// ---- the path being browsed as a row of links
+
+struct Part {
+    name: String,
+    path: String,
+    button: Rc<Button>,
+}
+struct Breadcrumb {
+    me: Weak<Breadcrumb>,
+    base: Base,
+    parts: RefCell<Vec<Part>>,
+    /// Stands for the parts that do not fit.
+    more: Rc<Button>,
+    hidden: Cell<usize>,
+    /// Full path of the folder, "" for the top.
+    on_go: Handler<str>,
+}
+impl Breadcrumb {
+    const GAP: f32 = 14.0;
+
+    fn new() -> Rc<Self> {
+        let crumbs = Rc::new_cyclic(|me: &Weak<Self>| Self {
+            me: me.clone(),
+            base: Base::new(me),
+            parts: RefCell::default(),
+            more: Button::new("...", Icon::None, Look::Ghost),
+            hidden: Cell::default(),
+            on_go: Handler::default(),
+        });
+        crumbs.more.set_label("More folders");
+        crumbs.more.on_click(when(&crumbs.me, Self::open_more));
+        crumbs
+    }
+    fn go_to(&self, path: &str) -> impl Fn() + 'static {
+        let path = path.to_string();
+        when(&self.me, move |crumbs: &Self| crumbs.on_go.tell(&path))
+    }
+    fn open_more(&self) {
+        let parts = self.parts.borrow();
+        let hidden = parts.iter().take(self.hidden.get()).enumerate();
+        let entries = hidden.map(|(i, part)| {
+            let icon = if i == 0 { Icon::Archive } else { Icon::Folder };
+            MenuItem::new(part.name.clone(), icon, self.go_to(&part.path))
+        });
+        open_menu_under(&self.ui(), self.more.rect(), entries.collect(), 0);
+    }
+    fn set(&self, archive: &str, folder: &str) {
+        self.clear();
+        self.add(self.more.clone());
+        let mut parts = Vec::new();
+        // The archive itself is an icon: its name is already in large letters right above.
+        let top = Button::new("", Icon::Archive, Look::Ghost);
+        top.set_label(archive);
+        top.set_tooltip(format!("Top of {archive}"));
+        parts.push(Part { name: archive.into(), path: String::new(), button: top });
+        let mut end = 0;
+        for name in folder.split('/').filter(|name| !name.is_empty()) {
+            end += name.len();
+            let button = Button::new(name, Icon::None, Look::Ghost);
+            parts.push(Part { name: name.into(), path: folder[..end].into(), button });
+            end += 1;
+        }
+        let last = parts.len() - 1;
+        for (i, part) in parts.iter().enumerate() {
+            part.button.set_quiet(i != last);
+            part.button.on_click(self.go_to(&part.path));
+            self.add(part.button.clone());
+        }
+        *self.parts.borrow_mut() = parts;
+    }
+}
+impl Widget for Breadcrumb {
+    fn base(&self) -> &Base {
+        &self.base
+    }
+    fn layout(&self) {
+        let parts = self.parts.borrow();
+        if parts.is_empty() {
+            return;
+        }
+        // The last folder always shows; earlier ones fold into "..." from the left when space runs out.
+        let widths: Vec<f32> = parts.iter().map(|p| p.button.measure(0.0).w.min(260.0)).collect();
+        let mut total = widths.iter().map(|w| w + Self::GAP).sum::<f32>() - Self::GAP;
+        let mut hidden = 0;
+        while total > self.rect().w && hidden + 1 < parts.len() {
+            if hidden == 0 {
+                total += 36.0 + Self::GAP;
+            }
+            total -= widths[hidden] + Self::GAP;
+            hidden += 1;
+        }
+        self.hidden.set(hidden);
+        self.more.show(hidden > 0);
+        let mut r = self.rect();
+        if hidden > 0 {
+            self.more.place(r.cut_left(36.0, Self::GAP).middle(36.0, 28.0));
+        }
+        for (i, (part, w)) in parts.iter().zip(widths).enumerate() {
+            part.button.show(i >= hidden);
+            if i >= hidden {
+                part.button.place(r.cut_left(w, Self::GAP).middle(w, 28.0));
+            }
+        }
+    }
+    fn paint(&self, c: &Canvas) {
+        self.paint_children(c);
+        for part in self.parts.borrow().iter().skip(self.hidden.get().max(1)) {
+            let b = part.button.rect();
+            c.icon_sized(rect(b.x - 14.0, b.y, 14.0, b.h), Icon::ChevronRight, c[Tok::Text3], 8.0);
+        }
+    }
+}
+
+// ---- the page
+
+#[derive(Clone, Copy, Default)]
+struct Places {
+    roll: Rect,
+    name: Rect,
+    facts: Rect,
+    status: Rect,
+    results: Rect,
+    message: Rect,
+}
+#[derive(Default)]
+struct Texts {
+    facts: String,
+    status: String,
+    selection: String,
+    drag: String,
+    /// What is being dragged over the window.
+    held: String,
+}
+/// What is to be extracted: entries (none = everything), what goes from their paths, what they are called together.
+struct Choice {
+    entries: Vec<u32>,
+    prefix: String,
+    what: String,
+}
+pub struct ArchiveView {
+    me: Weak<ArchiveView>,
+    base: Base,
+    app: Weak<App>,
+    /// Its own hold: the view still fades out after the app has let go.
+    session: Rc<Session>,
+    extract: Rc<Button>,
+    add: Rc<Button>,
+    delete: Rc<Button>,
+    test: Rc<Button>,
+    info: Rc<Button>,
+    search: Rc<TextField>,
+    up: Rc<Button>,
+    crumbs: Rc<Breadcrumb>,
+    list: Rc<ArchiveList>,
+    bar: Rc<CompositionBar>,
+    worker: LatestWorker,
+    places: Cell<Places>,
+    texts: RefCell<Texts>,
+    /// The folder under what is held, if any.
+    drop_folder: RefCell<Option<String>>,
+    turn: Cell<Fade>,
+    dragged: Cell<Fade>,
+    wait: Cell<Fade>,
+    loading_since: Cell<f64>,
+    searching: Cell<bool>,
+}
+impl ArchiveView {
+    pub fn new(app: &Weak<App>, session: &Rc<Session>) -> Rc<Self> {
+        let view = Rc::new_cyclic(|me: &Weak<Self>| Self {
+            me: me.clone(),
+            base: Base::new(me),
+            app: app.clone(),
+            session: session.clone(),
+            extract: Button::new("Unfurl", Icon::Extract, Look::Accent),
+            add: Button::new("Add", Icon::Add, Look::Ghost),
+            delete: Button::new("Delete", Icon::Delete, Look::Ghost),
+            test: Button::new("Test", Icon::Test, Look::Ghost),
+            info: Button::new("Info", Icon::Info, Look::Ghost),
+            search: TextField::new("Search", "Search the archive"),
+            up: Button::new("", Icon::Up, Look::Ghost),
+            crumbs: Breadcrumb::new(),
+            list: ArchiveList::new(),
+            bar: CompositionBar::new(),
+            worker: LatestWorker::default(),
+            places: Cell::default(),
+            texts: RefCell::default(),
+            drop_folder: RefCell::default(),
+            turn: Cell::default(),
+            dragged: Cell::default(),
+            wait: Cell::default(),
+            loading_since: Cell::default(),
+            searching: Cell::default(),
+        });
+        view.set_up();
+        view
+    }
+    fn set_up(&self) {
+        let me = &self.me;
+        WidgetExt::add(self, self.bar.clone());
+        for (button, tag, tip, action) in [
+            (&self.extract, "extract", "Extract to a folder  (Ctrl+E)", Self::extract_chosen as fn(&Self)),
+            (&self.add, "add", "", Self::open_add_menu),
+            (&self.delete, "delete", "Delete from the archive  (Del)", Self::delete_selection),
+            (&self.test, "test", "Read everything and check it  (F5)", |view: &Self| view.app().test_archive()),
+            (&self.info, "info", "", Self::show_info),
+        ] {
+            WidgetExt::add(self, button.clone()).set_tag(tag);
+            button.set_tooltip(tip);
+            button.on_click(when(me, action));
+        }
+        self.extract.on_menu.set(when(me, |view: &Self| {
+            open_menu_under(&view.ui(), view.extract.rect(), view.extract_entries(), 0);
+        }));
+
+        WidgetExt::add(self, self.search.clone()).set_tag("search");
+        self.search.set_icon(Icon::Search);
+        self.search.set_clearable();
+        self.search.on_change.set_with(when_told(me, |view: &Self, text: &str| view.search(text)));
+        self.search.on_enter.set(when(me, Self::go_to_results));
+        let to_results = me.clone();
+        self.search.on_key(move |e| {
+            let view = to_results.upgrade().filter(|v| e.vk == key::DOWN && v.list.count() > 0);
+            if let Some(view) = &view {
+                view.go_to_results();
+            }
+            view.is_some()
+        });
+
+        WidgetExt::add(self, self.up.clone()).set_tag("up");
+        self.up.set_label("Up one folder");
+        self.up.set_tooltip("Up one folder  (Backspace)");
+        self.up.on_click(when(me, Self::go_up));
+        WidgetExt::add(self, self.crumbs.clone());
+        self.crumbs.on_go.set_with(when_told(me, |view: &Self, folder: &str| {
+            view.stop_searching();
+            view.browse(folder, true);
+        }));
+
+        WidgetExt::add(self, self.list.clone());
+        {
+            let app = self.app();
+            let s = app.settings.borrow();
+            self.list.set_widths(&s.columns);
+            let column = Column::ALL[s.sort_column.min(Column::ALL.len() - 1)];
+            self.list.set_sort(Sort { column, descending: s.sort_descending });
+        }
+        self.list.on_sort.set_with(when_told(me, |view: &Self, sort: &Sort| view.set_sort(*sort)));
+        self.list.on_widths.set(when(me, |view: &Self| {
+            view.app().settings.borrow_mut().columns = view.list.widths();
+        }));
+        self.list.on_activate.set_with(when_told(me, |view: &Self, &id: &NodeId| view.open_node(id)));
+        self.list.on_menu.set_with(when_told(me, |view: &Self, &(id, at): &(NodeId, Point)| view.row_menu(id, at)));
+        self.list.on_drag.set(when(me, |view: &Self| view.app().drag_out(view.list.selection())));
+        self.list.list().on_selection.set(when(me, Self::selection_changed));
+    }
+    fn app(&self) -> Rc<App> {
+        self.app.upgrade().expect("the app outlives its views")
+    }
+    pub fn list(&self) -> &ArchiveList {
+        &self.list
+    }
+    pub fn search_field(&self) -> &TextField {
+        &self.search
+    }
+    /// Another thread is still sorting.
+    pub fn working(&self) -> bool {
+        self.worker.busy()
+    }
+    pub fn shows(&self, session: &Rc<Session>) -> bool {
+        Rc::ptr_eq(&self.session, session)
+    }
+    fn model(&self) -> Option<Arc<ArchiveModel>> {
+        self.session.model.borrow().clone()
+    }
+    /// The contents on screen are those of the file. After a change the old ones are shown until the new ones are there. That
+    /// can take a while: 7z and TAR archives have to be read from end to end.
+    fn ready(&self) -> bool {
+        self.model().is_some_and(|m| m.archive().is_some())
+    }
+
+    /// The session has its model now.
+    pub fn model_ready(&self) {
+        let (Some(model), s) = (self.model(), &self.session) else { return };
+        let info = model.info();
+        self.list.set_model(model.clone());
+        self.bar.set(*model.kinds());
+        let (something, ready) = (model.len() > 1, self.ready());
+        self.extract.enable(something && ready);
+        self.test.enable(something && ready);
+        self.search.enable(something);
+        self.add.enable(info.can_change && ready);
+        self.info.enable(true);
+        let only_read = self.only_read();
+        self.add.set_tooltip(if info.can_change { "" } else { &only_read });
+        self.delete.set_tooltip(if info.can_change { "Delete from the archive  (Del)" } else { &only_read });
+        // What kind of archive it is goes without saying for Furl's own.
+        let own = info.format == Format::Furl;
+        let mut facts = if own { String::new() } else { format!("{}: ", info.format_name) };
+        if something {
+            let (before, after) = (info.bytes_unpacked, info.bytes_packed);
+            let files = format::plural(info.files.into(), "file", "files");
+            facts += &format!("{files}, {}, packed to {}", format::size(before), format::size(after));
+            let saved = format::saved_text(before, after);
+            if !saved.is_empty() {
+                facts += &format!(", {saved}");
+            }
+        } else {
+            facts += match (own, info.can_change) {
+                (true, _) => "No files yet",
+                (false, true) => "no files yet",
+                (false, false) => "no files",
+            };
+        }
+        if info.encrypted {
+            facts += ", protected";
+        }
+        if info.damaged {
+            facts += ". Damaged, something may be missing";
+        }
+        self.texts.borrow_mut().facts = facts;
+        // The roll settles by a few degrees, once.
+        self.turn.snap(1.0);
+        self.turn.go(0.0, self.now(), 0.7);
+        self.search.set_text(&s.query.borrow());
+        // Where to go is kept for the new contents.
+        let scroll = s.scroll.get();
+        if ready {
+            s.scroll.set(0.0);
+        }
+        let folder = s.folder.take();
+        self.browse(&folder, false);
+        if scroll > 0.0 {
+            self.list.layout();
+            self.list.scroll_to(scroll, true);
+        }
+        if self.ui().focused().is_none() {
+            self.ui().focus(Some(&self.list.this()), false);
+        }
+    }
+    /// The same contents, but the file is about to be replaced.
+    pub fn model_detached(&self) {
+        self.worker.cancel();
+        self.session.scroll.set(self.list.scroll_offset());
+        if let Some(model) = self.model() {
+            self.list.swap_model(model);
+        }
+        // Looking around stays possible; everything that needs the file waits for model_ready().
+        [&self.extract, &self.add, &self.delete, &self.test].iter().for_each(|b| b.enable(false));
+    }
+
+    // ---- where we are
+
+    pub fn browse(&self, folder: &str, remember: bool) {
+        let (Some(model), s) = (self.model(), &self.session) else { return };
+        let found = model.path(model.find_folder(folder)).to_string();
+        let before = s.folder.replace(found.clone());
+        if remember && found != before {
+            s.back.borrow_mut().push(before.clone());
+            s.forward.borrow_mut().clear();
+        }
+        // Coming up again, the folder we were in is the one to stand on.
+        if before.len() > found.len() {
+            let below = if found.is_empty() { &before[..] } else { &before[found.len() + 1..] };
+            *s.focus_name.borrow_mut() = below.split('/').next().unwrap_or("").into();
+        }
+        self.crumbs.set(&self.title(), &found);
+        self.up.enable(!found.is_empty());
+        self.list.select_none();
+        self.list.set_focus_row(None, false);
+        self.refresh(false);
+    }
+    pub fn search(&self, text: &str) {
+        *self.session.query.borrow_mut() = text.into();
+        self.list.select_none();
+        self.refresh(false);
+    }
+    fn stop_searching(&self) {
+        if self.searching.get() {
+            self.search.set_text("");
+            self.session.query.borrow_mut().clear();
+        }
+    }
+    fn go_to_results(&self) {
+        if self.list.count() > 0 {
+            self.ui().focus(Some(&self.list.this()), true);
+            self.list.set_focus_row(Some(0), true);
+            self.list.select_only(0);
+            self.selection_changed();
+        }
+    }
+    fn refresh(&self, keep_scroll: bool) {
+        let (Some(model), s) = (self.model(), &self.session) else { return };
+        let (folder, sort) = (model.find_folder(&s.folder.borrow()), self.list.sort());
+        let query = Query::new(&s.query.borrow());
+        let searching = !query.is_empty();
+        let wanted = query.clone();
+        let rows = move |model: &ArchiveModel, stop: &StopToken| {
+            if searching { model.search(&wanted, sort, stop) } else { model.list(folder, sort, stop) }
+        };
+        let many = if searching { model.len() } else { model.children(folder).len() };
+        if many <= SYNC_LIMIT {
+            self.worker.cancel();
+            return self.rows_ready(rows(&model, &StopToken::new()), query, keep_scroll);
+        }
+        // Too much for one frame. The old rows stay until the new ones are there.
+        let me = self.me.clone();
+        self.worker.run(
+            &*self.app().host(),
+            move |stop| Some(rows(&model, stop)).filter(|_| !stop.stopped()),
+            move |rows| {
+                if let Some(view) = me.upgrade() {
+                    view.rows_ready(rows, query.clone(), keep_scroll);
+                }
+            },
+        );
+        self.wait.snap(0.0);
+        self.ui().cancel_timers(self.id());
+        self.ui().after(
+            PATIENCE,
+            self.id(),
+            when(&self.me, |view: &Self| {
+                if view.worker.busy() {
+                    view.wait.go(1.0, view.now(), MENU);
+                    view.repaint();
+                }
+            }),
+        );
+    }
+    fn rows_ready(&self, rows: Vec<NodeId>, query: Query, keep_scroll: bool) {
+        let (Some(model), s) = (self.model(), &self.session) else { return };
+        let searching = !query.is_empty();
+        self.wait.snap(0.0);
+        self.searching.set(searching);
+        let folders = rows.iter().filter(|&&id| model.node(id).folder).count() as u64;
+        let files = rows.len() as u64 - folders;
+        let name = s.focus_name.borrow().clone();
+        let focus = rows.iter().position(|&id| !name.is_empty() && model.name(id) == name);
+        self.list.set_rows(rows, searching, query, keep_scroll);
+        if let Some(row) = focus {
+            self.list.layout();
+            self.list.select_only(row);
+            self.list.set_focus_row(Some(row), true);
+        }
+        if self.ready() {
+            s.focus_name.borrow_mut().clear();
+        }
+        let (folder_text, file_text) =
+            (format::plural(folders, "folder", "folders"), format::plural(files, "file", "files"));
+        self.texts.borrow_mut().status = match (folders, files) {
+            _ if searching => format::plural(folders + files, "match", "matches"),
+            (0, _) => file_text,
+            (_, 0) => folder_text,
+            _ => format!("{folder_text}, {file_text}"),
+        };
+        self.crumbs.show(!searching);
+        self.up.show(!searching);
+        self.selection_changed();
+        self.relayout();
+    }
+    fn step_history(&self, forward: bool) {
+        let s = &self.session;
+        let (from, to) = if forward { (&s.forward, &s.back) } else { (&s.back, &s.forward) };
+        let Some(folder) = from.borrow_mut().pop() else { return };
+        to.borrow_mut().push(s.folder.borrow().clone());
+        self.browse(&folder, false);
+    }
+    fn go_up(&self) {
+        let folder = self.session.folder.borrow().clone();
+        if !folder.is_empty() {
+            self.browse(folder.rfind('/').map_or("", |slash| &folder[..slash]), true);
+        }
+    }
+    fn set_sort(&self, sort: Sort) {
+        self.list.set_sort(sort);
+        {
+            let app = self.app();
+            let mut s = app.settings.borrow_mut();
+            s.sort_column = sort.column as usize;
+            s.sort_descending = sort.descending;
+        }
+        self.refresh(true);
+    }
+    fn sort_by(&self, column: Column) {
+        let now = self.list.sort();
+        let largest_first = matches!(column, Column::Size | Column::Modified);
+        let descending = if now.column == column { !now.descending } else { largest_first };
+        self.set_sort(Sort { column, descending });
+    }
+
+    // ---- what can be done
+
+    fn selection_changed(&self) {
+        let n = self.list.selected_count();
+        self.delete.enable(n > 0 && self.ready() && self.can_change());
+        let bytes = || format::size(self.list.selection_totals().size);
+        let text = if n > 0 { format!("{} selected, {}", format::count(n as u64), bytes()) } else { String::new() };
+        self.texts.borrow_mut().selection = text;
+        self.repaint();
+    }
+    fn choice(&self) -> Choice {
+        let (picked, model) = (self.list.selection(), self.model());
+        let Some(model) = model.filter(|_| !picked.is_empty()) else {
+            return Choice { entries: Vec::new(), prefix: String::new(), what: self.title() };
+        };
+        let one = if picked.len() == 1 { Some(picked[0]) } else { None };
+        let prefix = match one {
+            _ if !self.searching.get() => self.session.folder.borrow().clone(),
+            // Results come from everywhere: keep their folders, except for a single one.
+            Some(id) => folder_of(&model, id).into(),
+            None => String::new(),
+        };
+        let what = one.map_or_else(|| format::plural(picked.len() as u64, "item", "items"), |id| model.name(id).into());
+        Choice { entries: model.entries_of(&picked), prefix, what }
+    }
+    fn extract_chosen(&self) {
+        let Choice { entries, prefix, what } = self.choice();
+        self.app().extract_to(entries, prefix, what);
+    }
+    fn extract_entries(&self) -> Vec<MenuItem> {
+        let archive = &self.session.path;
+        let (beside, name) = (archive.parent().unwrap_or(archive).to_path_buf(), folder_name(&self.title()));
+        let lead = match self.list.selected_count() as u64 {
+            0 => "Unfurl".into(),
+            1 => "Unfurl selected".into(),
+            n => format!("Unfurl {} selected", format::count(n)),
+        };
+        let into = |folder: PathBuf| {
+            when(&self.me, move |view: &Self| {
+                let Choice { entries, prefix, what } = view.choice();
+                view.app().extract_into(entries, prefix, folder.clone(), what);
+            })
+        };
+        vec![
+            MenuItem::new(format!("{lead} to..."), Icon::Extract, when(&self.me, Self::extract_chosen))
+                .help("Extract to a folder")
+                .shortcut("Ctrl+E"),
+            MenuItem::new(format!("{lead} here"), Icon::FolderOpen, into(beside.clone()))
+                .help("Extract to the folder of the archive"),
+            MenuItem::new(format!("{lead} to \"{name}\\\""), Icon::FolderAdd, into(beside.join(&name)))
+                .help("Extract to a new folder beside the archive"),
+        ]
+    }
+    fn add_files(&self) {
+        let app = self.app();
+        app.add_to_archive(app.host().pick_files(), None);
+    }
+    fn add_folders(&self) {
+        let app = self.app();
+        app.add_to_archive(app.host().pick_folders(), None);
+    }
+    fn open_add_menu(&self) {
+        let entries = vec![
+            MenuItem::new("Add files...", Icon::Page, when(&self.me, Self::add_files)),
+            MenuItem::new("Add folder...", Icon::Folder, when(&self.me, Self::add_folders)),
+        ];
+        open_menu_under(&self.ui(), self.add.rect(), entries, 0);
+    }
+    fn row_menu(&self, id: NodeId, at: Point) {
+        let Some(model) = self.model() else { return };
+        let me = &self.me;
+        let changes = self.can_change() && self.ready();
+        let mut entries = Vec::new();
+        if id == ROOT {
+            entries.push(MenuItem::new("Add files...", Icon::Add, when(me, Self::add_files)).enabled(changes));
+            entries.push(MenuItem::new("Add folder...", Icon::FolderAdd, when(me, Self::add_folders)).enabled(changes));
+            entries.push(MenuItem::line());
+            let all = when(me, |view: &Self| {
+                view.list.select_all();
+                view.selection_changed();
+            });
+            let some = self.list.count() > 0;
+            entries.push(MenuItem::new("Select all", Icon::None, all).shortcut("Ctrl+A").enabled(some));
+            entries.push(MenuItem::line());
+            for (text, keys, column) in [
+                ("Sort by name", "Ctrl+F3", Column::Name),
+                ("Sort by type", "Ctrl+F4", Column::Type),
+                ("Sort by date", "Ctrl+F5", Column::Modified),
+                ("Sort by size", "Ctrl+F6", Column::Size),
+            ] {
+                let icon = if self.list.sort().column == column { Icon::Check } else { Icon::None };
+                let sort = when(me, move |view: &Self| view.sort_by(column));
+                entries.push(MenuItem::new(text, icon, sort).shortcut(keys));
+            }
+        } else {
+            let icon = if model.node(id).folder { Icon::FolderOpen } else { Icon::OpenFile };
+            entries
+                .push(MenuItem::new("Open", icon, when(me, move |view: &Self| view.open_node(id))).shortcut("Enter"));
+            let name = model.name(id).to_string();
+            if self.searching.get() {
+                let (folder, name) = (folder_of(&model, id).to_string(), name.clone());
+                let show = when(me, move |view: &Self| {
+                    view.stop_searching();
+                    *view.session.focus_name.borrow_mut() = name.clone();
+                    view.browse(&folder, true);
+                });
+                entries.push(MenuItem::new("Show in its folder", Icon::Folder, show));
+            }
+            entries.push(MenuItem::line());
+            entries.extend(self.extract_entries());
+            entries.push(MenuItem::line());
+            let copy = when(me, move |view: &Self| view.app().host().set_clipboard(&name));
+            entries.push(MenuItem::new("Copy name", Icon::Copy, copy));
+            let delete = MenuItem::new("Delete", Icon::Delete, when(me, Self::delete_selection));
+            entries.push(delete.shortcut("Del").enabled(changes).danger());
+        }
+        open_menu(&self.ui(), at, entries);
+    }
+    fn open_node(&self, id: NodeId) {
+        let Some(model) = self.model() else { return };
+        if !model.node(id).folder {
+            return self.app().open_entry(id);
+        }
+        self.stop_searching();
+        self.browse(model.path(id), true);
+    }
+    fn delete_selection(&self) {
+        let picked = self.list.selection();
+        let Some(model) = self.model().filter(|_| !picked.is_empty() && self.ready()) else { return };
+        if !self.can_change() {
+            return self.say_only_read();
+        }
+        let paths: Vec<String> = picked.iter().map(|&id| model.path(id).into()).collect();
+        let totals = self.list.selection_totals();
+        let (one, bytes) = (picked.len() == 1, format::size(totals.size));
+        let what = if one {
+            format!("\"{}\"", model.name(picked[0]))
+        } else {
+            format::plural(picked.len() as u64, "item", "items")
+        };
+        let note = if one && !model.node(picked[0]).folder {
+            format!("It takes up {bytes} unpacked.")
+        } else {
+            format!("That is {}, {bytes} unpacked.", format::plural(totals.files, "file", "files"))
+        };
+        let note = note + " Files outside the archive are not touched. This cannot be undone.";
+        let delete = when(&self.app, move |app: &App| app.delete_from_archive(paths.clone()));
+        let title = format!("Delete {what} from this archive?");
+        confirm(&self.ui(), &title, &note, ("Delete", Look::Danger), "Cancel", delete);
+    }
+    fn show_info(&self) {
+        if let Some(model) = self.model() {
+            self.ui().open(info_dialog(&model, &self.session.path));
+        }
+    }
+    fn can_change(&self) -> bool {
+        self.model().is_some_and(|m| m.info().can_change)
+    }
+    /// Why nothing can be added or deleted.
+    fn only_read(&self) -> String {
+        let Some(model) = self.model() else { return String::new() };
+        let info = model.info();
+        if info.format == Format::Other {
+            return format!("{} archives can only be read", info.format_name);
+        }
+        // Others of its kind can be changed. This one has something in it that would get lost.
+        format!("This {} archive can only be read", info.format_name)
+    }
+    fn say_only_read(&self) {
+        self.ui().toast(self.only_read(), Icon::Info);
+    }
+    fn say_drop(&self) {
+        let folder = self.drop_folder.borrow().clone().unwrap_or_else(|| self.session.folder.borrow().clone());
+        let place = if folder.is_empty() { self.title() } else { folder.rsplit('/').next().unwrap_or("").into() };
+        let mut t = self.texts.borrow_mut();
+        t.drag = format!("Release to add {} to {place}", t.held);
+        drop(t);
+        self.repaint();
+    }
+}
+/// Where it lies: "a/b" for "a/b/c".
+fn folder_of(model: &ArchiveModel, id: NodeId) -> &str {
+    &model.path(id)[..(model.node(id).name_at as usize).saturating_sub(1)]
+}
+impl View for ArchiveView {
+    fn title(&self) -> String {
+        name_of(&self.session.path)
+    }
+    fn shown(&self) {
+        self.loading_since.set(self.now());
+        if self.model().is_some() {
+            self.model_ready();
+        } else {
+            let all = [&self.extract, &self.add, &self.delete, &self.test, &self.info, &self.up];
+            all.iter().for_each(|b| b.enable(false));
+            self.search.enable(false);
+        }
+        if !self.ready() {
+            self.ui().after(
+                PATIENCE,
+                self.id(),
+                when(&self.me, |view: &Self| {
+                    view.wait.go(1.0, view.now(), VIEW);
+                    view.repaint();
+                }),
+            );
+        }
+    }
+    /// One step at a time: the search, the selection, then the archive itself.
+    fn back(&self) {
+        if !self.search.is_empty() {
+            self.search.set_text("");
+            self.search("");
+            self.ui().focus(Some(&self.list.this()), self.ui().focus_visible());
+        } else if self.list.selected_count() > 0 {
+            self.list.select_none();
+            self.selection_changed();
+        } else {
+            self.app().show_home();
+        }
+    }
+    fn forward(&self) {
+        self.step_history(true);
+    }
+    fn shortcut(&self, e: &KeyEvent) -> bool {
+        const A: u16 = key::of('A');
+        const E: u16 = key::of('E');
+        const F: u16 = key::of('F');
+        if self.model().is_none() {
+            return false;
+        }
+        let Mods { ctrl, shift, alt } = e.mods;
+        match e.vk {
+            F if ctrl && !alt && !shift => {
+                self.ui().focus(Some(&self.search.this()), true);
+                self.search.select_all();
+            }
+            E if ctrl && !alt => self.extract.invoke(),
+            A if ctrl && !alt => {
+                self.list.select_all();
+                self.selection_changed();
+            }
+            key::F5 if !ctrl => self.test.invoke(),
+            key::DELETE if !ctrl && !alt => self.delete_selection(),
+            key::BACK if !ctrl => self.go_up(),
+            key::UP if alt => self.go_up(),
+            key::LEFT if alt => self.step_history(false),
+            key::RIGHT if alt => self.step_history(true),
+            key::ENTER if alt => self.show_info(),
+            key::F3 if ctrl && !alt && !shift => self.sort_by(Column::Name),
+            key::F4 if ctrl && !alt && !shift => self.sort_by(Column::Type),
+            key::F5 if ctrl && !alt && !shift => self.sort_by(Column::Modified),
+            key::F6 if ctrl && !alt && !shift => self.sort_by(Column::Size),
+            _ => return false,
+        }
+        true
+    }
+    fn takes_drop(&self) -> bool {
+        self.can_change() && self.ready()
+    }
+    fn refuse_drop(&self) {
+        if self.ready() {
+            self.say_only_read();
+        }
+    }
+    fn drag(&self, files: Option<&DragFiles>) {
+        if let Some(files) = files {
+            self.texts.borrow_mut().held = match &files.paths[..] {
+                [path] => name_of(path),
+                paths => format::plural(paths.len() as u64, "item", "items"),
+            };
+            self.drop_folder.take();
+            self.say_drop();
+        } else {
+            self.list.set_drop_row(None);
+        }
+        self.dragged.go(if files.is_some() { 1.0 } else { 0.0 }, self.now(), MENU);
+        self.repaint();
+    }
+    fn drag_move(&self, p: Point) {
+        // Near the ends of the list it scrolls along, so that every folder can be reached.
+        let l = self.list.rect();
+        let (above, below) = (l.y + HEADER + 20.0 - p.y, p.y - l.bottom() + 20.0);
+        if l.contains(p) && (above > 0.0 || below > 0.0) {
+            self.list.scroll_to(self.list.scroll_offset() + if above > 0.0 { -12.0 } else { 12.0 }, true);
+        }
+        let Some(model) = self.model() else { return };
+        let row = self.list.row_at(p).filter(|&row| model.node(self.list.node_at(row)).folder);
+        self.list.set_drop_row(row);
+        let target = row.map(|row| model.path(self.list.node_at(row)).to_string());
+        if self.drop_folder.replace(target.clone()) != target {
+            self.say_drop();
+        }
+    }
+    fn drop_files(&self, paths: Vec<PathBuf>) {
+        let into = self.drop_folder.take();
+        self.app().add_to_archive(paths, into);
+    }
+}
+impl Widget for ArchiveView {
+    fn base(&self) -> &Base {
+        &self.base
+    }
+    fn layout(&self) {
+        let mut r = self.rect().inset_by(24.0, 0.0);
+        let mut p = Places::default();
+        r.cut_top(2.0, 0.0);
+        let mut head = r.cut_top(60.0, 10.0);
+        p.roll = head.cut_left(76.0, 14.0);
+        p.name = head.cut_top(26.0, 0.0);
+        p.facts = head.cut_top(18.0, 2.0);
+        self.bar.place(head.cut_top(14.0, 0.0));
+
+        let mut tools = r.cut_top(32.0, 6.0);
+        self.extract.place(tools.cut_left(self.extract.measure(0.0).w, 10.0));
+        // On a narrow window the search field gives way first, then the labels stay and it stops at a usable width.
+        self.search.place(tools.cut_right((tools.w * 0.36).clamp(170.0, 300.0), 12.0));
+        for button in [&self.add, &self.delete, &self.test, &self.info] {
+            button.place(tools.cut_left(button.measure(0.0).w, 2.0));
+        }
+
+        let mut path = r.cut_top(32.0, 2.0);
+        p.results = path;
+        // Hung out by its padding, so that the arrow itself lines up with the text below.
+        self.up.place(path.cut_left(22.0, 6.0).middle(22.0, 28.0).moved(-6.0, 0.0).widened(6.0));
+        self.crumbs.place(path);
+
+        p.status = r.cut_bottom(32.0, 0.0);
+        // The table reaches a little into the margin so its text lines up with everything above.
+        p.message = rect(r.x - 14.0, r.y, r.w + 28.0, r.h);
+        self.list.place(p.message);
+        self.places.set(p);
+    }
+    fn paint(&self, c: &Canvas) {
+        let (p, t, model) = (self.places.get(), self.texts.borrow(), self.model());
+        let wait = c.follow(&self.wait);
+
+        // Header
+        let roll = Roll::fitted(56.0, c.scale);
+        if let Some(model) = &model {
+            let turn = c.follow(&self.turn) * 26.0;
+            roll.draw_still_left(c, p.roll, &bands_of(c.theme, model.stripes()), turn);
+            c.text(p.facts, &t.facts, Type::Row.tabular(), c[Tok::Text2]);
+        } else {
+            roll.draw_still_left(c, p.roll, &[band(c[Tok::Surface3], 1.0)], 0.0);
+            c.text(p.facts, "Opening...", Type::Row, c[Tok::Text2].alpha(wait));
+        }
+        let file = c.text_engine.fit_middle(&self.title(), Type::Heading, p.name.w - 28.0);
+        if model.as_ref().is_some_and(|m| m.info().encrypted) {
+            let w = c.measure(&file, Type::Heading).w;
+            let lock = rect(p.name.x + w + 6.0, p.name.y + 1.0, 16.0, p.name.h);
+            c.icon_sized(lock, Icon::Lock, c[Tok::Text2], 14.0);
+        }
+        c.text(p.name, &file, Type::Heading, c[Tok::Text1]);
+
+        // While searching, the path line says so instead.
+        let searching = self.searching.get();
+        if searching && model.is_some() {
+            let results = format!("Results for \"{}\"", self.session.query.borrow());
+            c.text(p.results, &results, Type::RowStrong, c[Tok::Text1]);
+        }
+        self.paint_children(c);
+
+        // An empty table explains itself.
+        if let Some(model) = model.filter(|_| self.list.count() == 0 && !self.worker.busy()) {
+            let (title, note) = match (searching, model.len() <= 1) {
+                (true, _) => ("Nothing found", "Try fewer letters, or a pattern like *.png"),
+                (false, true) => ("This archive is empty", ""),
+                (false, false) => ("This folder is empty", ""),
+            };
+            let note = if !searching && self.can_change() { "Drop files here to add them" } else { note };
+            let mut area = p.message;
+            area.cut_top(HEADER, 0.0);
+            let mut area = area.middle(area.w, 50.0);
+            c.text(area.cut_top(24.0, 2.0), title, Type::BodyStrong.centre(), c[Tok::Text1]);
+            c.text(area.cut_top(20.0, 0.0), note, Type::Row.centre(), c[Tok::Text2]);
+        }
+
+        // Status line
+        let l = self.list.rect();
+        c.hline(l.x, l.right(), p.status.y, c[Tok::Line]);
+        c.text(p.status, &t.status, Type::Caption.tabular(), c[Tok::Text2]);
+        c.text(p.status, &t.selection, Type::CaptionStrong.end().tabular(), c[Tok::Text1]);
+
+        // Working on something that takes longer than a blink: a thin line runs under the table header.
+        if (!self.ready() || self.worker.busy()) && wait > 0.0 {
+            let (y, w) = (l.y + HEADER - 2.0, l.w * 0.22);
+            let t = ((c.now - self.loading_since.get()) % 1.4 / 1.4) as f32;
+            let _clip = c.clip(rect(l.x, y, l.w, 2.0));
+            if motion_enabled() {
+                let x = l.x - w + (l.w + w) * ease(Ease::InOut, t);
+                c.fill(rect(x, y, w, 2.0), c[Tok::Accent].alpha(wait), 1.0);
+                c.request_frame();
+            } else {
+                c.fill(rect(l.x, y, l.w, 2.0), c[Tok::Accent].alpha(0.6 * wait), 0.0);
+            }
+        }
+        let drag = c.follow(&self.dragged);
+        if drag > 0.0 {
+            let style = Type::RowStrong.centre();
+            let (m, w) = (p.message, (c.measure(&t.drag, style).w + 40.0).min(p.message.w - 40.0));
+            let pill = rect(m.centre().x - w / 2.0, m.bottom() - 54.0 + 8.0 * (1.0 - drag), w, 38.0);
+            let _fade = c.layer(drag, pill.inset(-30.0));
+            c.shadow(pill, 10.0, 20.0, 5.0, if c.theme.dark { 0.5 } else { 0.2 });
+            c.fill(pill, c[Tok::Accent], 10.0);
+            c.text(pill.inset_by(14.0, 0.0), &t.drag, style, c[Tok::OnAccent]);
+        }
+        self.bar.paint_legend(c);
+    }
+    fn role(&self) -> Role {
+        Role::Group
+    }
+    fn label(&self) -> String {
+        self.title()
+    }
+    fn value(&self) -> String {
+        self.texts.borrow().facts.clone()
+    }
+}

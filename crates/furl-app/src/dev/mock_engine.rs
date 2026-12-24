@@ -1,0 +1,881 @@
+//! A fake engine for working on the app: believable archives and believable timing, no files touched, ever.
+//!
+//! ```text
+//! any.furl      a mixed project of a few thousand entries
+//! any.zip       the same as an archive of another kind; the name says which: any.7z, any.tar.gz ...
+//! any.rar       and of a kind that can only be read: any.iso, any.tar.lz4, any.gz ...
+//! huge.*        1,000,000 entries, half of them in one folder
+//! empty.*       nothing at all
+//! locked.*      needs the password "furl"
+//! broken.*      fails with Errc::Corrupt
+//! *torn*        opens, but the end is missing: extracting or testing everything says so in the end
+//! *damaged*     one of its files is damaged
+//! strange.*     fails with Errc::Unsupported
+//! links.*       has something in it that would get lost, so it cannot be changed whatever its kind
+//! *quick*       jobs take 0.3 s instead of 4 s
+//! *clean*       jobs without conflicts and skipped files
+//! ```
+//! What `create()` made in this process opens again as the kind it was asked for, with its password.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use furl_engine::*;
+
+const DAY: u64 = 864_000_000_000;
+/// A day in December 2025.
+const LATEST: u64 = 134_108_352_000_000_000;
+
+fn lower(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+fn stem_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name[..name.len() - extension_length(&name)].to_lowercase()
+}
+/// Whether that is a part of the name.
+fn says(path: &Path, part: &str) -> bool {
+    stem_of(path).contains(part)
+}
+fn failed<T>(code: Errc, detail: &str, path: &Path, os_code: u32) -> Result<T> {
+    Err(error(code, detail, path, os_code))
+}
+fn error(code: Errc, detail: &str, path: impl Into<PathBuf>, os_code: u32) -> Error {
+    Error { code, detail: detail.into(), path: path.into(), os_code }
+}
+
+// ---- contents
+
+/// `std::mt19937_64`, so that the archives are the same as those of the C++ version of this file were.
+struct Random {
+    state: [u64; 312],
+    at: usize,
+}
+impl Random {
+    fn new(seed: u64) -> Self {
+        let mut state = [seed; 312];
+        for i in 1..312 {
+            let before = state[i - 1];
+            state[i] = (before ^ (before >> 62)).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i as u64);
+        }
+        Self { state, at: 312 }
+    }
+    fn next(&mut self) -> u64 {
+        if self.at == 312 {
+            for i in 0..312 {
+                let x = (self.state[i] & !0x7FFF_FFFF) | (self.state[(i + 1) % 312] & 0x7FFF_FFFF);
+                let odd = if x & 1 != 0 { 0xB502_6F5A_A966_19E9 } else { 0 };
+                self.state[i] = self.state[(i + 156) % 312] ^ (x >> 1) ^ odd;
+            }
+            self.at = 0;
+        }
+        let mut x = self.state[self.at];
+        self.at += 1;
+        x ^= (x >> 29) & 0x5555_5555_5555_5555;
+        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
+        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
+        x ^ (x >> 43)
+    }
+    /// From 0 to 1.
+    fn share(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn between(&mut self, a: f64, b: f64) -> f64 {
+        self.share() * (b - a) + a
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        loop {
+            let product = u128::from(self.next()) * u128::from(n);
+            let rest = product as u64;
+            if rest >= n || rest >= n.wrapping_neg() % n {
+                return (product >> 64) as u64;
+            }
+        }
+    }
+    /// Around 1, over orders of magnitude.
+    fn spread(&mut self, sigma: f64) -> f64 {
+        loop {
+            let (a, b) = (2.0 * self.share() - 1.0, 2.0 * self.share() - 1.0);
+            let s = a * a + b * b;
+            if s < 1.0 && a != 0.0 && b != 0.0 {
+                return ((-2.0 * s.ln() / s).sqrt() * a * sigma).exp();
+            }
+        }
+    }
+    fn pick(&mut self, from: &[&'static str]) -> &'static str {
+        from[self.below(from.len() as u64) as usize]
+    }
+}
+
+struct Tree {
+    random: Random,
+    entries: Vec<Entry>,
+}
+impl Tree {
+    fn when(&mut self, days: u64) -> u64 {
+        LATEST - days * DAY - (self.random.share() * DAY as f64) as u64
+    }
+    fn folder(&mut self, path: &str, age_days: u64) {
+        let modified = self.when(age_days);
+        let (path, kind) = (path.into(), EntryKind::Folder);
+        self.entries.push(Entry { path, kind, modified, attributes: 0x10, ..Default::default() });
+    }
+    fn file(&mut self, path: impl Into<String>, typical_size: f64, ratio: f64) {
+        self.file_from(path, typical_size, ratio, 1);
+    }
+    fn file_from(&mut self, path: impl Into<String>, typical_size: f64, ratio: f64, newest_days: u64) {
+        // Sizes in the wild spread over orders of magnitude around a typical one.
+        let size = (typical_size * self.random.spread(0.75)).max(0.0) as u64;
+        let ratio = (ratio * self.random.between(0.75, 1.25)).clamp(0.02, 1.0);
+        let days = newest_days + (self.random.share().powi(3) * 900.0) as u64;
+        let modified = self.when(days);
+        self.entries.push(Entry {
+            path: path.into(),
+            kind: EntryKind::File,
+            size,
+            packed: size.min((size as f64 * ratio) as u64 + 24),
+            modified,
+            attributes: 0x20,
+            checksum: self.random.next(),
+        });
+    }
+    /// "quay_loader"
+    fn name(&mut self) -> String {
+        let role = self.random.pick(&ROLES);
+        format!("{}_{role}", self.random.pick(&NOUNS))
+    }
+    fn take(mut self) -> Vec<Entry> {
+        self.entries.sort_by(|a, b| a.path.encode_utf16().cmp(b.path.encode_utf16()));
+        self.entries.dedup_by(|b, a| a.path == b.path);
+        self.entries
+    }
+}
+
+const NOUNS: [&str; 35] = [
+    "anchor",
+    "beacon",
+    "buoy",
+    "cargo",
+    "chart",
+    "compass",
+    "crane",
+    "current",
+    "deck",
+    "dock",
+    "ferry",
+    "fog",
+    "harbour",
+    "horizon",
+    "hull",
+    "jetty",
+    "keel",
+    "lantern",
+    "lighthouse",
+    "mast",
+    "mooring",
+    "pier",
+    "pilot",
+    "quay",
+    "rigging",
+    "rope",
+    "rudder",
+    "sail",
+    "signal",
+    "tide",
+    "tug",
+    "wake",
+    "water",
+    "weather",
+    "winch",
+];
+const ROLES: [&str; 22] = [
+    "cache",
+    "controller",
+    "editor",
+    "factory",
+    "index",
+    "layout",
+    "loader",
+    "model",
+    "panel",
+    "parser",
+    "pool",
+    "queue",
+    "reader",
+    "renderer",
+    "scheduler",
+    "state",
+    "store",
+    "system",
+    "table",
+    "test",
+    "view",
+    "writer",
+];
+
+fn make_project() -> Vec<Entry> {
+    let mut t = Tree { random: Random::new(20_251_221), entries: Vec::new() };
+    // Source code: many small files that shrink well.
+    t.folder("src", 1);
+    for module in ["audio", "core", "editor", "engine", "net", "physics", "render", "scripting", "ui", "world"] {
+        let base = format!("src/{module}");
+        t.folder(&base, 1);
+        for _ in 0..74 {
+            let name = t.name();
+            t.file(format!("{base}/{name}.cpp"), 14_000.0, 0.19);
+            t.file(format!("{base}/{name}.hpp"), 3_600.0, 0.26);
+        }
+        t.folder(&format!("{base}/detail"), 5);
+        for _ in 0..18 {
+            let name = t.name();
+            t.file(format!("{base}/detail/{name}.inl"), 5_200.0, 0.24);
+        }
+    }
+    t.folder("src/render/shaders", 3);
+    for i in 0..96 {
+        let (b, a) = (t.random.pick(&NOUNS), t.random.pick(&NOUNS));
+        t.file(format!("src/render/shaders/{a}_{b}{}", if i % 2 != 0 { ".vert" } else { ".frag" }), 2_900.0, 0.3);
+    }
+
+    // Textures, sprites, photographs.
+    t.folder("assets", 2);
+    t.folder("assets/textures", 2);
+    for set in ["harbour", "interior", "ships", "sky", "terrain"] {
+        let base = format!("assets/textures/{set}");
+        t.folder(&base, 8);
+        for i in 1..=38 {
+            let noun = t.random.pick(&NOUNS);
+            t.file(format!("{base}/{noun}_{i:02}_albedo.png"), 96_000.0, 0.93);
+            t.file(format!("{base}/{noun}_{i:02}_normal.dds"), 170_000.0, 0.52);
+        }
+    }
+    t.folder("assets/reference", 30);
+    for i in 0..64 {
+        t.file_from(format!("assets/reference/IMG_{:04}.jpg", 2217 + i * 3), 310_000.0, 0.985, 20);
+    }
+
+    // Sound.
+    t.folder("assets/audio", 4);
+    t.folder("assets/audio/music", 4);
+    t.folder("assets/audio/effects", 4);
+    for track in [
+        "01 Morning on the quay",
+        "02 Slack water",
+        "03 The long pier",
+        "04 Fog signal",
+        "05 Under way",
+        "06 Night ferry",
+        "07 Lanterns",
+        "08 Home before the tide",
+    ] {
+        t.file_from(format!("assets/audio/music/{track}.flac"), 2_100_000.0, 0.97, 12);
+    }
+    for i in 0..140 {
+        let noun = t.random.pick(&NOUNS);
+        t.file(format!("assets/audio/effects/{noun}_{:02}.wav", i % 12 + 1), 88_000.0, 0.58);
+    }
+
+    // Programs and libraries.
+    t.folder("bin", 1);
+    for name in ["harbour.exe", "harbour-editor.exe", "asset-packer.exe"] {
+        t.file(format!("bin/{name}"), 4_600_000.0, 0.31);
+    }
+    for name in ["physics.dll", "audio.dll", "net.dll", "scripting.dll", "d3dcompiler_47.dll", "freetype.dll"] {
+        t.file(format!("bin/{name}"), 1_400_000.0, 0.34);
+    }
+    t.folder("bin/symbols", 1);
+    for name in ["harbour.pdb", "harbour-editor.pdb", "physics.pdb"] {
+        t.file(format!("bin/symbols/{name}"), 7_200_000.0, 0.17);
+    }
+
+    // Writing, in many languages.
+    t.folder("docs", 6);
+    t.folder("docs/guides", 9);
+    t.folder("docs/meeting notes", 2);
+    for name in [
+        "Getting started.md",
+        "Building on Windows.md",
+        "Level design.md",
+        "Lighting.md",
+        "Sound direction.md",
+        "Release checklist.md",
+        "Style guide.pdf",
+        "Contract - final (signed).pdf",
+        "Budget 2026.xlsx",
+        "Pitch.pptx",
+    ] {
+        t.file(format!("docs/guides/{name}"), 42_000.0, 0.36);
+    }
+    for month in 1..=12 {
+        for day in [3, 10, 17, 24] {
+            t.file(format!("docs/meeting notes/2025-{month:02}-{day:02}.md"), 6_400.0, 0.38);
+        }
+    }
+    t.folder("localisation", 3);
+    for name in [
+        "English",
+        "Deutsch",
+        "Français",
+        "Español",
+        "Português (Brasil)",
+        "Polski",
+        "Čeština",
+        "Türkçe",
+        "Ελληνικά",
+        "Русский",
+        "Українська",
+        "العربية",
+        "עברית",
+        "हिन्दी",
+        "ไทย",
+        "한국어",
+        "日本語",
+        "简体中文",
+        "繁體中文",
+    ] {
+        t.file(format!("localisation/{name}.json"), 118_000.0, 0.24);
+    }
+    t.folder("localisation/港の歌 - 歌詞と注釈", 14);
+    for name in ["第一章 朝の埠頭", "第二章 霧笛", "第三章 帰港"] {
+        t.file(format!("localisation/港の歌 - 歌詞と注釈/{name}.txt"), 21_000.0, 0.42);
+    }
+
+    // Deep folders and long names.
+    let mut deep = String::from("tools");
+    t.folder(&deep, 5);
+    for part in
+        "asset-pipeline/plugins/texture-compression/vendor/third-party/bc7enc/test-data/expected-output".split('/')
+    {
+        deep = format!("{deep}/{part}");
+        t.folder(&deep, 40);
+        t.file(format!("{deep}/README.md"), 2_800.0, 0.4);
+    }
+    let long = "A very long file name that somebody exported from a presentation tool without ever looking at it - copy (2) \
+                - reviewed.png";
+    t.file(format!("{deep}/{long}"), 640_000.0, 0.96);
+    for i in 1..=60 {
+        t.file(format!("{deep}/case_{i:03}.bin"), 36_000.0, 0.7);
+    }
+    for _ in 0..40 {
+        let name = t.name();
+        t.file(format!("tools/{name}.py"), 5_100.0, 0.27);
+    }
+
+    t.folder("tests", 2);
+    for _ in 0..180 {
+        let name = t.name();
+        t.file(format!("tests/{name}_test.cpp"), 7_400.0, 0.2);
+    }
+    t.folder("tests/empty folder", 60);
+    for (name, size, ratio) in [
+        ("README.md", 7_200.0, 0.4),
+        ("LICENSE.txt", 11_300.0, 0.33),
+        ("CHANGELOG.md", 48_000.0, 0.31),
+        ("CMakeLists.txt", 6_100.0, 0.28),
+        ("harbour.sln", 9_400.0, 0.16),
+        (".gitignore", 900.0, 0.5),
+        ("build.ps1", 3_100.0, 0.4),
+        ("cover.png", 740_000.0, 0.95),
+        ("trailer.mp4", 9_800_000.0, 0.99),
+    ] {
+        t.file(name, size, ratio);
+    }
+    t.take()
+}
+fn project() -> &'static [Entry] {
+    static PROJECT: OnceLock<Vec<Entry>> = OnceLock::new();
+    PROJECT.get_or_init(make_project)
+}
+
+fn huge() -> Vec<Entry> {
+    const ALL: usize = 1_000_000;
+    let (mut out, mut random) = (Vec::with_capacity(ALL), Random::new(7));
+    let folder = |path: &str| {
+        let (path, kind) = (path.into(), EntryKind::Folder);
+        Entry { path, kind, modified: LATEST, attributes: 0x10, ..Default::default() }
+    };
+    let file = |random: &mut Random, path: String, typical: u64, percent: u64| {
+        let size = typical / 2 + random.next() % typical;
+        let modified = LATEST - random.next() % (DAY * 600);
+        let (kind, attributes, checksum) = (EntryKind::File, 0x20, random.next());
+        Entry { path, kind, size, packed: size * percent / 100, modified, attributes, checksum }
+    };
+    out.push(folder("frames"));
+    for i in 0..500_000 {
+        out.push(file(&mut random, format!("frames/frame_{i:06}.png"), 180_000, 94));
+    }
+    out.push(folder("sensors"));
+    for station in 0..498 {
+        let base = format!("sensors/station {station:03}");
+        out.push(folder(&base));
+        for i in 0..1000 {
+            let noun = NOUNS[(random.next() % NOUNS.len() as u64) as usize];
+            let path = format!("{base}/{noun}-{i:03}.{}", if i % 5 != 0 { "csv" } else { "json" });
+            out.push(file(&mut random, path, 24_000, 11));
+        }
+    }
+    while out.len() < ALL {
+        let path = format!("sensors/summary {}.log", out.len());
+        out.push(file(&mut random, path, 9_000, 9));
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+// ---- pretend work
+
+/// Counts up to `total` bytes over `seconds`, with a speed that wanders, naming files as it goes.
+struct Work<'a> {
+    phase: Phase,
+    total: u64,
+    ratio: f64,
+    files: u32,
+    seconds: f64,
+    progress: Option<ProgressFn<'a>>,
+    stop: &'a StopToken,
+}
+impl Work<'_> {
+    /// `name(i)` gives the i-th file; `at_file(i)` may stop the work by returning false.
+    fn run(&self, name: impl Fn(u32) -> String, mut at_file: impl FnMut(u32) -> bool) -> bool {
+        let (start, mut paused, mut last_file) = (Instant::now(), Duration::ZERO, 0);
+        loop {
+            if self.stop.stopped() {
+                return false;
+            }
+            let t = ((start.elapsed() - paused).as_secs_f64() / self.seconds).min(1.0);
+            let wander = 0.035 * (t * 9.4248).sin() * (1.0 - t) + 0.02 * (t * 25.1327).sin() * (1.0 - t);
+            let done = if t >= 1.0 { 1.0 } else { (t + wander).clamp(0.0, 1.0) };
+            let file = self.files.min((done * f64::from(self.files)) as u32);
+            while last_file < file {
+                let before = Instant::now();
+                if !at_file(last_file) {
+                    return false;
+                }
+                paused += before.elapsed();
+                last_file += 1;
+            }
+            let bytes_done = (done * self.total as f64) as u64;
+            if let Some(progress) = self.progress {
+                progress(&Progress {
+                    phase: if t >= 1.0 { Phase::Finishing } else { self.phase },
+                    bytes_total: self.total,
+                    bytes_done,
+                    bytes_packed: (bytes_done as f64 * self.ratio) as u64,
+                    files_total: self.files,
+                    files_done: file,
+                    seconds: start.elapsed().as_secs_f64(),
+                    current: if self.files > 0 { name(file.min(self.files - 1)) } else { String::new() },
+                });
+            }
+            if t >= 1.0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+fn cancelled<T>() -> Result<T> {
+    Err(Errc::Cancelled.into())
+}
+fn duration_for(path: &Path, normal: f64) -> f64 {
+    if says(path, "quick") { 0.3 } else { normal }
+}
+
+// ---- what happened to archives in this process, so that opening them again shows it
+
+#[derive(Default)]
+struct Edits {
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+/// What an archive is, by its name or by how it was created.
+#[derive(Clone, Default)]
+struct Nature {
+    format: Format,
+    password: String,
+}
+#[derive(Default)]
+struct Memory {
+    edits: HashMap<String, Edits>,
+    created: HashMap<String, Nature>,
+}
+fn memory() -> MutexGuard<'static, Memory> {
+    static MEMORY: OnceLock<Mutex<Memory>> = OnceLock::new();
+    MEMORY.get_or_init(Mutex::default).lock().unwrap()
+}
+fn nature_of(path: &Path) -> Nature {
+    if let Some(nature) = memory().created.get(&lower(path)) {
+        return nature.clone();
+    }
+    let password = if stem_of(path) == "locked" { "furl" } else { "" };
+    Nature { format: format_of(path).unwrap_or(Format::Other), password: password.into() }
+}
+fn name_of(format: Format, path: &Path) -> String {
+    if let Some(info) = find_format(format) {
+        return info.name.into();
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name[name.len() - extension_length(&name) + 1..].to_uppercase();
+    if name == "RAR" { "RAR 5".into() } else { name.replacen('.', ", ", 1) }
+}
+
+fn below(entry: &str, folder: &str) -> bool {
+    entry.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+fn apply_edits(path: &Path, entries: &mut Vec<Entry>) {
+    let memory = memory();
+    let Some(edits) = memory.edits.get(&lower(path)) else { return };
+    entries.retain(|e| !edits.removed.iter().any(|gone| below(&e.path, gone)));
+    for added in &edits.added {
+        entries.retain(|e| e.path != *added);
+        entries.push(Entry {
+            path: added.clone(),
+            kind: EntryKind::File,
+            size: 184_000,
+            packed: 61_000,
+            modified: LATEST + 5 * DAY,
+            attributes: 0x20,
+            checksum: 1,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+// ---- the archive
+
+const DAMAGED_FILE: &str = "assets/audio/music/04 Fog signal.flac";
+struct MockArchive {
+    path: PathBuf,
+    info: ArchiveInfo,
+    entries: Vec<Entry>,
+}
+impl MockArchive {
+    fn new(path: &Path, mut entries: Vec<Entry>, format: Format, encrypted: bool) -> Self {
+        let own = format == Format::Furl;
+        let format_name = name_of(format, path);
+        let mut info = ArchiveInfo {
+            format,
+            can_change: format != Format::Other && !says(path, "links") && !says(path, "torn"),
+            encrypted,
+            has_checksums: format != Format::Tar && format_name != "ISO",
+            format_name,
+            ..Default::default()
+        };
+        for e in &mut entries {
+            if !own {
+                e.checksum = 0;
+            }
+            if format == Format::Tar {
+                e.packed = e.size;
+            }
+        }
+        let mut methods: Vec<MethodShare> = Vec::new();
+        for e in &entries {
+            if e.is_folder() {
+                info.folders += 1;
+                continue;
+            }
+            info.files += 1;
+            info.bytes_unpacked += e.size;
+            info.bytes_packed += e.packed;
+            let ratio = if e.size != 0 { e.packed as f64 / e.size as f64 } else { 0.0 };
+            let name = match () {
+                _ if format == Format::Zip => {
+                    if ratio > 0.9 {
+                        "Stored"
+                    } else {
+                        "Deflate"
+                    }
+                }
+                _ if !own => &info.format_name,
+                _ if ratio > 0.9 => "Stored",
+                _ if ratio > 0.45 => "Picture and sound",
+                _ if e.path.ends_with(".exe") || e.path.ends_with(".dll") => "Executable",
+                _ => "Text",
+            };
+            let i = methods.iter().position(|m| m.name == name).unwrap_or_else(|| {
+                methods.push(MethodShare { name: name.into(), ..Default::default() });
+                methods.len() - 1
+            });
+            methods[i].bytes_in += e.size;
+            methods[i].bytes_packed += e.packed;
+        }
+        methods.sort_by_key(|m| std::cmp::Reverse(m.bytes_in));
+        info.methods = methods;
+        info.bytes_packed += 412 + u64::from(info.files) * if own { 6 } else { 600 };
+        if info.files > 0 && find_format(format).is_some_and(|f| f.comments) {
+            info.comment = "Nightly build of the harbour project, with symbols.".into();
+        }
+        if own {
+            info.created = LATEST + 3 * DAY;
+            info.format_version = 1;
+            info.blocks = (info.bytes_unpacked / (4 << 20)) as u32 + u32::from(info.files > 0);
+            info.bytes_deduplicated = info.bytes_unpacked / 37;
+        }
+        Self { path: path.into(), info, entries }
+    }
+    fn files_in(&self, which: &[u32]) -> Vec<u32> {
+        let all = 0..self.entries.len() as u32;
+        let wanted = |i: &u32| {
+            let e = &self.entries[*i as usize];
+            !e.is_folder()
+                && (which.is_empty() || which.iter().any(|&w| below(&e.path, &self.entries[w as usize].path)))
+        };
+        all.filter(wanted).collect()
+    }
+}
+impl Archive for MockArchive {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn info(&self) -> &ArchiveInfo {
+        &self.info
+    }
+    fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    fn extract(
+        &self, which: &[u32], destination: &Path, options: &ExtractOptions<'_>, progress: Option<ProgressFn<'_>>,
+        stop: &StopToken,
+    ) -> Result<Stats> {
+        let (start, files) = (Instant::now(), self.files_in(which));
+        let of = |i: u32| &self.entries[files[i as usize] as usize];
+        let total = files.len() as u32;
+        let mut stats = Stats { files: total, ..Default::default() };
+        for i in 0..total {
+            stats.bytes_in += of(i).size;
+            stats.bytes_packed += of(i).packed;
+        }
+        let clean = says(&self.path, "clean") || total == 1;
+        let work = Work {
+            phase: Phase::Extracting,
+            total: stats.bytes_in,
+            ratio: if stats.bytes_in != 0 { stats.bytes_packed as f64 / stats.bytes_in as f64 } else { 1.0 },
+            files: total,
+            seconds: if total == 1 { 0.12 } else { duration_for(&self.path, 4.0) },
+            progress,
+            stop,
+        };
+        let mut skipped = Vec::new();
+        let finished = work.run(
+            |i| of(i).path.clone(),
+            |i| {
+                let e = of(i);
+                let target = destination.join(e.path.rsplit('/').next().unwrap());
+                let mut skip =
+                    |code, why| skipped.push(Skipped { path: target.clone(), reason: error(code, why, &target, 0) });
+                if says(&self.path, "damaged") && e.path == DAMAGED_FILE {
+                    skip(Errc::Corrupt, "A checksum does not agree.");
+                }
+                // Three files are "already there".
+                let there = !clean && total > 8 && (i == total / 5 || i == total / 3 || i == total / 2);
+                let Some(ask) = options.on_conflict.filter(|_| there) else { return true };
+                let conflict = ConflictInfo {
+                    destination: &target,
+                    existing_size: e.size + e.size / 9,
+                    existing_modified: e.modified - 40 * DAY,
+                    incoming: e,
+                };
+                let choice = ask(&conflict);
+                if choice == Conflict::Skip {
+                    skip(Errc::AlreadyExists, "Kept the file that was already there.");
+                }
+                choice != Conflict::Abort
+            },
+        );
+        if !finished {
+            return cancelled();
+        }
+        if says(&self.path, "torn") && total >= self.info.files {
+            return failed(Errc::Corrupt, "", &self.path, 0);
+        }
+        if !clean && total > 100 {
+            let target = destination.join("bin").join("harbour.exe");
+            let why = "harbour.exe is running. Close it and extract it again.";
+            skipped.push(Skipped { reason: error(Errc::AccessDenied, why, &target, 32), path: target });
+        }
+        stats.skipped = skipped;
+        stats.seconds = start.elapsed().as_secs_f64();
+        Ok(stats)
+    }
+    fn test(&self, progress: Option<ProgressFn<'_>>, stop: &StopToken) -> Result<Stats> {
+        let (start, files, info) = (Instant::now(), self.files_in(&[]), &self.info);
+        let work = Work {
+            phase: Phase::Testing,
+            total: info.bytes_unpacked,
+            ratio: info.bytes_packed as f64 / info.bytes_unpacked.max(1) as f64,
+            files: info.files,
+            seconds: duration_for(&self.path, 2.4),
+            progress,
+            stop,
+        };
+        if !work.run(|i| self.entries[files[i as usize] as usize].path.clone(), |_| true) {
+            return cancelled();
+        }
+        if says(&self.path, "torn") {
+            return failed(Errc::Corrupt, "", &self.path, 0);
+        }
+        if says(&self.path, "damaged") {
+            let why = "Block 17 of 26 does not match its checksum.";
+            return failed(Errc::Corrupt, why, Path::new(DAMAGED_FILE), 0);
+        }
+        Ok(Stats {
+            bytes_in: info.bytes_unpacked,
+            bytes_packed: info.bytes_packed,
+            files: info.files,
+            folders: info.folders,
+            seconds: start.elapsed().as_secs_f64(),
+            skipped: Vec::new(),
+        })
+    }
+    fn read(&self, entry: u32, limit: u64) -> Result<Vec<u8>> {
+        let Some(e) = self.entries.get(entry as usize) else {
+            return failed(Errc::InvalidArgument, "No such entry.", Path::new(""), 0);
+        };
+        Ok(vec![b'~'; e.size.min(limit).min(1 << 20) as usize])
+    }
+}
+
+pub fn open(path: &Path, password: &str, _: &StopToken) -> Result<Box<dyn Archive>> {
+    let stem = stem_of(path);
+    if !is_archive_name(&path.to_string_lossy()) {
+        return failed(Errc::NotAnArchive, "No known signature at the start.", path, 0);
+    }
+    match &stem[..] {
+        "missing" => return failed(Errc::NotFound, "The system cannot find the file specified.", path, 2),
+        "broken" => {
+            let why = "The index does not match its checksum (expected 9F2C 11D0, found 0000 0000).";
+            return failed(Errc::Corrupt, why, path, 0);
+        }
+        "strange" => {
+            return failed(Errc::Unsupported, "This archive uses a method that Furl does not support.", path, 0);
+        }
+        _ => {}
+    }
+    let nature = nature_of(path);
+    if password != nature.password && !nature.password.is_empty() {
+        let code = if password.is_empty() { Errc::PasswordRequired } else { Errc::WrongPassword };
+        return failed(code, "", path, 0);
+    }
+    let mut entries = match &stem[..] {
+        "huge" => huge(),
+        "empty" => Vec::new(),
+        _ => project().to_vec(),
+    };
+    apply_edits(path, &mut entries);
+    Ok(Box::new(MockArchive::new(path, entries, nature.format, !nature.password.is_empty())))
+}
+
+pub fn create(
+    archive: &Path, inputs: &[Input], options: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
+) -> Result<Stats> {
+    let Some(first) = inputs.first() else {
+        return failed(Errc::InvalidArgument, "There is nothing to put into the archive.", Path::new(""), 0);
+    };
+    if says(archive, "full") {
+        return failed(Errc::DiskFull, "There is not enough space on the disk.", archive, 112);
+    }
+    let format = options.format.or_else(|| format_of(archive)).unwrap_or(Format::Furl);
+    let Some(kind) = find_format(format) else {
+        return failed(Errc::Unsupported, "That kind can only be read.", archive, 0);
+    };
+    if !options.password.is_empty() && !kind.passwords {
+        let why = format!("{} archives cannot have a password.", kind.name);
+        return failed(Errc::Unsupported, &why, archive, 0);
+    }
+    let (ratio, pace) = match options.level {
+        _ if format == Format::Tar => (1.0, 1.0),
+        Level::Fast => (0.27, 0.5),
+        Level::Maximum => (0.19, 1.6),
+        _ => (0.21, 1.0),
+    };
+    let (start, names, total) = (Instant::now(), project(), 212 << 20);
+    let mut stats = Stats {
+        files: 1284,
+        folders: 96,
+        bytes_in: total,
+        bytes_packed: (total as f64 * ratio) as u64,
+        ..Default::default()
+    };
+    let work = Work {
+        phase: Phase::Compressing,
+        total,
+        ratio,
+        files: stats.files,
+        seconds: duration_for(archive, 4.0 * pace),
+        progress,
+        stop,
+    };
+    if !work.run(|i| names[i as usize * 3 % names.len()].path.clone(), |_| true) {
+        return cancelled();
+    }
+    if !says(archive, "clean") {
+        for (path, code, os_code) in [
+            ("Outlook.pst", Errc::AccessDenied, 32),
+            ("cache\\index.lock", Errc::AccessDenied, 5),
+            ("Temp\\~WRL2714.tmp", Errc::NotFound, 2),
+        ] {
+            let path = first.source.join(path);
+            stats.skipped.push(Skipped { reason: error(code, "", &path, os_code), path });
+        }
+    }
+    stats.seconds = start.elapsed().as_secs_f64();
+    memory().created.insert(lower(archive), Nature { format, password: options.password.clone() });
+    Ok(stats)
+}
+
+pub fn update(
+    archive: &Path, request: &UpdateRequest, _: &CreateOptions, progress: Option<ProgressFn<'_>>, stop: &StopToken,
+) -> Result<Stats> {
+    if nature_of(archive).format == Format::Other || says(archive, "links") {
+        return failed(Errc::Unsupported, "That one can only be read.", archive, 0);
+    }
+    let (start, total) = (Instant::now(), (request.add.len() as u64 + 1) * 6_400_000);
+    let mut stats = Stats {
+        files: (request.add.len() + request.remove.len()) as u32,
+        bytes_in: total,
+        bytes_packed: total / 4,
+        ..Default::default()
+    };
+    let name = |input: &Input| match &input.archive_path[..] {
+        "" => input.source.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        path => path.into(),
+    };
+    let mut names = request.remove.clone();
+    names.extend(request.add.iter().map(name));
+    if names.is_empty() {
+        names.push("comment".into());
+    }
+    let work = Work {
+        phase: Phase::Compressing,
+        total,
+        ratio: 0.25,
+        files: names.len() as u32,
+        seconds: duration_for(archive, 0.9),
+        progress,
+        stop,
+    };
+    if !work.run(|i| names[i as usize].clone(), |_| true) {
+        return cancelled();
+    }
+    let mut memory = memory();
+    let edits = memory.edits.entry(lower(archive)).or_default();
+    for gone in &request.remove {
+        edits.added.retain(|added| !below(added, gone));
+        edits.removed.push(gone.clone());
+    }
+    for input in &request.add {
+        // One name stands for files that are open in another program.
+        if input.source.ends_with("Outlook.pst") {
+            let path = input.source.clone();
+            stats.skipped.push(Skipped { reason: error(Errc::AccessDenied, "", &path, 32), path });
+            continue;
+        }
+        let name = name(input);
+        edits.removed.retain(|gone| *gone != name);
+        edits.added.push(name);
+    }
+    stats.seconds = start.elapsed().as_secs_f64();
+    Ok(stats)
+}

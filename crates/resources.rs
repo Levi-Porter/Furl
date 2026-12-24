@@ -8,20 +8,26 @@ fn main() {
     let root = here.parent().and_then(Path::parent).unwrap();
     let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
     let icon = root.join("assets/furl.ico");
+    let file_icon = root.join("assets/furl-file.ico");
     let manifest = root.join("crates/furl.manifest");
     println!("cargo:rerun-if-changed=../resources.rs");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", file_icon.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
 
     let (version, about) = (of("CARGO_PKG_VERSION"), of("CARGO_PKG_DESCRIPTION"));
-    let file = if of("CARGO_PKG_NAME") == "furl-cli" { "furl.exe" } else { "FurlApp.exe" };
+    let is_app = of("CARGO_PKG_NAME") == "furl-app";
+    let file = if is_app { "FurlApp.exe" } else { "furl.exe" };
     let name = file.trim_end_matches(".exe");
     let numbers = version.replace('.', ",") + ",0";
     let icon = slashes(&icon);
+    // what .furl files look like in Explorer
+    let file_icon = if is_app { format!("2 ICON \"{}\"", slashes(&file_icon)) } else { String::new() };
     let script = format!(
         r#"#pragma code_page(65001)
 LANGUAGE 9, 1
 1 ICON "{icon}"
+{file_icon}
 1 VERSIONINFO
 FILEVERSION {numbers}
 PRODUCTVERSION {numbers}

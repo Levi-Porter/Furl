@@ -16,8 +16,8 @@ same look. The result replaces it under the same name, format, AppId and update 
   close button asks once more: it must not. Closing while a job runs must feel immediate.
 
 ## Layout
-- `crates/furl-engine`: `base` (C++ `core`), `codec`, `archive`, `api.rs` (C++ `furl.hpp`). `crates/furl-cli`: furl.exe. `crates/furl-app`: to come. `crates/furl-tests`: tests from
-  outside, `FURL_TESTS=long` for the thorough ones.
+- `crates/furl-engine`: `base` (C++ `core`), `codec`, `archive`, `api.rs` (C++ `furl.hpp`). `crates/furl-cli`: furl.exe. `crates/furl-app`: the app, with
+  `--features mock` on a fake engine (`dev/`: pictures and self-test). `crates/furl-tests`: tests from outside, `FURL_TESTS=long` for the thorough ones.
 - The C++ tree stays in the branch until everything is ported, then it is deleted.
 
 ## Conventions
@@ -32,7 +32,7 @@ same look. The result replaces it under the same name, format, AppId and update 
 codecs as a DLL (`python build.py`) and a Rust program that runs both and compares bytes and time: `xref bwt|bwtjob|lzp|quick|runs|samples|...
 files`, with BLOCK, MOST, LANES, EFFORT, KIND, ROUNDS in the environment. `furl-test\prof` is a sampling profiler: `prof -n 40 program arguments...`,
 `-l` for source lines; it needs `_NT_SYMBOL_PATH` to find the names in Rust programs. `cargo fmt` and clippy's configuration do not work on a disk that is mounted
-into a folder: `tools/check.sh` in `furl-test` calls the tools directly.
+into a folder: `tools/check.sh` in `furl-test` calls the tools directly. `tools/shots.py new old` compares two folders of pictures.
 
 ## State
 | Part | State |
@@ -42,6 +42,6 @@ into a folder: `tools/check.sh` in `furl-test` calls the tools directly.
 | archive | done, archives identical to C++ (`furl-test/tools/alike.py`), same speed |
 | archive/other | done, archives identical (`furl-test/tools/others.py`), tests in `crates/furl-tests/tests/formats.rs` |
 | cli | done, same output |
-| app | |
+| app | done: 149 of 204 pictures (`--shot all`) are identical to those of the C++ `ui` build, the others differ in texts, times and on purpose; self-test: 312 checks with the fake engine, 61 with the real one |
 | tests, fuzzers, benches | |
 | installer, release script, CI, documents | |
