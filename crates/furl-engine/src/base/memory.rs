@@ -70,11 +70,11 @@ thread_local! {
 }
 
 /// Tests let requests fail with this.
-#[cfg(feature = "faults")]
+#[cfg(feature = "testing")]
 pub static REFUSE: OnceLock<fn(usize) -> bool> = OnceLock::new();
 #[inline(always)]
 fn refused(_bytes: usize) -> bool {
-    #[cfg(feature = "faults")]
+    #[cfg(feature = "testing")]
     if let Some(f) = REFUSE.get() {
         return f(_bytes);
     }

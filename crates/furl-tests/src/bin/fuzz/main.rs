@@ -1,0 +1,244 @@
+//! Hostile archives: takes good ones, spoils them in ways that leave every checksum right, and watches what the engine
+//! makes of them. It may refuse them. It must not crash, hang, eat up the memory, write outside the chosen folder, panic,
+//! or report success when something is missing or wrong.
+//!
+//! ```text
+//! cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|formats] [--case N] [--from N]
+//!            [--threads N] [--processors N] [--patience SECONDS] [--memory MB] [--folder PATH] [--keep] [--stay]
+//!
+//! --processors  stay on so many       --patience, --memory  what a case may take      --folder  where to work
+//! --keep        in "furl-fuzz" there, which stays             --stay  wait for a debugger when something hangs
+//!
+//! attacks   archives made by hand, one for every trick that came to mind, and a system that fails
+//! codecs    spoiled input for each decoder on its own, between pages that nobody may touch
+//! archives  random damage to the blocks, index, header and names of whole archives
+//! formats   ZIP, TAR, GZIP and 7z files put together from random parts; FURL_WITHOUT_7ZIP=1 as for the tests
+//! ```
+//!
+//! A failure prints the command that repeats it. When the process dies, "now.txt" in its folder says what it was doing.
+mod attacks;
+mod codecs;
+mod damage;
+mod desk;
+mod faults;
+mod formats;
+mod model;
+mod vandal;
+mod watch;
+
+use std::process::exit;
+use std::time::Instant;
+use std::{env, fs, path::PathBuf};
+
+use furl_engine::Level;
+use furl_engine::archive::io;
+use furl_engine::base::memory;
+use furl_tests::{Content, Kind, Rng};
+
+use desk::{Desk, Expected};
+use model::{Base, NewFile, honestly, make_base, unlikely, write};
+use vandal::Vandal;
+use watch::{Options, begin_story, clear, literal, note, options, print_tally, run_cases};
+
+/// Archives to begin with, with something for every lane.
+fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
+    use Kind::*;
+    use Level::*;
+    // The first files are as large as can be, and of the first kinds, so that every lane has something to do.
+    let mut files = |count: usize, most: usize, kinds: &[Kind]| -> Vec<NewFile> {
+        let folders = ["", "docs/", "docs/deep/er/", "src/a b c/"];
+        (0..count)
+            .map(|i| {
+                let first = i < 2;
+                let kind = if first { kinds[i % kinds.len()] } else { *rng.pick(kinds) };
+                let size = if first { most } else { rng.size(most) };
+                let (folder, end) = (*rng.pick(&folders), *rng.pick(&[".txt", ".dat"]));
+                NewFile::new(format!("{folder}file {i}{end}"), c.make(kind, size))
+            })
+            .collect()
+    };
+    let all = Kind::ALL;
+    let mut of = |name, count, most, kinds: &[Kind], level| {
+        let password = if name == "encrypted" { "secret" } else { "" };
+        make_base(name, &files(count, most, kinds), level, password)
+    };
+    let mut list = vec![
+        of("text", 12, 200_000, &[Text, Code], Balanced),
+        of("UTF-16", 8, 300_000, &[Wide, Wide, Text], Balanced),
+        of("UTF-16, fast", 4, 500_000, &[Wide], Fast),
+        of("tables", 5, 300_000, &[Table], Balanced),
+        of("programs", 6, 500_000, &[Program], Balanced),
+        of("programs, fast", 4, 700_000, &[Program], Fast),
+        of("sound and pictures", 6, 400_000, &[Sound, Picture], Balanced),
+        of("random", 6, 100_000, &[Random], Balanced),
+        of("photographs", 4, 1_200_000, &[Dense], Balanced),
+        of("repeats", 8, 200_000, &[Repeats, Zeros], Balanced),
+        of("mixed", 20, 100_000, &all, Fast),
+        of("mixed, smallest", 8, 150_000, &all, Maximum),
+        of("mixed, stored", 10, 50_000, &all, Store),
+        of("many", 120, 3_000, &all, Balanced),
+        of("encrypted", 8, 60_000, &all, Balanced),
+    ];
+    let mut holes = files(8, 80_000, &[Text, Code, Table, Program, Random]);
+    (holes[3].locked, holes[6].locked) = (true, true);
+    list.push(make_base("holes", &holes, Balanced, ""));
+    let folders = ["a/", "a/b/", "nothing", "c/d"].map(|name| NewFile::new(name, Vec::new()));
+    list.push(make_base("folders", &folders, Balanced, ""));
+    // enough programs for several LZ blocks, most of which a single file does not need
+    let libraries: Vec<_> =
+        (0..8).map(|i| NewFile::new(format!("lib {i}.dll"), c.make(Program, 300_000 + 25_000 * i))).collect();
+    list.push(make_base("libraries", &libraries, Fast, ""));
+    let small = list.len();
+    if !options().quick {
+        // several blocks per lane, which refer to each other, and enough text for teams of threads
+        let mut of = |name, files: &[(&str, Kind, usize)], level| {
+            let files: Vec<_> = files.iter().map(|(name, kind, n)| NewFile::new(*name, c.make(*kind, *n))).collect();
+            make_base(name, &files, level, "")
+        };
+        let big = [
+            ("book.txt", Text, 9_000_000),
+            ("lib.dll", Program, 3_500_000),
+            ("log.txt", Code, 6_000_000),
+            ("table.bin", Table, 2_000_000),
+            ("photo", Dense, 3_000_000),
+            ("song.wav", Sound, 2_000_000),
+        ];
+        list.push(of("big", &big, Balanced));
+        let big = [("lib.dll", Program, 5_000_000), ("copies", Repeats, 2_500_000), ("log.txt", Code, 3_000_000)];
+        list.push(of("big, fast", &big, Fast));
+    }
+    (list, small)
+}
+
+fn archives(seconds: f64) {
+    let mut rng = Rng::from(options().seed);
+    let mut content = Content::new("archives");
+    let (bases, small) = bases(&mut content, &mut rng);
+    let mut blocks = std::collections::BTreeMap::new();
+    for b in bases.iter().flat_map(|b| &b.model.index.groups).flat_map(|g| &g.blocks) {
+        *blocks.entry(format!("{:?}", b.codec)).or_insert(0) += 1;
+    }
+    println!("beginning with {} archives, blocks: {blocks:?}", bases.len());
+    let desk = Desk::new();
+    let all = Expected { good: true, all_steps: true, refused: false };
+    // first as they are: what cannot be put together again says nothing about the engine
+    if options().one.is_none() && options().from == 0 {
+        for b in &bases {
+            begin_story(&format!("the unspoiled archive \"{}\"", b.name));
+            let mut m = b.model.clone();
+            desk.try_everything(&write(&mut m, &mut honestly), &m.password, &mut rng, all);
+        }
+    }
+    run_cases("archives", seconds, |rng| {
+        if rng.one_in(8) {
+            note("an unlikely archive");
+            memory::trim();
+            content.rng = Rng::from(rng.number());
+            let file = write(&mut unlikely::make(&mut content, rng), &mut honestly);
+            let expected = Expected { all_steps: rng.one_in(2), ..all };
+            return desk.try_everything(&file, "", rng, expected);
+        }
+        let most = if rng.one_in(25) { bases.len() } else { small };
+        let b = &bases[rng.below(most)];
+        note(format!("\"{}\"", b.name));
+        memory::trim(); // so that every case is charged for what it takes itself
+        let mut v = Vandal::new(b, rng);
+        let file = v.work();
+        let password = std::mem::take(&mut v.model.password);
+        desk.try_everything(&file, &password, rng, Expected::default());
+    });
+    print_tally();
+}
+
+fn read_options() -> Options {
+    let mut o = Options {
+        seed: 1,
+        seconds: 60.0,
+        quick: false,
+        keep: false,
+        stay: false,
+        only: String::new(),
+        one: None,
+        from: 0,
+        threads: 8,
+        processors: 0,
+        patience: 20.0,
+        memory: 3000,
+        folder: env::temp_dir(),
+    };
+    let mut args = env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = || {
+            args.next().unwrap_or_else(|| {
+                println!("{a} needs a value");
+                exit(1);
+            })
+        };
+        fn number<T: std::str::FromStr>(s: String) -> T {
+            s.parse().unwrap_or_else(|_| {
+                println!("{s} is not a number");
+                exit(1);
+            })
+        }
+        match a.as_str() {
+            "--quick" => (o.quick, o.seconds) = (true, 3.0),
+            "--keep" => o.keep = true,
+            "--stay" => o.stay = true,
+            "--seconds" => o.seconds = number(value()),
+            "--seed" => o.seed = number(value()),
+            "--only" => o.only = value(),
+            "--case" => o.one = Some(number(value())),
+            "--from" => o.from = number(value()),
+            "--threads" => o.threads = number(value()),
+            "--processors" => o.processors = number(value()),
+            "--patience" => o.patience = number(value()),
+            "--memory" => o.memory = number(value()),
+            // gets a folder of ours: it is cleared in the end
+            "--folder" => o.folder = std::path::absolute(PathBuf::from(value())).unwrap(),
+            _ => {
+                println!("unknown: {a}");
+                exit(1);
+            }
+        }
+    }
+    let name = if o.keep { "furl-fuzz".into() } else { format!("furl-fuzz-{}", std::process::id()) };
+    o.folder.push(name);
+    o
+}
+
+fn main() {
+    let start = Instant::now();
+    _ = watch::OPTIONS.set(read_options());
+    let o = options();
+    fs::create_dir_all(literal(&o.folder)).unwrap();
+    watch::keep_story_in(&o.folder.join("now.txt"));
+    faults::install();
+    io::set_part_size(1 << 20);
+    watch::watch_for_crashes();
+    watch::behave();
+    watch::limit_memory((o.memory + 5000) << 20);
+    watch::start_watching();
+    println!("seed {}", o.seed);
+    let stage = |name: &str, share: f64, run: &dyn Fn(f64)| {
+        if o.only.is_empty() || o.only == name {
+            run(if o.only.is_empty() { o.seconds * share } else { o.seconds });
+        }
+    };
+    stage("attacks", 0.0, &|_| attacks::run());
+    stage("codecs", 0.25, &codecs::run);
+    stage("archives", 0.5, &archives);
+    stage("formats", 0.25, &formats::run);
+    let (failed, checks, seconds) = (watch::failures(), watch::checks(), start.elapsed().as_secs_f64());
+    if failed != 0 {
+        println!("{failed} of {checks} checks FAILED, {seconds:.1} s");
+    } else {
+        println!("all {checks} checks passed, {seconds:.1} s");
+    }
+    if !o.keep {
+        _ = env::set_current_dir(env::temp_dir());
+        watch::let_go_of_story();
+        clear(&literal(&o.folder));
+        _ = fs::remove_dir(literal(&o.folder));
+    }
+    exit(i32::from(failed != 0));
+}

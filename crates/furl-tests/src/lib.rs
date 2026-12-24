@@ -4,10 +4,12 @@
 //! `FURL_WITHOUT_7ZIP=1` there is no 7z.dll, so that the library of Windows has to do everything.
 pub mod content;
 pub mod folders;
+pub mod guarded;
 pub mod handmade;
 
 pub use content::*;
 pub use folders::*;
+pub use guarded::Guarded;
 
 use std::env::var;
 
@@ -49,6 +51,16 @@ impl Rng {
     }
     pub fn below(&mut self, n: usize) -> usize {
         (self.number() % n as u64) as usize
+    }
+    /// Any size up to `most`, small ones as likely as big ones.
+    pub fn size(&mut self, most: usize) -> usize {
+        let bits = 1 + self.below(24);
+        self.below(most.min(1 << bits) + 1)
+    }
+    pub fn shuffle<T>(&mut self, list: &mut [T]) {
+        for i in (1..list.len()).rev() {
+            list.swap(i, self.below(i + 1));
+        }
     }
     pub fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0

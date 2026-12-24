@@ -8,6 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# What the fuzzer needs. The programs never have it: they are built on their own.
+fuzz = ["furl-engine/testing"]
+
+[[bin]]
+name = "fuzz"
+required-features = ["fuzz"]
+test = false
+
 [dependencies]
 furl-engine.workspace = true
 
@@ -18,8 +27,16 @@ features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ]
 

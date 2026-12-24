@@ -6,6 +6,8 @@
 mod decode;
 mod encode;
 mod lists;
+#[cfg(feature = "testing")]
+pub mod odd;
 pub(super) mod search;
 
 pub use decode::decode;

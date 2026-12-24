@@ -102,7 +102,7 @@ unsafe fn parse_fast(
     base: *const u8, n: u32, before: usize, hints: &[FarMatch], sink: &mut dyn SequenceSink, ws: &mut Parsing,
 ) -> u32 {
     // enough entries to remember a good part of the block, few enough to stay close to the processor
-    let bits = (log2_floor(n).wrapping_sub(3) + if n >= 1 << 19 { 0 } else { 1 }).clamp(10, 16);
+    let bits = log2_floor(n).wrapping_sub(if n >= 1 << 19 { 3 } else { 2 }).clamp(10, 16);
     ws.tables.resize(2 << bits);
     ws.tables.fill_with_zeros();
     let t4 = ws.tables.mut_ptr();

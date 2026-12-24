@@ -190,6 +190,7 @@ impl Port for SymbolSink {
     #[inline(always)]
     fn open(&mut self, symbols: usize) -> SinkCursor {
         if self.intervals.capacity() < self.size + symbols {
+            self.intervals.resize(self.size); // it does not know how much of it is in use
             self.intervals.grow((self.size + symbols).max(Self::FIRST_CAPACITY));
         }
         SinkCursor { next: unsafe { self.intervals.mut_ptr().add(self.size) } }
@@ -205,6 +206,7 @@ impl Cursor for SinkCursor {
     fn code(&mut self, cdf: __m256i, symbol: u32) -> u32 {
         debug_assert!(symbol < 16);
         let (low, high) = bounds(cdf, symbol);
+        debug_assert!(low < high && high <= PROB_ONE, "{symbol}: {low} {high}");
         unsafe {
             *self.next = low | high.wrapping_sub(low) << 16;
             self.next = self.next.add(1);

@@ -3,7 +3,7 @@ use core::arch::x86_64::*;
 
 use super::models::*;
 use super::parse::{BIT, SequenceSink, log2_16, parse};
-use super::{Effort, FarMatch, Sequence, Workspace, bound};
+use super::{Effort, FarMatch, Parsing, Sequence, Workspace, bound};
 use crate::base::{Buffer, SLACK, likely, load, log2_floor, store, unlikely};
 use crate::codec::cdf::{Cdf16, Coded, Collector, FLOOR, Models, PROB_ONE, RansReader, WEIGHT_SUM, ramp};
 
@@ -883,11 +883,37 @@ unsafe fn known_in(known: &mut Buffer<u8>, n: usize) -> *mut u8 {
 pub unsafe fn encode(
     stream: *const u8, begin: usize, end: usize, far: &[FarMatch], effort: Effort, out: *mut u8, ws: &mut Workspace,
 ) -> usize {
-    let n = end - begin;
+    let (block, n) = (stream.add(begin), end - begin);
+    encode_with(block, n, effort, out, ws, |encoder, prices, room| {
+        parse(block, n as u32, begin, far, effort, encoder, prices, room)
+    })
+}
+
+/// Codes a block as the sequences say, however senseless they are: the last one has the length 0. For tests: spoiled bits
+/// alone never get past the check at the end of a segment.
+///
+/// # Safety
+/// As for `encode()`. The sequences cover n bytes.
+#[cfg(feature = "testing")]
+pub unsafe fn encode_sequences(
+    block: *const u8, n: usize, list: &[Sequence], out: *mut u8, ws: &mut Workspace,
+) -> usize {
+    let (last, list) = list.split_last().unwrap();
+    encode_with(block, n, Effort::Fast, out, ws, |encoder, _, _| {
+        encoder.take(list);
+        last.literals
+    })
+}
+
+/// `parse` hands the sequences to the encoder and returns how many literals are left behind them.
+#[inline(always)]
+unsafe fn encode_with(
+    block: *const u8, n: usize, effort: Effort, out: *mut u8, ws: &mut Workspace,
+    parse: impl FnOnce(&mut BlockEncoder, *mut u8, &mut Parsing) -> u32,
+) -> usize {
     if n == 0 {
         return 0;
     }
-    let block = stream.add(begin);
     // two symbols for every literal, and for a sequence, which may cover just two bytes, whatever it can take
     let events = SEGMENT_EVENTS.min(n * SEQUENCE_EVENTS / MIN_MATCH as usize) + SEQUENCE_EVENTS;
     let listed = (events / 2).min(n) + 8; // literals are listed in groups of eight
@@ -928,7 +954,7 @@ pub unsafe fn encode(
         sequence_count: 0,
         token_step: 0,
     };
-    let rest = parse(block, n as u32, begin, far, effort, &mut encoder, prices, &mut ws.parsing);
+    let rest = parse(&mut encoder, prices, &mut ws.parsing);
     let stop = encoder.finish(rest as usize);
     if stop.is_null() { 0 } else { stop.offset_from(out) as usize }
 }

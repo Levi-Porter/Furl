@@ -1,0 +1,485 @@
+//! Spoiled input for each decoder on its own, between pages that nobody may touch.
+use std::ptr::null;
+use std::thread;
+
+use furl_engine::archive::decode::unpack_small;
+use furl_engine::archive::group::pack_small;
+use furl_engine::base::pool::Pool;
+use furl_engine::base::{Buffer, SLACK};
+use furl_engine::codec::exe::{self, Region};
+use furl_engine::codec::quick::odd::odd_block;
+use furl_engine::codec::samples::{self, Shape};
+use furl_engine::codec::text::lzp;
+use furl_engine::codec::text::wide::{narrow, narrow_bound, widen};
+use furl_engine::codec::text::words::{self, Dictionary, WordCounter};
+use furl_engine::codec::{bwt, lz, quick, runs};
+use furl_tests::{Content, Kind, Rng};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
+
+use crate::damage::{below, odd_number, spoil_bytes};
+use crate::model::{Bytes, odd_sequences, with_slack, write_sequences};
+use crate::watch::{begin_case, check, count, die, end_case, note, options, print_tally, run_cases};
+
+/// Memory between two pages that nobody may touch. It is handed out so that it lies directly at one of them: then the
+/// smallest step too far ends the process.
+struct Fence {
+    base: *mut u8,
+    size: usize,
+}
+impl Fence {
+    const PAGE: usize = 4096;
+    fn new() -> Self {
+        let size = 1_504_256;
+        unsafe {
+            let base = VirtualAlloc(null(), size + 2 * Self::PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            let inside = VirtualAlloc(base.add(Self::PAGE).cast(), size, MEM_COMMIT, PAGE_READWRITE);
+            if base.is_null() || inside.is_null() {
+                die("no memory for the fences", 1);
+            }
+            Self { base, size }
+        }
+    }
+    /// Room for n bytes, mostly at the back.
+    fn place(&self, n: usize, rng: &mut Rng) -> *mut u8 {
+        if n > self.size {
+            die(format!("a fence is too small for {n} bytes"), 1);
+        }
+        self.base.wrapping_add(Self::PAGE + if rng.one_in(8) { 0 } else { self.size - n })
+    }
+    /// Only the bytes.
+    fn exactly(&self, b: &[u8], rng: &mut Rng) -> &[u8] {
+        let p = self.place(b.len(), rng);
+        unsafe {
+            b.as_ptr().copy_to_nonoverlapping(p, b.len());
+            std::slice::from_raw_parts(p, b.len())
+        }
+    }
+    /// The bytes, followed by the slack that every decoder may look at but must not rely on.
+    fn with_slack(&self, b: &[u8], rng: &mut Rng) -> *const u8 {
+        let p = self.place(b.len() + SLACK, rng);
+        unsafe {
+            b.as_ptr().copy_to_nonoverlapping(p, b.len());
+            p.add(b.len()).write_bytes(rng.number() as u8, SLACK);
+        }
+        p
+    }
+}
+
+struct Vocabulary {
+    words: Bytes,
+    tokens: Bytes,
+    text: Bytes,
+}
+fn vocabulary(text: Bytes, separators: bool, rng: &mut Rng, pool: &Pool) -> Vocabulary {
+    let input = with_slack(&text);
+    let mut counts = WordCounter::default();
+    for part in input.chunks(words::MOST) {
+        unsafe { counts.add(part, separators) };
+    }
+    let counts = [counts];
+    // in so little text not every word occurs twenty times
+    let mut least = 1 + rng.below(20) as u32;
+    let mut d = Dictionary::build(&counts, 1, least, pool).unwrap();
+    while d.is_empty() && least > 1 {
+        least /= 2;
+        d = Dictionary::build(&counts, 1, least, pool).unwrap();
+    }
+    if d.is_empty() {
+        die("no words found", 1);
+    }
+    let mut tokens = Buffer::<u8>::with_size(Dictionary::bound(text.len()));
+    let n = unsafe { d.encode(&input, separators, tokens.mut_ptr()) };
+    Vocabulary { words: d.serialize(), tokens: tokens[..n].to_vec(), text }
+}
+
+const MOST: usize = 300_000;
+struct Codecs {
+    content: Content,
+    vocabularies: Vec<Vocabulary>,
+    source: Fence,
+    second: Fence,
+    target: Fence,
+}
+
+/// Most input is damaged. What is not has to come out right.
+fn spoil(b: &mut Bytes, rng: &mut Rng) -> bool {
+    if rng.one_in(10) {
+        return false;
+    }
+    let before = b.clone();
+    for _ in 0..1 + rng.below(3) {
+        spoil_bytes(b, rng);
+    }
+    b.truncate(2 * MOST);
+    *b != before
+}
+fn judge(what: &str, ok: bool, spoiled: bool, got: &[u8], wanted: &[u8]) {
+    count(format!(
+        "{what}, {}",
+        match (spoiled, ok) {
+            (false, _) => "good",
+            (true, true) => "spoiled but accepted",
+            (true, false) => "spoiled",
+        }
+    ));
+    if !spoiled {
+        check(ok && got == wanted, format!("{what}: good data does not come back"));
+    }
+}
+unsafe fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    std::slice::from_raw_parts(p, n)
+}
+
+impl Codecs {
+    fn some_data(&mut self, rng: &mut Rng, most: usize) -> Bytes {
+        let size = 1 + rng.size(most);
+        self.content.any(size)
+    }
+    fn one(&mut self, rng: &mut Rng) {
+        let cases = [
+            Self::runs,
+            Self::sorted,
+            Self::repeats,
+            Self::words,
+            Self::lz,
+            Self::lz,
+            Self::code,
+            Self::code,
+            Self::quick,
+            Self::quick,
+            Self::samples,
+            Self::small,
+            Self::wide,
+        ];
+        unsafe { rng.pick(&cases)(self, rng) };
+    }
+
+    unsafe fn runs(&mut self, rng: &mut Rng) {
+        note("runs");
+        let data = self.some_data(rng, 40_000);
+        let (input, mut space) = (with_slack(&data), runs::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(runs::bound(data.len()));
+        let size = runs::encode(input.ptr(), data.len(), out.mut_ptr(), &mut space);
+        let mut coded = out[..size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = data.len();
+        if rng.one_in(8) {
+            n = 1 + rng.size(60_000);
+            spoiled |= n != data.len();
+        }
+        let to = self.target.place(n, rng);
+        let ok = runs::decode(self.source.with_slack(&coded, rng), coded.len(), to, n, &mut space);
+        judge("runs", ok, spoiled, bytes(to, n), &data);
+    }
+
+    unsafe fn sorted(&mut self, rng: &mut Rng) {
+        note("block sort");
+        let data = if rng.one_in(40) { self.content.any(1_000_000) } else { self.some_data(rng, 60_000) };
+        let most = if rng.one_in(2) { bwt::MAX_LANES } else { 8 };
+        let mut starts = vec![0; 1 + rng.below(most)];
+        let (input, mut space) = (with_slack(&data), bwt::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(data.len());
+        bwt::forward(input.ptr(), data.len(), out.mut_ptr(), &mut starts, &mut space);
+        let mut text = out.to_vec();
+        let mut spoiled = !rng.one_in(4) && spoil(&mut text, rng);
+        if text.is_empty() {
+            return;
+        }
+        let n = text.len();
+        if rng.one_in(2) {
+            let s = rng.below(starts.len());
+            let s = &mut starts[s];
+            let old = *s;
+            *s = if rng.one_in(2) { odd_number(old.into(), rng) as u32 } else { rng.below(n + 1) as u32 };
+            note(format!("start {old} -> {s}"));
+            spoiled |= *s != old;
+        }
+        let from = self.source.with_slack(&text, rng);
+        let to = self.target.place(n + SLACK, rng);
+        let ok = bwt::inverse(from, n, &starts, to, &mut space);
+        judge("block sort", ok, spoiled, bytes(to, n), &data);
+        if !rng.one_in(6) {
+            return;
+        }
+        // the same by several threads: also for damaged data, their number must not make a difference
+        note("by several threads");
+        let mut other = Buffer::<u8>::with_size(n);
+        let mut space = bwt::Workspace::default();
+        let job = bwt::InverseJob::new(from, n, &starts, other.mut_ptr(), &mut space, rng.one_in(2));
+        thread::scope(|s| (0..3).for_each(|_| _ = s.spawn(|| job.work())));
+        check(job.finish() == ok, "several threads judge differently than one");
+        if ok && n < 700_000 {
+            check(other[..] == *bytes(to, n), "several threads get something else than one");
+        }
+    }
+
+    unsafe fn repeats(&mut self, rng: &mut Rng) {
+        note("repeats");
+        let data = self.some_data(rng, 60_000);
+        let (input, mut space) = (with_slack(&data), lzp::Workspace::default());
+        let mut out = Buffer::<u8>::with_size(lzp::bound(data.len()));
+        let shortest = 8 * (4 + rng.below(60)) as u32;
+        let size = lzp::encode(input.ptr(), data.len(), shortest, out.mut_ptr(), &mut space, false);
+        let mut coded = out[..size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        // escapes with lengths that nobody would write
+        if rng.one_in(2) && coded.len() > 40 {
+            spoiled = true;
+            for _ in 0..1 + rng.below(20) {
+                let at = 2 + rng.below(coded.len() - 6);
+                note(format!("escape at {at}"));
+                coded[at] = coded[0];
+                coded[at + 1..at + 4].fill_with(|| rng.number() as u8);
+            }
+        }
+        let capacity = if rng.one_in(2) { data.len() } else { rng.size(MOST) };
+        let to = self.target.place(capacity + SLACK, rng);
+        let n = lzp::decode(self.source.with_slack(&coded, rng), coded.len(), to, capacity, &mut space);
+        check(n.is_none_or(|n| n <= capacity), "repeats: more bytes than there is room for");
+        let got = bytes(to, n.unwrap_or(0).min(capacity));
+        judge("repeats", n.is_some(), spoiled || capacity < data.len(), got, &data);
+    }
+
+    unsafe fn wide(&mut self, rng: &mut Rng) {
+        note("UTF-16");
+        let data = if rng.one_in(4) {
+            self.some_data(rng, 60_000)
+        } else {
+            let size = 1 + rng.size(60_000);
+            self.content.make(Kind::Wide, size)
+        };
+        let input = with_slack(&data);
+        let mut out = Buffer::<u8>::with_size(narrow_bound(data.len()));
+        let size = narrow(&input, out.mut_ptr(), &mut Vec::new());
+        if size == 0 {
+            return; // nothing to gain
+        }
+        let mut coded = out[..size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = data.len();
+        if rng.one_in(4) {
+            n = rng.size(MOST);
+            spoiled |= n != data.len();
+        }
+        let to = std::slice::from_raw_parts_mut(self.target.place(n, rng), n);
+        let ok = widen(self.source.exactly(&coded, rng), to);
+        judge("UTF-16", ok, spoiled, to, &data);
+    }
+
+    unsafe fn words(&mut self, rng: &mut Rng) {
+        note("words");
+        let v = rng.pick(&self.vocabularies);
+        let (mut list, mut tokens) = (v.words.clone(), v.tokens.clone());
+        let mut spoiled = rng.one_in(2) && spoil(&mut list, rng);
+        spoiled |= rng.one_in(2) && spoil(&mut tokens, rng);
+        // the list is only read inside its bounds
+        let list = self.source.exactly(&list, rng);
+        let words = Dictionary::parse(list).filter(|w| !w.is_empty());
+        let Some(words) = words else { return judge("words", false, spoiled, &[], &v.text) };
+        if rng.one_in(3) {
+            spoiled = true;
+            tokens.resize(1 + rng.size(5000), 0);
+            let codes = (list.len() - 4).min(255);
+            tokens.fill_with(|| list[4 + rng.below(codes)]);
+        }
+        let mut n = v.text.len();
+        if rng.one_in(4) {
+            n = rng.size(MOST);
+            spoiled |= n != v.text.len();
+        }
+        let to = self.target.place(n, rng);
+        let from = bytes(self.second.with_slack(&tokens, rng), tokens.len());
+        judge("words", words.decode(from, to, n), spoiled, bytes(to, n), &v.text);
+    }
+
+    unsafe fn lz(&mut self, rng: &mut Rng) {
+        note("LZ");
+        let data = self.some_data(rng, 60_000);
+        // the second part of the data is the block, the first is what lies before it
+        let before = if rng.one_in(2) { 0 } else { below(rng, data.len()) };
+        let block = &data[before..];
+        let n = block.len();
+        let mut space = lz::Workspace::default();
+        let (mut coded, mut spoiled);
+        if rng.one_in(3) {
+            note("odd sequences");
+            coded = write_sequences(block, &odd_sequences(n, before, rng, false));
+            spoiled = true;
+            if rng.one_in(4) {
+                spoil(&mut coded, rng);
+            }
+        } else {
+            let input = with_slack(&data);
+            let mut out = Buffer::<u8>::with_size(lz::bound(n));
+            use lz::Effort::*;
+            let effort = *rng.pick(&[Quick, Fast, Normal, Thorough]);
+            let size = lz::encode(input.ptr(), before, data.len(), &[], effort, out.mut_ptr(), &mut space);
+            coded = out[..size].to_vec();
+            spoiled = spoil(&mut coded, rng);
+        }
+        if coded.is_empty() {
+            return;
+        }
+        let all = self.target.place(before + n, rng);
+        data.as_ptr().copy_to_nonoverlapping(all, before);
+        let to = all.add(before);
+        let (mut copies, mut open) = (Vec::new(), false);
+        let from = self.source.with_slack(&coded, rng);
+        let ok = lz::decode(from, coded.len(), to, n, before as u64, &mut copies, &mut open, &mut space);
+        if ok && open {
+            lz::resolve(to, n, &copies);
+        }
+        spoiled |= false;
+        judge("LZ", ok, spoiled, bytes(to, n), block);
+    }
+
+    unsafe fn quick(&mut self, rng: &mut Rng) {
+        note("quick");
+        let mut space = quick::Workspace::default();
+        let (data, mut coded);
+        if rng.one_in(2) {
+            data = self.some_data(rng, 300_000);
+            let input = with_slack(&data);
+            let mut out = Buffer::<u8>::with_size(quick::bound(data.len()));
+            let size = quick::encode(input.ptr(), data.len(), out.mut_ptr(), &mut space);
+            if size == 0 {
+                return; // does not get smaller
+            }
+            coded = out[..size].to_vec();
+        } else {
+            note("odd sequences");
+            let size = 1 + rng.size(600_000);
+            let b = odd_block(size, &mut || rng.number());
+            (data, coded) = (b.content, b.coded);
+        }
+        let mut spoiled = spoil(&mut coded, rng);
+        let mut n = data.len();
+        if rng.one_in(8) {
+            n = 1 + rng.size(quick::MAX_BLOCK);
+            spoiled |= n != data.len();
+        }
+        let to = self.target.place(n, rng);
+        let ok = quick::decode(self.source.with_slack(&coded, rng), coded.len(), to, n, &mut space);
+        judge("quick", ok, spoiled, bytes(to, n), &data);
+    }
+
+    unsafe fn code(&mut self, rng: &mut Rng) {
+        note("programs");
+        let size = 1 + rng.size(200_000);
+        let data = if rng.one_in(8) { self.content.any(size) } else { self.content.make(Kind::Program, size) };
+        let mut regions = Vec::new();
+        let input = with_slack(&data);
+        if !rng.one_in(4) {
+            exe::find_code(&input, rng.number() as u32, &mut regions);
+        } else {
+            // anything can be called code, or a table
+            let mut at = 0;
+            loop {
+                use exe::Kind::*;
+                let shift = rng.below(32);
+                let r = Region {
+                    offset: (at + rng.below(100)) as u32,
+                    size: 1 + rng.size(40_000) as u32,
+                    address: rng.number() as u32 >> shift,
+                    kind: *rng.pick(&[X86, X64, Exceptions, Targets, FlaggedTargets, Relocations]),
+                };
+                at = (r.offset + r.size) as usize;
+                if at > size {
+                    break;
+                }
+                regions.push(r);
+            }
+        }
+        let (mut main, mut side) = (Buffer::<u8>::new(), Vec::new());
+        exe::Encoder::default().encode(&input, &regions, &mut main, &mut side);
+        let (mut main, mut spoiled) = (main.to_vec(), false);
+        if !rng.one_in(3) {
+            note("operands");
+            spoiled |= spoil(&mut side, rng);
+        }
+        if rng.one_in(3) {
+            note("instructions");
+            spoiled |= spoil(&mut main, rng);
+        }
+        let to = self.target.place(size + SLACK, rng);
+        let main = bytes(self.source.with_slack(&main, rng), main.len());
+        let side = bytes(self.second.with_slack(&side, rng), side.len());
+        let ok = exe::Decoder::default().decode(main, side, to, size);
+        judge("programs", ok, spoiled, bytes(to, size), &data);
+    }
+
+    unsafe fn samples(&mut self, rng: &mut Rng) {
+        note("samples");
+        let size = 1 + rng.size(200_000);
+        let data = if rng.one_in(4) {
+            self.content.any(size)
+        } else {
+            let kind = *rng.pick(&[Kind::Sound, Kind::Picture]);
+            self.content.make(kind, size)
+        };
+        let rows = if rng.one_in(4) { samples::MAX_ROW - 31 } else { 1000 } as usize;
+        let mut shape = Shape {
+            width: 1 + rng.below(2) as u8,
+            big: rng.one_in(2),
+            negative: rng.one_in(2),
+            channels: 1 + rng.below(samples::MAX_CHANNELS) as u8,
+            row: if rng.one_in(2) { 0 } else { samples::MIN_ROW + rng.below(rows) as u32 },
+            skip: rng.below(64) as u32,
+        };
+        let mut space = samples::Workspace::default();
+        let mut out = Buffer::<u8>::with_size(samples::bound(size));
+        let coded_size = samples::encode(data.as_ptr(), size, &shape, out.mut_ptr(), &mut space);
+        if !check(coded_size != 0, "samples: cannot be coded") {
+            return;
+        }
+        let mut coded = out[..coded_size].to_vec();
+        let mut spoiled = spoil(&mut coded, rng);
+        if rng.one_in(4) {
+            let old = shape;
+            shape.row = odd_number(shape.row.into(), rng) as u32;
+            shape.channels = rng.below(12) as u8;
+            shape.skip = rng.below(80) as u32;
+            note("another shape");
+            spoiled |= shape != old;
+        }
+        let mut n = size;
+        if rng.one_in(8) {
+            n = 1 + rng.size(MOST);
+            spoiled |= n != size;
+        }
+        let to = self.target.place(n, rng);
+        let from = self.source.with_slack(&coded, rng);
+        let ok = samples::decode(from, coded.len(), to, n, &shape, &mut space);
+        judge("samples", ok, spoiled, bytes(to, n), &data);
+    }
+
+    unsafe fn small(&mut self, rng: &mut Rng) {
+        note("small metadata");
+        let data = self.some_data(rng, 20_000);
+        let mut packed = pack_small(&data);
+        let spoiled = spoil(&mut packed, rng);
+        let back = unpack_small(self.source.exactly(&packed, rng));
+        judge("small metadata", back.is_some(), spoiled, &back.unwrap_or_default(), &data);
+    }
+}
+
+pub fn run(seconds: f64) {
+    let mut rng = Rng::from(options().seed);
+    let mut content = Content::new("codecs");
+    let pool = Pool::new(2).unwrap();
+    let kinds = [Kind::Text, Kind::Code, Kind::Code];
+    let vocabularies = kinds
+        .map(|kind| vocabulary(content.make(kind, 60_000), kind == Kind::Text, &mut rng, &pool))
+        .into_iter()
+        .collect();
+    let (source, second, target) = (Fence::new(), Fence::new(), Fence::new());
+    let mut codecs = Codecs { content, vocabularies, source, second, target };
+    run_cases("codecs", seconds, |rng| {
+        // everything that is random comes from the case, so that it can be repeated alone
+        codecs.content.rng = Rng::from(rng.number());
+        begin_case();
+        codecs.one(rng);
+        end_case();
+    });
+    print_tally();
+}

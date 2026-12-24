@@ -13,8 +13,8 @@ publish.workspace = true
 trace = []
 # Checks every step of the block sort and makes its rare cases common, for tests
 bwt-checks = []
-# Lets tests refuse memory, see base/memory.rs
-faults = []
+# What tests need: memory that can be refused (base/memory.rs), encoders that do whatever they are told (lz, quick)
+testing = []
 
 [dependencies.windows-sys]
 workspace = true

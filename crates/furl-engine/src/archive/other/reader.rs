@@ -168,13 +168,13 @@ impl Gunzip {
         while !first && c == Some(0) {
             c = self.input.byte();
         }
-        if !first && c.is_none() {
+        let Some(c) = c else {
             return match self.input.fault() {
-                Fault::Damaged => Ok(false), // it just ends
+                Fault::Damaged if !first => Ok(false), // it just ends
                 fault => Err(fault),
             };
-        }
-        if c != Some(0x1f) || self.byte()? != 0x8b || self.byte()? != 8 {
+        };
+        if c != 0x1f || self.byte()? != 0x8b || self.byte()? != 8 {
             return Err(Fault::Damaged);
         }
         let flags = self.byte()?;

@@ -266,7 +266,8 @@ pub struct Index {
 
 impl Index {
     // In two halves, because the items are known long before the last group is packed. Numbers of one kind are written
-    // next to each other, which compresses much better than records.
+    // next to each other, which compresses much better than records. Nothing here minds numbers that make no sense: tests
+    // write such archives.
 
     /// The groups, and what concerns the archive as a whole.
     pub fn serialize_groups(&self, out: &mut ByteWriter) {
@@ -297,7 +298,7 @@ impl Index {
             let mut expected = 0;
             for p in pieces() {
                 out.number_signed(p.offset.wrapping_sub(expected) as i64);
-                expected = p.offset + u64::from(p.size);
+                expected = p.offset.wrapping_add(p.size.into());
             }
             for p in pieces() {
                 out.byte(p.transform.into());
@@ -314,10 +315,10 @@ impl Index {
             out.number(g.repeats.len() as u64);
             let mut done = 0;
             for r in &g.repeats {
-                out.number(r.to - done);
-                out.number(r.to - r.from);
+                out.number(r.to.wrapping_sub(done));
+                out.number(r.to.wrapping_sub(r.from));
                 out.number(r.size);
-                done = r.to + r.size;
+                done = r.to.wrapping_add(r.size);
             }
         }
     }
@@ -349,8 +350,8 @@ impl Index {
         }
         let mut expected = 0;
         for f in files().filter(|f| f.size != 0) {
-            out.number(f.start - expected);
-            expected = f.start + f.size;
+            out.number(f.start.wrapping_sub(expected));
+            expected = f.start.wrapping_add(f.size);
         }
         for f in files() {
             out.fixed64(f.checksum);

@@ -13,6 +13,8 @@ mod models;
 mod optimal;
 mod parse;
 
+#[cfg(feature = "testing")]
+pub use coder::encode_sequences;
 pub use coder::{decode, encode, resolve};
 pub use far::FarIndex;
 
@@ -79,4 +81,70 @@ struct Parsing {
 /// Worst case size of `encode()` output for n input bytes.
 pub const fn bound(n: usize) -> usize {
     n + n / 4 + 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::SLACK;
+
+    /// Working memory is sized by the block, so blocks that take the most symbols per byte must not write past it. All
+    /// buffers are given far more room than they will ask for, and the rest must stay as it was.
+    #[test]
+    fn working_memory_is_enough() {
+        const ROOM: usize = 1 << 20;
+        const MARK: u8 = 0xa7;
+        fn fill<T: Plain>(b: &mut Buffer<T>) {
+            b.resize(ROOM);
+            unsafe { b.mut_ptr().cast::<u8>().write_bytes(MARK, ROOM * size_of::<T>()) };
+        }
+        #[track_caller]
+        fn look<T: Plain>(name: &str, b: &mut Buffer<T>) {
+            let used = (b.len() * size_of::<T>() + SLACK).min(ROOM * size_of::<T>());
+            assert!(b.capacity() >= ROOM, "{name}");
+            let all = unsafe { core::slice::from_raw_parts(b.ptr().cast::<u8>(), ROOM * size_of::<T>()) };
+            assert!(all[used..].iter().all(|b| *b == MARK), "wrote past {name}");
+        }
+        macro_rules! each {
+            ($f:ident($w:expr)) => {{
+                let w = $w;
+                each!($f, w.coded, w.stream, w.models, w.known, w.lit_at, w.lit_event, w.lit_expected);
+                each!($f, w.literal_prices, w.parsing.tables, w.parsing.search, w.parsing.pairs);
+            }};
+            (fill, $($b:expr),*) => { $(fill(&mut $b);)* };
+            (look, $($b:expr),*) => { $(look(stringify!($b), &mut $b);)* };
+        }
+        let mut seed = 6u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            ((seed >> 33) % n as u64) as usize
+        };
+        let mut ws = Workspace::default();
+        for round in 0..200 {
+            let n = if round % 4 == 0 { 1 + below(1000) } else { 1000 + below(30_000) };
+            let mut b: Vec<u8> = (0..n + SLACK).map(|_| below(256) as u8).collect();
+            // nearly incompressible, with as many short matches as possible: two or three bytes from not far away
+            let (gap, most, window) = (below(5), 2 + below(3), 16 << below(11));
+            let mut i = 8;
+            while i + 8 < n {
+                i += below(gap + 1);
+                let from = i - 1 - below(i.min(window));
+                for k in 0..2 + below(most) {
+                    b[i] = b[from + k];
+                    i += 1;
+                }
+            }
+            each!(fill(&mut ws));
+            let effort = [Effort::Quick, Effort::Fast, Effort::Normal, Effort::Thorough][round % 4 ^ round / 4 % 4];
+            let (mut out, mut back) = (Buffer::<u8>::with_size(bound(n)), Buffer::<u8>::with_size(n));
+            let size = unsafe { encode(b.as_ptr(), 0, n, &[], effort, out.mut_ptr(), &mut ws) };
+            each!(look(&mut ws));
+            if size != 0 {
+                let (mut copies, mut open) = (Vec::new(), false);
+                let to = back.mut_ptr();
+                let good = unsafe { decode(out.ptr(), size, to, n, 0, &mut copies, &mut open, &mut ws) };
+                assert!(good && back[..] == b[..n], "round {round}, {n} bytes");
+            }
+        }
+    }
 }

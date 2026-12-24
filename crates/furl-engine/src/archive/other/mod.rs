@@ -7,7 +7,7 @@ mod borrowed;
 mod catalog;
 mod library;
 mod open;
-mod pack;
+pub mod pack;
 mod reader;
 mod seven_zip;
 mod seven_zip_writer;

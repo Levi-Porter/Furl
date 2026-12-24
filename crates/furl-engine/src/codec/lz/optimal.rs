@@ -628,7 +628,7 @@ impl<'a, R: Rules> Finder<'a, R> {
             if unlikely(!self.inside(at)) {
                 continue;
             }
-            let p = self.base.add(at as usize - 4);
+            let p = self.base.offset(at as isize - 4); // may lie before the block
             let best = self.offered.add((at - self.place) as usize / 2);
             *best = larger(*best, rate(p, load(p), (hint.distance as i32).wrapping_neg()));
         }
@@ -703,7 +703,7 @@ impl<'a, R: Rules> Finder<'a, R> {
                         end = 0;
                         continue;
                     }
-                    let p = self.base.add(at as usize - 4);
+                    let p = self.base.offset(at as isize - 4); // may lie before the block
                     step.back = back;
                     let differ = load::<u32>(p) ^ load::<u32>(p.offset(back as isize));
                     step.before = differ.leading_zeros() / 8;

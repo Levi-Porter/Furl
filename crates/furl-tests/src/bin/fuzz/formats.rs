@@ -1,0 +1,601 @@
+//! Hostile archives of other kinds: ZIP, TAR, GZIP and 7z files put together from random parts. Their checksums are right,
+//! but sizes, offsets, names, kinds and flags often are not. The engine may refuse them. It must not crash or hang, list
+//! names that lead elsewhere or come twice, write outside the chosen folder, keep quiet about files that are missing, or
+//! change or lose anything in an update that only adds a file.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use furl_engine::archive::io::lower;
+use furl_engine::archive::other::pack::{Method, pack_part};
+use furl_engine::archive::other::{SevenZip, crc32};
+use furl_engine::{Archive, CreateOptions, Level, StopToken, UpdateRequest};
+use furl_tests::{Quietly, Rng, change, input, open_with};
+
+use crate::desk::files_below;
+use crate::watch::{
+    begin_case, check, clear, count as tally, end_case, literal, note, options, print_tally, run_cases, save_file,
+};
+
+type Bytes = Vec<u8>;
+
+fn noise(n: usize, rng: &mut Rng) -> Bytes {
+    (0..n).map(|_| rng.number() as u8).collect()
+}
+/// Up to so many bytes.
+fn some_noise(most: usize, rng: &mut Rng) -> Bytes {
+    let n = rng.below(most);
+    noise(n, rng)
+}
+/// A number as it is, or now and then one that is dangerous.
+fn spoiled(v: u64, one_in: usize, rng: &mut Rng) -> u64 {
+    if !rng.one_in(one_in) {
+        return v;
+    }
+    let bit = 1 << rng.below(64);
+    let (up, down) = (v.wrapping_add(1), v.wrapping_sub(1));
+    let any = rng.number();
+    *rng.pick(&[0, up, down, u64::MAX, 0xffff_ffff, i64::MAX as u64, any, v ^ bit])
+}
+fn some_data(rng: &mut Rng) -> Bytes {
+    match rng.below(6) {
+        0 => Bytes::new(),
+        1 => b"x".to_vec(),
+        2 => some_noise(3000, rng),
+        3 => {
+            let letter = b'a' + rng.below(26) as u8;
+            vec![letter; rng.below(200_000)]
+        }
+        4 => (0..rng.below(500)).flat_map(|_| format!("word{} ", rng.below(50)).into_bytes()).collect(),
+        _ => some_noise(100, rng),
+    }
+}
+fn some_name(rng: &mut Rng) -> Bytes {
+    const PARTS: [&[u8]; 33] = [
+        b"a",
+        b"b",
+        b"A",
+        b"B",
+        b"..",
+        b".",
+        b"",
+        b"c.txt",
+        b"C.TXT",
+        b"nul",
+        b"con.txt",
+        b"a.",
+        b"a ",
+        b"a_",
+        b"x:y",
+        b"x?y",
+        b"x_y",
+        b"C:",
+        b"\\",
+        b"..\\up",
+        b"\\\\srv\\x",
+        b"com1",
+        b"\xc3\xa4",
+        b"\xff\xfe",
+        b"\x84",
+        b"\x01",
+        b"\n",
+        b"~1",
+        b"PROGRA~1",
+        b"a:$DATA",
+        b"%41",
+        b"\xed\xa0\x80",
+        b"a::$INDEX_ALLOCATION",
+    ];
+    let mut s = Bytes::new();
+    if rng.one_in(20) {
+        s.push(b'/');
+    }
+    for i in 0..1 + rng.below(4) {
+        if i != 0 {
+            s.push(if rng.one_in(10) { b'\\' } else { b'/' });
+        }
+        match rng.below(PARTS.len() + 1) {
+            33 => s.extend([b'n'; 260]),
+            k => s.extend(PARTS[k]),
+        }
+    }
+    if rng.one_in(30) {
+        s.push(b'/');
+    }
+    if rng.one_in(50) {
+        s.splice(..0, b"d/".repeat(rng.below(100)));
+    }
+    s
+}
+
+// ---- archives
+
+/// Bytes one behind the other.
+#[derive(Default)]
+struct Out(Bytes);
+impl Out {
+    fn b(&mut self, b: impl AsRef<[u8]>) -> &mut Self {
+        self.0.extend_from_slice(b.as_ref());
+        self
+    }
+    /// The lowest bytes of a number, little-endian.
+    fn n(&mut self, v: u64, bytes: usize) -> &mut Self {
+        self.b(&v.to_le_bytes()[..bytes])
+    }
+}
+fn out() -> Out {
+    Out::default()
+}
+
+fn deflated(data: &[u8], rng: &mut Rng) -> Bytes {
+    if rng.one_in(6) {
+        return some_noise(200, rng);
+    }
+    if data.is_empty() {
+        return b"\x03\0".to_vec();
+    }
+    let mut s = pack_part(Method::Deflate, Level::Balanced, data, &StopToken::new()).unwrap();
+    if rng.one_in(10) {
+        let at = rng.below(s.len());
+        s[at] ^= 1 << rng.below(8);
+    }
+    if rng.one_in(20) {
+        s.truncate(rng.below(s.len() + 1));
+    }
+    s
+}
+
+fn zip(rng: &mut Rng) -> Bytes {
+    const METHODS: [u64; 16] = [0, 0, 0, 8, 8, 8, 8, 9, 12, 14, 93, 95, 98, 99, 1, 77];
+    const OUTSIDE: [u64; 4] = [0, 0, 0o100755 << 16, 0o120777 << 16];
+    let mut all = Out(if rng.one_in(20) { some_noise(50, rng) } else { Bytes::new() });
+    let (front, count) = (all.0.len() as u64, rng.below(8) as u64);
+    let (mut directory, mut name) = (out(), b"a".to_vec());
+    for _ in 0..count {
+        if !rng.one_in(7) {
+            name = some_name(rng);
+        }
+        let (data, method, at) = (some_data(rng), *rng.pick(&METHODS), all.0.len() as u64);
+        let packed = match method {
+            0 => data.clone(),
+            8 | 9 => deflated(&data, rng),
+            _ => some_noise(300, rng),
+        };
+        let crc = if rng.one_in(20) { rng.number() } else { crc32(0, &data).into() };
+        let mut flags = if rng.one_in(3) { 0 } else { 0x800 }; // names in UTF-8
+        if rng.one_in(10) {
+            flags |= 8; // sizes behind the data
+        }
+        if rng.one_in(25) {
+            flags |= 1; // encrypted
+        }
+        if rng.one_in(30) {
+            flags |= rng.below(65536) as u64;
+        }
+        let mut head = out();
+        head.n(flags, 2).n(method, 2).n(rng.below(1 << 31) as u64, 4);
+        let mut facts = out();
+        facts.n(crc, 4).n(packed.len() as u64, 4).n(data.len() as u64, 4);
+        let extra = if rng.one_in(8) { some_noise(30, rng) } else { Bytes::new() };
+        all.b(b"PK\x03\x04").n(20, 2).b(&head.0);
+        all.b(if flags & 8 != 0 { &[0; 12] } else { &facts.0[..] });
+        all.n(spoiled(name.len() as u64, 100, rng), 2).n(spoiled(extra.len() as u64, 100, rng), 2);
+        all.b(if rng.one_in(30) { some_name(rng) } else { name.clone() }).b(extra).b(&packed);
+        if flags & 8 != 0 {
+            all.b(b"PK\x07\x08").b(facts.0);
+        }
+        if rng.one_in(25) {
+            all.b(some_noise(60, rng));
+        }
+
+        let mut size = spoiled(data.len() as u64, 25, rng);
+        let mut packed_size = spoiled(packed.len() as u64, 25, rng);
+        let mut place = spoiled(at, 25, rng);
+        let mut fields = out();
+        if rng.one_in(12) {
+            // numbers of 64 bits
+            fields.n(1, 2).n(spoiled(24, 10, rng), 2).n(size, 8).n(packed_size, 8).n(place, 8);
+            (size, packed_size, place) = (u64::MAX, u64::MAX, u64::MAX);
+        }
+        if rng.one_in(10) {
+            fields.n(0x000a, 2).n(spoiled(32, 10, rng), 2).n(0, 4).n(1, 2).n(24, 2).b(noise(24, rng));
+        }
+        if rng.one_in(10) {
+            fields.n(0x5455, 2).n(spoiled(5, 10, rng), 2).n(1, 1).b(noise(4, rng));
+        }
+        if rng.one_in(12) {
+            let other = some_name(rng);
+            fields.n(0x7075, 2).n(spoiled(5 + other.len() as u64, 25, rng), 2).n(1, 1);
+            fields.n(crc32(0, &name).into(), 4).b(other);
+        }
+        if rng.one_in(20) {
+            fields.b(some_noise(20, rng));
+        }
+        let made_by = if rng.one_in(3) { 3 } else { 0 };
+        directory.b(b"PK\x01\x02").n(20, 1).n(made_by, 1).n(20, 2).b(&head.0);
+        directory.n(crc, 4).n(packed_size, 4).n(size, 4).n(spoiled(name.len() as u64, 100, rng), 2);
+        directory.n(spoiled(fields.0.len() as u64, 100, rng), 2).n(0, 2).n(spoiled(0, 100, rng), 2).n(0, 2);
+        let outside = if rng.one_in(8) { rng.number() } else { *rng.pick(&OUTSIDE) };
+        directory.n(outside, 4).n(place, 4).b(&name).b(fields.0);
+    }
+    let (at, size) = (all.0.len() as u64, directory.0.len() as u64);
+    all.b(directory.0);
+    if rng.one_in(8) {
+        let end = all.0.len() as u64;
+        all.b(b"PK\x06\x06").n(44, 8).n(45, 2).n(45, 2).n(0, 8);
+        [count, count, size, at].iter().for_each(|v| _ = all.n(spoiled(*v, 25, rng), 8));
+        all.b(b"PK\x06\x07").n(0, 4).n(spoiled(end, 25, rng), 8).n(1, 4);
+    }
+    let comment = if rng.one_in(10) { some_noise(200, rng) } else { Bytes::new() };
+    all.b(b"PK\x05\x06").n(0, 4).n(spoiled(count, 50, rng), 2).n(spoiled(count, 50, rng), 2);
+    let said = if rng.one_in(2) { at } else { at - front };
+    all.n(spoiled(size, 50, rng), 4).n(spoiled(said, 50, rng), 4);
+    all.n(spoiled(comment.len() as u64, 50, rng), 2).b(comment);
+    if rng.one_in(25) {
+        all.b(some_noise(100, rng));
+    }
+    all.0
+}
+
+fn octal(v: u64, digits: usize) -> Bytes {
+    let mut s = format!("{v:0digits$o}").into_bytes();
+    s.truncate(digits);
+    s
+}
+/// `map`: of a file with holes, where its parts belong, as the header has it.
+#[derive(Default)]
+struct Member<'a> {
+    name: &'a [u8],
+    data: &'a [u8],
+    kind: u8,
+    link: &'a [u8],
+    size: u64,
+    gnu: bool,
+    map: &'a [u8],
+}
+fn tar_member(m: Member, rng: &mut Rng) -> Bytes {
+    let mut h = [0u8; 512];
+    let mut put = |at: usize, s: &[u8]| h[at..at + s.len()].copy_from_slice(s);
+    let cut = |s: &'_ [u8]| s[..s.len().min(100)].to_vec();
+    put(0, &cut(m.name));
+    put(100, &octal(if rng.one_in(5) { rng.below(1 << 21) as u64 } else { 0o755 }, 7));
+    put(108, &octal(rng.below(3) as u64 * 1000, 7));
+    put(116, &octal(0, 7));
+    put(124, &octal(m.size, 11));
+    if m.size >> 33 != 0 || rng.one_in(30) {
+        // a binary number, with a mark in front
+        put(128, &m.size.to_be_bytes());
+        put(124, &[if rng.one_in(10) { 0xff } else { 0x80 }, 0, 0, 0]);
+    }
+    put(136, &octal(rng.below(1 << 33) as u64, 11));
+    put(148, b"        ");
+    put(156, &[m.kind]);
+    put(157, &cut(m.link));
+    put(257, if m.gnu { b"ustar  \0" } else { b"ustar\x0000" });
+    if rng.one_in(5) {
+        put(265, b"tom");
+    }
+    if matches!(m.kind, b'3' | b'4') {
+        put(329, &octal(1, 7));
+        put(337, &octal(3, 7));
+    }
+    put(386, m.map);
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    h[148..154].copy_from_slice(&octal(u64::from(sum) + u64::from(rng.one_in(100)), 6));
+    h[154] = 0;
+    let mut all = [&h[..], m.data].concat();
+    all.resize(all.len().next_multiple_of(512), 0);
+    all
+}
+fn pax(key: &str, value: &[u8], rng: &mut Rng) -> Bytes {
+    let rest = key.len() + value.len() + 3;
+    let mut n = rest + 1;
+    while n.to_string().len() + rest != n {
+        n = n.to_string().len() + rest;
+    }
+    [format!("{} {key}=", spoiled(n as u64, 50, rng)).as_bytes(), value, b"\n"].concat()
+}
+fn tar(rng: &mut Rng) -> Bytes {
+    const KEYS: [&str; 14] = [
+        "path",
+        "linkpath",
+        "size",
+        "mtime",
+        "GNU.sparse.size",
+        "GNU.sparse.numblocks",
+        "GNU.sparse.map",
+        "GNU.sparse.realsize",
+        "GNU.sparse.major",
+        "hdrcharset",
+        "SCHILY.xattr.a",
+        "SCHILY.fflags",
+        "uid",
+        "atime",
+    ];
+    let mut all = Bytes::new();
+    let mut names = vec![b"a".to_vec()];
+    let gnu = rng.one_in(2);
+    // says more about the next one
+    let about = |name: &[u8], data: Bytes, kind, gnu, rng: &mut Rng| {
+        tar_member(Member { name, data: &data, kind, size: data.len() as u64, gnu, ..Default::default() }, rng)
+    };
+    for _ in 0..rng.below(10) {
+        let data = some_data(rng);
+        let name = if rng.one_in(5) { rng.pick(&names).clone() } else { some_name(rng) };
+        names.push(name.clone());
+        let other = if rng.one_in(3) { some_name(rng) } else { rng.pick(&names).clone() };
+        if rng.one_in(16) {
+            let facts = pax("comment", b"x", rng);
+            all.extend(about(b"g", facts, b'g', gnu, rng));
+        }
+        if rng.one_in(7) {
+            let shift = rng.below(64);
+            let value = if rng.one_in(2) { some_name(rng) } else { (rng.number() >> shift).to_string().into_bytes() };
+            let facts = pax(rng.pick(&KEYS), &value, rng);
+            all.extend(about(b"x", facts, b'x', gnu, rng));
+        }
+        if rng.one_in(16) {
+            let mut long = some_name(rng);
+            long.resize(long.len() + rng.below(300), b'l');
+            long.push(0);
+            let kind = if rng.one_in(3) { b'K' } else { b'L' };
+            all.extend(about(b"././@LongLink", long, kind, true, rng));
+        }
+        let kind = *rng.pick(b"00000\x00551123467VDMSZ");
+        if kind == b'S' {
+            let (mut map, mut at, mut left) = (Bytes::new(), 0, data.len());
+            for n in (0..1 + rng.below(4)).rev() {
+                let part = if n == 0 { left } else { rng.below(left + 1) };
+                at += rng.below(100_000);
+                for v in [at, part] {
+                    map.extend(octal(spoiled(v as u64, 25, rng), 11));
+                    map.push(0);
+                }
+                at += part;
+                left -= part;
+            }
+            map.resize(97, 0);
+            let end = at + rng.below(100_000);
+            map.extend(octal(spoiled(end as u64, 25, rng), 11));
+            let (size, link) = (data.len() as u64, &b""[..]);
+            all.extend(tar_member(Member { name: &name, data: &data, kind, link, size, gnu: true, map: &map }, rng));
+            continue;
+        }
+        let full = matches!(kind, b'0' | 0 | b'7' | b'Z') || rng.one_in(20);
+        let data = if full { &data[..] } else { &[] };
+        let link = if matches!(kind, b'1' | b'2') { &other[..] } else { &[] };
+        let size = spoiled(data.len() as u64, 50, rng);
+        all.extend(tar_member(Member { name: &name, data, kind, link, size, gnu, map: &[] }, rng));
+        if rng.one_in(50) {
+            all.extend(noise(512, rng));
+        }
+    }
+    if !rng.one_in(10) {
+        all.extend([0; 1024]);
+    }
+    if rng.one_in(25) {
+        all.extend(some_noise(2000, rng));
+    }
+    if rng.one_in(25) {
+        all.truncate(rng.below(all.len() + 1));
+    }
+    all
+}
+
+fn gzip(rng: &mut Rng) -> Bytes {
+    let data = if rng.one_in(4) { some_data(rng) } else { tar(rng) };
+    let mut all = out();
+    for _ in 0..if rng.one_in(10) { 1 + rng.below(3) } else { 1 } {
+        let most = if rng.one_in(10) { 256 } else { 32 };
+        let flags = if rng.one_in(3) { rng.below(most) as u64 } else { 0 };
+        all.b(b"\x1f\x8b\x08").n(flags, 1).b(noise(6, rng));
+        if flags & 4 != 0 {
+            all.b(b"\x05\0extra");
+        }
+        for text in [8, 16] {
+            if flags & text != 0 {
+                all.b(if rng.one_in(30) { &b"text"[..] } else { b"text\0" });
+            }
+        }
+        if flags & 2 != 0 {
+            all.b(noise(2, rng));
+        }
+        let crc = if rng.one_in(20) { rng.number() } else { crc32(0, &data).into() };
+        all.b(deflated(&data, rng)).n(crc, 4).n(spoiled(data.len() as u64, 40, rng), 4);
+        if rng.one_in(20) {
+            all.b(vec![0; rng.below(20)]);
+        }
+    }
+    if rng.one_in(30) {
+        all.b(some_noise(20, rng));
+    }
+    all.0
+}
+
+/// The first byte tells with its upper bits how many more there are.
+fn count(v: u64, rng: &mut Rng) -> Bytes {
+    let v = spoiled(v, 100, rng);
+    let (mut first, mut mask, mut more) = (0, 0x80, 0);
+    while more < 8 && v >= 1 << (7 * (more + 1)) {
+        first |= mask;
+        mask >>= 1;
+        more += 1;
+    }
+    if more < 8 {
+        first |= v >> (8 * more);
+    }
+    let mut all = out();
+    all.n(first, 1).n(v, more);
+    all.0
+}
+fn seven_zip(rng: &mut Rng) -> Bytes {
+    let contents: Vec<Bytes> = (0..1 + rng.below(6)).map(|_| some_data(rng)).collect();
+    let full = contents.iter().filter(|c| !c.is_empty()).count();
+    let (mut data, mut sizes, mut sums) = (Bytes::new(), out(), out());
+    let (mut names, mut attributes, mut times) = (out(), out(), out());
+    names.n(0, 1);
+    attributes.n(1, 2);
+    times.n(1, 2);
+    let (mut no_stream, mut no_folder, mut empty, mut seen) = (0u64, 0u64, 0, 0); // bits, the first one is the highest
+    for (k, x) in contents.iter().enumerate() {
+        data.extend(x);
+        if x.is_empty() {
+            no_stream |= 0x80 >> k;
+            if rng.one_in(2) {
+                no_folder |= 0x80 >> empty;
+            }
+            empty += 1;
+        } else {
+            seen += 1;
+            if seen < full {
+                sizes.b(count(x.len() as u64, rng));
+            }
+            sums.n(if rng.one_in(30) { rng.number() } else { crc32(0, x).into() }, 4);
+        }
+        some_name(rng).iter().for_each(|c| _ = names.n((*c).into(), 2));
+        names.n(0, 2);
+        attributes.n(if rng.one_in(3) { rng.number() } else { 0x20 }, 4);
+        times.n(rng.number() >> 8, 8);
+    }
+    let (all, size) = (contents.len() as u64, data.len() as u64);
+    let mut header = out();
+    header.n(1, 1);
+    if full != 0 {
+        header.b(b"\x04\x06").b(count(0, rng)).b(count(1, rng)).b(b"\x09").b(count(size, rng)).b(b"\0\x07\x0b");
+        header.b(count(1, rng)).n(0, 1).b(count(1, rng)).n(1, 2).b(b"\x0c").b(count(size, rng)).n(0, 1);
+        header.b(b"\x08\x0d").b(count(full as u64, rng)).b(b"\x09").b(sizes.0).b(b"\x0a\x01").b(sums.0).n(0, 2);
+    }
+    header.b(b"\x05").b(count(all, rng));
+    let property = |header: &mut Out, id: u64, b: &[u8], rng: &mut Rng| {
+        header.n(id, 1).b(count(b.len() as u64, rng)).b(b);
+    };
+    if no_stream != 0 {
+        property(&mut header, 0x0e, &[no_stream as u8], rng);
+        property(&mut header, 0x0f, &[no_folder as u8], rng);
+        if rng.one_in(10) {
+            property(&mut header, 0x10, &[no_folder as u8], rng); // says that a file has to go
+        }
+    }
+    property(&mut header, 0x11, &names.0, rng);
+    property(&mut header, 0x14, &times.0, rng);
+    property(&mut header, 0x15, &attributes.0, rng);
+    let mut header = header.n(0, 2).0.clone();
+    if rng.one_in(20) {
+        let at = rng.below(header.len());
+        header[at] ^= 1 << rng.below(8);
+    }
+    let mut start = out();
+    start.n(spoiled(size, 100, rng), 8).n(header.len() as u64, 8).n(crc32(0, &header).into(), 4);
+    let mut file = out();
+    file.b(b"7z\xbc\xaf\x27\x1c\0\x04").n(crc32(0, &start.0).into(), 4).b(start.0).b(data).b(header);
+    file.0
+}
+
+// ---- what the engine makes of them
+
+/// Whether a path stays below the folder it is put into, and means nothing special to Windows.
+fn is_harmless(path: &str) -> bool {
+    let parts = path.split('/').all(|p| !matches!(p, "" | "." | ".."));
+    parts && !path.chars().any(|c| (c as u32) < 32 || "\\:*?\"<>|".contains(c))
+}
+/// The content of all files, or nothing where it cannot be read.
+fn contents_of(a: &dyn Archive) -> BTreeMap<String, Option<Bytes>> {
+    let files = a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder());
+    files
+        .map(|(i, e)| {
+            let r = a.whole(i).ok();
+            if let Some(r) = &r {
+                check(r.len() as u64 == e.size, format!("{:?} has another size than it says", e.path));
+            }
+            (e.path.clone(), r)
+        })
+        .collect()
+}
+fn examine(base: &Path, file: &Path, bytes: &[u8]) {
+    note("open");
+    let a = match open_with(file, "") {
+        Ok(a) => a,
+        Err(e) => return note(&e),
+    };
+    tally("opened");
+    let (mut paths, mut files, mut size) = (BTreeSet::new(), 0, 0u64);
+    for e in a.entries() {
+        check(is_harmless(&e.path), format!("lists {:?}", e.path));
+        check(paths.insert(lower(&e.path)), format!("lists {:?} twice", e.path));
+        files += usize::from(!e.is_folder());
+        size = size.saturating_add(e.size);
+    }
+    check(files == a.info().files as usize, "wrong number of files");
+    if size > 200_000_000 {
+        return; // only the time it takes would be of interest
+    }
+    note("test");
+    let sound = a.check().is_ok();
+    let outer = base.join("outer");
+    let to = outer.join("in").join("to");
+    fs::create_dir_all(&to).unwrap();
+    note("extract");
+    let r = a.extract_all(&to);
+    let there = files_below(&outer);
+    check(there == files_below(&to), "something was written outside of the folder");
+    let told = r.as_ref().is_ok_and(|r| there + r.skipped.len() >= files);
+    check(told || r.is_err(), "files are missing, and nobody says so");
+    check(!sound || r.is_ok(), "test() finds nothing, but extract() fails");
+    clear(&outer);
+    _ = fs::remove_dir(&outer);
+
+    note("read");
+    let before = contents_of(&*a);
+    let can_change = a.info().can_change;
+    drop(a);
+    if !can_change {
+        return;
+    }
+    note("update");
+    let u = UpdateRequest { add: vec![input(base.join("more.txt"), "zz more.txt")], ..Default::default() };
+    if change(file, &u, &CreateOptions::default()).is_err() {
+        check(fs::read(file).unwrap() == bytes, "was changed although the update failed");
+        return;
+    }
+    tally("updated");
+    note("open after update");
+    let b = open_with(file, "");
+    if !check(b.is_ok(), "cannot be opened after an update") {
+        return;
+    }
+    let after = contents_of(&*b.unwrap());
+    check(after.contains_key("zz more.txt"), "what was added is missing");
+    if sound {
+        check(after.len() == before.len() + 1, "files came or went with an update");
+        let new: Vec<_> = after.keys().filter(|name| !before.contains_key(*name)).collect();
+        for (name, data) in &before {
+            check(after.get(name) == Some(data), format!("an update has changed {name:?}, new names: {new:?}"));
+        }
+    }
+}
+
+pub fn run(seconds: f64) {
+    type Make = fn(&mut Rng) -> Bytes;
+    const KINDS: [(&str, Make); 4] = [("a.zip", zip), ("a.tar", tar), ("a.tar.gz", gzip), ("a.7z", seven_zip)];
+    if std::env::var("FURL_WITHOUT_7ZIP").is_ok() {
+        SevenZip::hide();
+    }
+    let base = literal(&options().folder).join("formats");
+    fs::create_dir_all(&base).unwrap();
+    save_file(&base.join("more.txt"), b"xxxxx");
+    run_cases("formats", seconds, |rng| {
+        let (name, make) = *rng.pick(&KINDS);
+        let bytes = make(rng);
+        note(name);
+        tally(name);
+        let file = base.join(name);
+        save_file(&file, &bytes);
+        if options().keep {
+            save_file(&base.join("as it was"), &bytes);
+        }
+        begin_case();
+        examine(&base, &file, &bytes);
+        end_case();
+    });
+    print_tally();
+}

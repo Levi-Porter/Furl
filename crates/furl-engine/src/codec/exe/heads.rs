@@ -308,3 +308,72 @@ impl TokenMap {
         unsafe { self.shape.get_unchecked(i).assume_init() as u32 }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The map must agree with the scanner that goes byte by byte wherever it claims to know the answer.
+    #[test]
+    fn the_map_agrees_with_the_scanner() {
+        const N: usize = 65536;
+        const LIVELY: [u8; 22] = [
+            0x0f, 0x48, 0x66, 0xff, 0xf6, 0x04, 0x8b, 0x40, 0x24, 0x25, 0xc4, 0x62, 0xcc, 0x90, 0xb8, 0x1f, 0x67, 0xf7,
+            0xa1, 0xe8, 0xe9, 0x0f,
+        ];
+        let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            ((seed >> 33) % n as u64) as usize
+        };
+        let mut map = Box::new(TokenMap::new());
+        for round in 0..12 {
+            let mut b: Vec<u8> = match round % 3 {
+                0 => {
+                    let at = below(program.len() - N);
+                    program[at..at + N].to_vec()
+                }
+                1 => (0..N).map(|_| below(256) as u8).collect(),
+                _ => (0..N).map(|_| LIVELY[below(LIVELY.len())]).collect(),
+            };
+            b.resize(N + 128, 0);
+            let window = 1 + below(MAP_SIZE);
+            let wide = round % 2 != 0;
+            for i in 0..N {
+                let p = &b[i..];
+                let mapped = i / window * window;
+                let small = i != 0 && b[i - 1] == 0x66;
+                let t = unsafe {
+                    if i == mapped {
+                        let n = window.min(N - i);
+                        if wide {
+                            map.build::<true>(p.as_ptr(), n, i != 0);
+                        } else {
+                            map.build::<false>(p.as_ptr(), n, i != 0);
+                        }
+                    }
+                    if wide { scan::<true>(p.as_ptr(), small) } else { scan::<false>(p.as_ptr(), small) }
+                };
+                assert!((1..=MAX_HEAD as u32).contains(&t.head()));
+                let same = |shape: u32, head: u32| {
+                    let s = shape::TOKENS[shape as usize];
+                    (s.disp(), s.imm(), s.disp_kind(), s.imm_kind(), s.is(Token::STOPS), s.is(Token::NOP), head)
+                        == (
+                            t.disp(),
+                            t.imm(),
+                            t.disp_kind(),
+                            t.imm_kind(),
+                            t.is(Token::STOPS),
+                            t.is(Token::NOP),
+                            t.head(),
+                        )
+                        && s.is(Token::INT3) == t.is(Token::INT3)
+                };
+                let head = map.head(i - mapped);
+                assert!(head == 0 || same(map.shape(i - mapped), head), "position {i}: {:02x?}", &p[..8]);
+                assert!(same(shape::of(t), t.head()), "shape of position {i}: {:02x?}", &p[..8]);
+            }
+        }
+    }
+}

@@ -28,11 +28,10 @@ same look. The result replaces it under the same name, format, AppId and update 
 - Archive names are `String`; what is no valid Unicode in the name of a file becomes U+FFFD. C++ sorted names by UTF-16 units: keep that order.
 
 ## Checking against C++
-`furl-test\wt` on the SP SSD has the C++ 1.1.1 tree with a release build, `furl-test\old\v111.exe` its program. `furl-test\xref` builds the C++
+`S:\furl-test\wt` has the C++ 1.1.1 tree with a release build, `furl-test\old\v111.exe` its program. `furl-test\xref` builds the C++
 codecs as a DLL (`python build.py`) and a Rust program that runs both and compares bytes and time: `xref bwt|bwtjob|lzp|quick|runs|samples|...
 files`, with BLOCK, MOST, LANES, EFFORT, KIND, ROUNDS in the environment. `furl-test\prof` is a sampling profiler: `prof -n 40 program arguments...`,
-`-l` for source lines; it needs `_NT_SYMBOL_PATH` to find the names in Rust programs. `cargo fmt` and clippy's configuration do not work on a disk that is mounted
-into a folder: `tools/check.sh` in `furl-test` calls the tools directly. `tools/shots.py new old` compares two folders of pictures.
+`-l` for source lines; it needs `_NT_SYMBOL_PATH` to find the names in Rust programs. `tools/check.sh` formats and lints everything. `tools/shots.py new old` compares two folders of pictures.
 
 ## State
 | Part | State |
@@ -43,5 +42,5 @@ into a folder: `tools/check.sh` in `furl-test` calls the tools directly. `tools/
 | archive/other | done, archives identical (`furl-test/tools/others.py`), tests in `crates/furl-tests/tests/formats.rs` |
 | cli | done, same output |
 | app | done: 149 of 204 pictures (`--shot all`) are identical to those of the C++ `ui` build, the others differ in texts, times and on purpose; self-test: 312 checks with the fake engine, 61 with the real one |
-| tests, fuzzers, benches | |
+| tests, fuzzer | done: `crates/furl-tests/tests` (`archives`, `codecs`, `formats`, `inside`; `FURL_TESTS=long`), `cargo fuzz` (`src/bin/fuzz`: attacks, codecs, archives, formats). Also run with `--config profile.quick.overflow-checks=true --config profile.quick.debug-assertions=true --target-dir target/checked`. Found and fixed: lost symbols when the lists of the program filter grew twice, reading errors at the start of a GZIP file called damage |
 | installer, release script, CI, documents | |

@@ -59,11 +59,12 @@ pub fn remove_all(folder: &Path) -> std::io::Result<()> {
 }
 fn each_in(folder: &Path, f: &mut dyn FnMut(&Path, &fs::Metadata)) {
     for e in fs::read_dir(folder).unwrap() {
-        let e = e.unwrap();
-        let m = e.metadata().unwrap();
-        f(&e.path(), &m);
+        // what the listing says about folders lags behind
+        let path = e.unwrap().path();
+        let m = fs::symlink_metadata(&path).unwrap();
+        f(&path, &m);
         if m.is_dir() {
-            each_in(&e.path(), f);
+            each_in(&path, f);
         }
     }
 }
