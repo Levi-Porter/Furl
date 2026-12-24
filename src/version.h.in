@@ -1,3 +1,0 @@
-// For the resource files; made from the version in include/furl/furl.hpp.
-#define FURL_VERSION_TEXT "@FURL_VERSION@"
-#define FURL_VERSION_NUMBERS @FURL_VERSION_NUMBERS@,0

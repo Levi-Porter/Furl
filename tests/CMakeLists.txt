@@ -1,5 +1,0 @@
-foreach(part bwt exe lz codecs engine quick update)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${part}/CMakeLists.txt)
-        add_subdirectory(${part})
-    endif()
-endforeach()

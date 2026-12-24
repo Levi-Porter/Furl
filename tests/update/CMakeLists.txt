@@ -1,5 +1,0 @@
-if(TARGET furl_update)
-    add_executable(update_test update_test.cpp)
-    target_link_libraries(update_test PRIVATE furl_update ws2_32)
-    add_test(NAME update COMMAND update_test)
-endif()

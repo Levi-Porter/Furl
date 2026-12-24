@@ -3,5 +3,6 @@
 *.png binary
 *.ico binary
 *.dll binary
+*.bin binary
 # exactly as it comes with 7-Zip
 third_party/7-Zip/License.txt -text
