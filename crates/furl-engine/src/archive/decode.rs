@@ -789,7 +789,7 @@ impl<'a> LzLane<'a> {
                 // coming and going, for which all other threads have to wait.
                 let list = &mut space.copies;
                 list.clear();
-                list.make_room(x.size / 8);
+                list.make_room_exactly(x.size / 8);
                 let (from, before) = (body.as_ptr(), x.at as u64);
                 good(unsafe { lz::decode(from, size, to, x.size, before, list, &mut open, &mut space.lz) })?;
                 if open {
