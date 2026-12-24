@@ -1,6 +1,8 @@
 //! What the app remembers between runs: %LOCALAPPDATA%\Furl\settings.json.
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use furl_engine::{Format, Level, find_format, format_of};
 use serde_json::{Map, Value, json};
@@ -73,6 +75,8 @@ pub struct Settings {
     /// FILETIME of the last time.
     pub updates_checked: u64,
     pub old_records: [OldRecord; 4],
+    /// There is a file, but it could not be read.
+    pub unreadable: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -92,6 +96,7 @@ impl Default for Settings {
             look_for_updates: true,
             updates_checked: 0,
             old_records: Default::default(),
+            unreadable: false,
         }
     }
 }
@@ -239,6 +244,7 @@ impl Settings {
             look_for_updates: v["lookForUpdates"].as_bool().unwrap_or(d.look_for_updates),
             updates_checked: time(&v["updatesChecked"]),
             old_records: OLD_RECORDS.map(|name| record(&v[name])),
+            unreadable: false,
         }
     }
 
@@ -246,10 +252,23 @@ impl Settings {
         Some(local_folder()?.join("settings.json"))
     }
     pub fn load(file: Option<&Path>) -> Self {
-        let json = file.and_then(|file| fs::read(file).ok()).unwrap_or_default();
-        Self::from_json(&String::from_utf8_lossy(&json))
+        let Some(file) = file else { return Self::default() };
+        let mut json = fs::read(file);
+        // a backup program or a virus scanner may have it at the moment
+        for _ in 0..20 {
+            if !json.as_ref().is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            json = fs::read(file);
+        }
+        let unreadable = json.as_ref().is_err_and(|e| e.kind() != ErrorKind::NotFound);
+        Self { unreadable, ..Self::from_json(&String::from_utf8_lossy(&json.unwrap_or_default())) }
     }
     pub fn save(&self, file: &Path) -> bool {
+        if self.unreadable {
+            return false; // what is in there must not get lost
+        }
         // Written beside the old file and swapped in, so a crash or a full disk cannot leave half a file.
         let mut new = file.as_os_str().to_owned();
         new.push(".new");
@@ -288,6 +307,7 @@ mod tests {
             look_for_updates: false,
             updates_checked: u64::MAX,
             old_records: [record, Default::default(), Default::default(), Default::default()],
+            unreadable: false,
         }
     }
 
@@ -327,6 +347,22 @@ mod tests {
         let odd = "{\"theme\": 5, \"level\": \"x\", \"format\": \".rar\", \"cores\": -3, \"window\": [], \"columns\": \"a\", \
                    \"recent\": {}, \"closeAfter\": \"soon\", \"updatesChecked\": \"99999999999999999999999\"}";
         assert_eq!(Settings::from_json(odd), Settings::default());
+    }
+
+    #[test]
+    fn a_file_that_nobody_can_read_now() {
+        let folder = std::env::temp_dir().join(format!("furl-unreadable-{}", std::process::id()));
+        let file = folder.join("settings.json");
+        assert!(full().save(&file) && Settings::load(Some(&file)) == full());
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::File::options().read(true).share_mode(0).open(&file).unwrap();
+            let s = Settings::load(Some(&file));
+            assert!(s.theme == ThemeChoice::System && !s.save(&file));
+        }
+        assert_eq!(Settings::load(Some(&file)), full(), "it is still there");
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(!Settings::load(Some(&file)).unreadable, "none at all is no reason to worry");
     }
 
     #[test]

@@ -218,7 +218,7 @@ fn play(s: &Stage, kind: JobKind, fraction: f64) -> Rc<JobView> {
 fn stats(seconds: f64, skipped: bool) -> Result<Stats> {
     // the Silesia corpus at the default level, so that pictures do not promise too much
     let (bytes_in, bytes_packed, files, folders) = (211_948_032, 45_185_691, 1284, 96);
-    let mut stats = Stats { bytes_in, bytes_packed, files, folders, seconds, skipped: Vec::new() };
+    let mut stats = Stats { bytes_in, bytes_packed, files, folders, seconds, ..Default::default() };
     for (path, code, os_code) in [
         ("C:\\Users\\Mara\\AppData\\Outlook.pst", Errc::AccessDenied, 32),
         ("D:\\Projects\\Harbour\\cache\\index.lock", Errc::AccessDenied, 5),

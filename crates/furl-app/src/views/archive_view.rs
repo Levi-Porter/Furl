@@ -157,7 +157,7 @@ struct Places {
     results: Rect,
     message: Rect,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Texts {
     facts: String,
     status: String,
@@ -394,8 +394,11 @@ impl ArchiveView {
             s.forward.borrow_mut().clear();
         }
         // Coming up again, the folder we were in is the one to stand on.
-        if before.len() > found.len() {
-            let below = if found.is_empty() { &before[..] } else { &before[found.len() + 1..] };
+        let below = match before.strip_prefix(&found[..]) {
+            Some(rest) if !found.is_empty() => rest.strip_prefix('/'),
+            below => below,
+        };
+        if let Some(below) = below.filter(|below| !below.is_empty()) {
             *s.focus_name.borrow_mut() = below.split('/').next().unwrap_or("").into();
         }
         self.crumbs.set(&self.title(), &found);
@@ -856,7 +859,8 @@ impl Widget for ArchiveView {
         self.places.set(p);
     }
     fn paint(&self, c: &Canvas) {
-        let (p, t, model) = (self.places.get(), self.texts.borrow(), self.model());
+        // A list that scrolls with a rubber band changes the texts while it is painted.
+        let (p, t, model) = (self.places.get(), self.texts.borrow().clone(), self.model());
         let wait = c.follow(&self.wait);
 
         // Header

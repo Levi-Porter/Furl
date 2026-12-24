@@ -532,11 +532,11 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// `items`: that part of the index, packed. Returns the size of the archive.
-    pub fn finish(self, items: Vec<u8>) -> Res<u64> {
+    /// `items`: that part of the index, packed. Returns the size of the archive and where it is.
+    pub fn finish(self, items: Vec<u8>) -> Res<(u64, PathBuf)> {
         let _span = trace::span("finish");
         let Self { works, mut header, updates, index, position, .. } = self;
-        let Works { status, stop, out, cipher, pool, .. } = works;
+        let Works { options, status, stop, out, cipher, pool, .. } = works;
         status.phase(Phase::Finishing);
         let mut packed = Vec::new();
         {
@@ -572,10 +572,10 @@ impl<'a> Writer<'a> {
         let _span = trace::span("(close and rename)");
         // the old content comes from where it came from
         let mark = if updates { io::web_mark(new.target()) } else { Vec::new() };
-        new.replace_target(&mark)?;
+        let place = new.put_in_place(&mark, options.keep_existing && !updates)?;
         status.bytes_packed.store(total, Ordering::Relaxed);
         pool.trim_memory();
-        Ok(total)
+        Ok((total, place))
     }
 }
 

@@ -54,6 +54,8 @@ const LONG_JOB: f64 = 5.0;
 const UPDATE_PATIENCE: f64 = 4.0;
 /// Explorer starts us once for every selected file; when none has come for this long, that was all.
 const GATHER_PATIENCE: f64 = 0.4;
+/// The same once it is clear that there are several.
+const GATHER_MORE: f64 = 1.0;
 
 /// An open archive and where the user is in it. Shared by the archive view and jobs that return to it.
 #[derive(Default)]
@@ -90,7 +92,6 @@ enum Then {
 struct Current {
     job: Job,
     kind: JobKind,
-    archive: PathBuf,
     subject: String,
     stripes: Vec<Stripe>,
     quiet: bool,
@@ -332,14 +333,16 @@ impl App {
         }
         self.add_paths_late(add);
     }
-    /// More files from the same Explorer selection.
-    pub fn add_paths_late(&self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-        } else if let Some(create) = self.view_as::<CreateView>() {
+    /// More files from the same Explorer selection. False if it is too late for them.
+    pub fn add_paths_late(&self, paths: Vec<PathBuf>) -> bool {
+        if let Some(create) = self.view_as::<CreateView>() {
             create.add_paths(paths);
         } else if !self.gathered.borrow().is_empty() {
             self.gather(paths);
+        } else {
+            return paths.is_empty();
         }
+        true
     }
     pub fn show_archive(&self) {
         let session = self.session.borrow().clone();
@@ -606,14 +609,14 @@ impl App {
             done: self.told(|app, result| app.job_done(result)),
         };
         let JobPlan { work, subject, stripes, quiet, failure, then } = plan;
-        let (kind, archive) = (work.kind, work.archive.clone());
+        let kind = work.kind;
         #[cfg(feature = "dev")]
         {
             let source = None; // it must not keep the archive open
             *self.last_work.borrow_mut() = Work { source, ..work.clone() };
         }
         let job = Job::start(&*host, work, listener);
-        *self.job.borrow_mut() = Some(Current { job, kind, archive, subject, stripes, quiet, failure, then });
+        *self.job.borrow_mut() = Some(Current { job, kind, subject, stripes, quiet, failure, then });
         host.set_busy(true);
         self.updates_changed();
     }
@@ -650,7 +653,7 @@ impl App {
     }
     fn job_done(&self, result: Result<Stats>) {
         let Some(current) = self.job.take() else { return };
-        let Current { job, kind, archive, stripes, quiet, failure, then, .. } = current;
+        let Current { job, kind, stripes, quiet, failure, then, .. } = current;
         drop(job); // its thread has nothing left to do
         let host = self.host();
         host.set_busy(false);
@@ -681,7 +684,7 @@ impl App {
             return;
         }
         if cancelled {
-            if self.one_task.get() {
+            if self.small.get() {
                 return host.close_window();
             }
             let create = kind == JobKind::Create;
@@ -696,7 +699,7 @@ impl App {
         match &result {
             Ok(stats) if kind == JobKind::Create => {
                 self.settings.borrow_mut().remember(Recent {
-                    path: archive,
+                    path: stats.archive.clone(),
                     size: stats.bytes_in,
                     packed: stats.bytes_packed,
                     opened: format::now(),
@@ -1192,9 +1195,14 @@ impl App {
             };
             self.put_view(OpeningView::new(&self.me, text, "Looking at the files..."));
         }
+        self.wait_for_more();
+    }
+    /// Begins to wait for more of them, from now on.
+    pub fn wait_for_more(&self) {
+        let several = self.gathered.borrow().len() > 1;
         self.ui.cancel_timers(self.gather_timer);
         self.ui.after(
-            GATHER_PATIENCE,
+            if several { GATHER_MORE } else { GATHER_PATIENCE },
             self.gather_timer,
             when(&self.me, |app: &Self| {
                 app.on_gathered.call();

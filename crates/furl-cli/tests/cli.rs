@@ -51,7 +51,9 @@ fn exit_codes() {
     let version = run(&["--version"]);
     assert_eq!((version.0, version.2.is_empty()), (0, true));
     assert!(version.1.contains(env!("CARGO_PKG_VERSION")), "{}", version.1);
-    assert!(run(&["--help"]).0 == 0 && run(&["--help"]).1.contains("furl x <archive>"));
+    let help = run(&["--help"]);
+    assert!(help.0 == 0 && help.1.contains("furl x <archive>"));
+    assert_eq!(help.1.matches('\n').count(), help.1.matches("\r\n").count(), "lines end as Windows expects it");
     assert_eq!(run(&["fold", "a.furl"]).0, 2, "a command that does not exist");
     assert_eq!(run(&["a", "a.furl", "--wrong"]).0, 2, "an option that does not exist");
     let (code, out, complaint) = run(&["t", "missing.furl"]);

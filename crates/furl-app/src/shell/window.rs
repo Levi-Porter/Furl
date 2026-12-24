@@ -250,7 +250,8 @@ impl Window {
         self.read_scale();
         let host: Weak<dyn Host> = self.me.clone();
         let mut settings = Settings::load(o.settings.as_deref());
-        if !o.test && settings.old_records.iter().any(|r| !r.is_empty()) {
+        let old = settings.old_records.iter().any(|r| !r.is_empty());
+        if !o.test && old && explorer::are_free(&settings.old_records, &platform::own_path()) {
             self.renew_explorer(&mut settings);
         }
         if !o.test && is_installed_copy() {
@@ -538,9 +539,17 @@ impl Window {
         if self.painting.get() || hidden || self.app.get().is_none() {
             return;
         }
+        /// Also after a mistake somewhere in a widget: or nothing would ever be drawn again.
+        struct Painted<'a>(&'a Cell<bool>);
+        impl Drop for Painted<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         self.painting.set(true);
+        let painted = Painted(&self.painting);
         let drawn = self.draw(client);
-        self.painting.set(false);
+        drop(painted);
         if drawn.is_ok() {
             self.failures.set(0);
             return;
@@ -718,7 +727,9 @@ impl Window {
                 }
                 let text = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2) };
                 let paths = text.split(|&c| c == u16::from(b'\n')).filter(|path| !path.is_empty());
-                app?.add_paths_late(paths.map(|path| OsString::from_wide(path).into()).collect());
+                if !app?.add_paths_late(paths.map(|path| OsString::from_wide(path).into()).collect()) {
+                    return DONE; // whoever has brought them opens a window of their own
+                }
                 self.files_arrived.set(self.files_arrived.get() + 1);
                 YES
             }

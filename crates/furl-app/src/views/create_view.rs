@@ -1,5 +1,6 @@
 //! New archive: what goes in on the left, how to pack it on the right.
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -762,10 +763,11 @@ impl CreateView {
 
     pub fn add_paths(&self, paths: Vec<PathBuf>) {
         let mut fresh = Vec::new();
+        // The same thing twice makes no sense; quietly keep the first.
+        let key = |p: &PathBuf| p.to_string_lossy().to_lowercase();
+        let mut there: HashSet<String> = self.draft.borrow().items.iter().map(|i| key(&i.path)).collect();
         for path in paths {
-            // The same thing twice makes no sense; quietly keep the first.
-            let key = |p: &PathBuf| p.to_string_lossy().to_lowercase();
-            if !self.draft.borrow().items.iter().any(|i| key(&i.path) == key(&path)) {
+            if there.insert(key(&path)) {
                 let item = DraftItem { folder: path.is_dir(), path, id: next_id(), ..Default::default() };
                 fresh.push(item.id);
                 self.draft.borrow_mut().items.push(item);

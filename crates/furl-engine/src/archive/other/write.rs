@@ -376,6 +376,8 @@ pub struct Written {
     pub files: u32,
     pub folders: u32,
     pub skipped: Vec<Skipped>,
+    /// Where it is.
+    pub archive: PathBuf,
 }
 impl Written {
     fn count(&mut self, size: u64, folder: bool) {
@@ -517,6 +519,6 @@ pub fn write(mut task: Task) -> Res<Written> {
         return Err(s.reason.clone().into());
     }
     new.file().set_size(w.size)?;
-    new.replace_target(&mark)?;
+    w.archive = new.put_in_place(&mark, task.options.keep_existing && task.update.is_none())?;
     Ok(w)
 }

@@ -100,6 +100,8 @@ impl Draft {
             }
         }
         let options = CreateOptions {
+            // whoever wants to replace something has said so when it was there already
+            keep_existing: !archive.exists(),
             format: Some(self.kind().format),
             level: self.level,
             threads,
@@ -121,9 +123,7 @@ fn documents() -> PathBuf {
 }
 /// The same place, but with a number in the name if there is something already: "a.tar.gz" becomes "a (2).tar.gz".
 pub fn free_name(target: &Path) -> PathBuf {
-    let name = name_of(target);
-    let (stem, end) = name.split_at(name.len() - extension_length(&name));
-    let numbered = (2..).map(|i| target.with_file_name(format!("{stem} ({i}){end}")));
+    let numbered = (2..).map(|i| numbered_archive(target, i));
     std::iter::once(target.to_path_buf()).chain(numbered).find(|p| !p.exists()).unwrap()
 }
 

@@ -2,10 +2,13 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::installer::{is_installed_copy, start_installer};
 use super::key::RELEASE_KEY;
@@ -92,7 +95,10 @@ impl Shared {
     fn load(&self, wanted: &Release) -> Result<(), String> {
         const DISK: &str = "The download could not be written to the disk.";
         const WRONG: &str = "The download is not what it should be.";
-        let mut file = fs::File::create(self.partial()).map_err(|_| "There is no room for the download.")?;
+        // nobody may take it away, least of all another window that clears up when it opens
+        let mut how = fs::File::options();
+        how.write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ.0);
+        let mut file = how.open(self.partial()).map_err(|_| "There is no room for the download.")?;
         let (mut sha, mut got, mut shown) = (Sha256::new(), 0, 0);
         let (mut too_much, mut written) = (false, true);
         let answer = self.web.fetch(&wanted.url, &mut |data| {
@@ -198,8 +204,8 @@ impl Updates for RealUpdates {
             state.release.clone().filter(|_| state.status.stage == Stage::Ready)
         };
         let Some(wanted) = wanted else { return false };
-        let mut process = match start_installer(&shared.installer(), wanted.size, &wanted.sha256) {
-            Ok(process) => process,
+        let (mut process, checked) = match start_installer(&shared.installer(), wanted.size, &wanted.sha256) {
+            Ok(started) => started,
             Err(why) => {
                 shared.fail(why);
                 return false;
@@ -213,6 +219,7 @@ impl Updates for RealUpdates {
         let shared = shared.clone();
         let watch = move || {
             _ = process.wait();
+            drop(checked);
             shared.set(|s| {
                 s.status.stage = Stage::Ready;
                 s.status.message = "The update was not installed.".into();

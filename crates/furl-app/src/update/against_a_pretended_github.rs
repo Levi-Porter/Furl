@@ -343,6 +343,9 @@ fn downloads() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(updates.status().stage, Stage::Downloading);
+    // every window that opens clears up what earlier updates have left
+    drop(make(changes.clone()));
+    assert!(partial.exists(), "but not what another one is downloading");
     updates.cancel();
     assert!(until(&updates, Stage::Available) && !partial.exists(), "it can be cancelled");
     s.slow.store(false, SeqCst);
@@ -353,7 +356,7 @@ fn downloads() {
     assert_eq!(updates.status().stage, Stage::Ready, "looking again does not lose it");
     // it is no program, so nothing happens here
     let (size, sum) = (installer().len() as u64, sha256_of(&installer()));
-    let why = |r: Result<std::process::Child, String>| r.err().unwrap_or_default();
+    let why = |r: Result<(std::process::Child, std::fs::File), String>| r.err().unwrap_or_default();
     assert!(why(start_installer(&there, size, &sum)).starts_with("Windows did not allow"));
     assert!(why(start_installer(&there, size + 1, &sum)).starts_with("The installer is not what"));
     // somebody exchanges it on the disk
@@ -361,6 +364,16 @@ fn downloads() {
     assert!(!updates.install() && updates.status().stage == Stage::Failed, "an exchanged one is not started");
     std::fs::remove_file(&there).unwrap();
     assert!(why(start_installer(&there, 1, "")).starts_with("The installer is not there"));
+
+    // One that starts. Nobody can put something else in its place as long as it runs.
+    let program = std::fs::read("C:\\Windows\\System32\\where.exe").unwrap();
+    std::fs::write(&there, &program).unwrap();
+    let (mut process, checked) = start_installer(&there, program.len() as u64, &sha256_of(&program)).unwrap();
+    process.wait().unwrap();
+    let away = there.with_extension("away");
+    assert!(std::fs::rename(&there, &away).is_err() && std::fs::write(&there, "x").is_err());
+    drop(checked);
+    std::fs::remove_file(&there).unwrap();
 
     // the end comes in the middle of a download
     s.slow.store(true, SeqCst);
@@ -398,6 +411,15 @@ fn web() {
         let answer = get(&*web, bad, 100);
         assert!(answer.status == 0 && !answer.error.is_empty(), "{bad}");
     }
+    // nobody is there, or somebody who hangs up
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let error = get(&*web, &format!("https://{nobody}/x"), 100).error;
+    assert_eq!(error, "GitHub cannot be reached. Check the internet connection.");
+    let rude = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/x", rude.local_addr().unwrap());
+    std::thread::spawn(move || rude.incoming().for_each(drop));
+    let error = get(&*web, &url, 100).error;
+    assert!(!error.contains("error 0"), "{error}");
     // a server that takes the call and never says a word
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/x", server.local_addr().unwrap());

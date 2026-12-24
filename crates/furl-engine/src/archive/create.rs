@@ -293,7 +293,7 @@ impl Work<'_> {
             stats.folders += u32::from(i.folder);
             stats.bytes_in += i.size;
         }
-        stats.bytes_packed = w.finish(items)?;
+        (stats.bytes_packed, stats.archive) = w.finish(items)?;
         stats.seconds = status.seconds();
         Ok(stats)
     }
@@ -357,6 +357,7 @@ impl Work<'_> {
             bytes_packed: w.size,
             seconds: status.seconds(),
             skipped: w.skipped,
+            archive: w.archive,
         })
     }
 }

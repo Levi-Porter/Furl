@@ -31,8 +31,9 @@ pub fn is_installed_copy() -> bool {
 }
 
 /// Checks size and SHA-256 once more, while nobody can change the file any more, and starts it. One sentence when that does
-/// not work.
-pub fn start_installer(file: &Path, size: u64, sha256: &str) -> Result<Child, String> {
+/// not work. The installer starts the same file again when Windows has asked for administrator rights, and until then it
+/// has to stay what it is: so whoever calls keeps it open as long as the process runs.
+pub fn start_installer(file: &Path, size: u64, sha256: &str) -> Result<(Child, File), String> {
     if !running(&own_folder().join("furl.exe")).is_empty() {
         // the installer would end it in the middle of its work
         return Err("The furl command is still working. Try again when it is done.".into());
@@ -48,7 +49,8 @@ pub fn start_installer(file: &Path, size: u64, sha256: &str) -> Result<Child, St
     if got != size || sha.finish() != sha256 {
         return Err("The installer is not what it should be. Download it again.".into());
     }
-    let started = Command::new(file).raw_arg(ARGUMENTS).spawn();
-    drop(held);
-    started.map_err(|_| "Windows did not allow the installer to start.".into())
+    match Command::new(file).raw_arg(ARGUMENTS).spawn() {
+        Ok(process) => Ok((process, held)),
+        Err(_) => Err("Windows did not allow the installer to start.".into()),
+    }
 }

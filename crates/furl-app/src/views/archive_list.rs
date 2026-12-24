@@ -152,6 +152,9 @@ impl ArchiveList {
         self.model.borrow().clone().expect("there are no rows without a model")
     }
     pub fn set_model(&self, model: Arc<ArchiveModel>) {
+        // a rubber band that has begun before knows nothing of these rows
+        self.lose_press();
+        *self.band_base.borrow_mut() = Selection::default();
         *self.selection.borrow_mut() = Selection { bits: vec![0; model.len() / 64 + 1], count: 0 };
         *self.model.borrow_mut() = Some(model);
         self.rows.borrow_mut().clear();

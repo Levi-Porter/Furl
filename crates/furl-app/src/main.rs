@@ -119,7 +119,9 @@ fn collect(window: &Rc<Window>, collector: Collector, gathers: bool) {
         drop(collector.take());
     };
     if gathers {
-        return window.app().on_gathered.set(stop); // it knows best when that was all
+        // It knows best when that was all. Nobody could send it anything before the mark was there.
+        window.app().on_gathered.set(stop);
+        return window.app().wait_for_more();
     }
     fn wait(window: &Rc<Window>, owner: u32, seen: Rc<Cell<u32>>, stop: Rc<dyn Fn()>) {
         let me = Rc::downgrade(window);
@@ -167,7 +169,7 @@ fn clean_up(settings_file: Option<&Path>, below: Option<&str>) {
         explorer::apply(&mut store.below(below), ExplorerWish::default(), &exe);
     }
     let mut settings = Settings::load(settings_file);
-    if settings.old_records.iter().any(|r| !r.is_empty()) {
+    if settings.old_records.iter().any(|r| !r.is_empty()) && explorer::are_free(&settings.old_records, &exe) {
         explorer::take_over(&mut Software::of_user().below(below), &mut settings.old_records);
         settings_file.map(|file| settings.save(file));
     }

@@ -2,9 +2,8 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{GetLastError, WIN32_ERROR};
 use windows::Win32::Networking::WinHttp::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Answer {
@@ -65,8 +64,9 @@ impl Drop for Handle {
 unsafe impl Send for Handle {}
 
 /// WinHTTP's own errors have no text in the system's tables.
-fn describe(code: WIN32_ERROR) -> String {
-    match code.0 {
+fn describe(e: &Error) -> String {
+    // the lower half of what Windows makes of an error of its own
+    match e.code().0 as u32 & 0xffff {
         ERROR_WINHTTP_TIMEOUT => "The server did not answer in time.".into(),
         ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT => {
             "GitHub cannot be reached. Check the internet connection.".into()
@@ -97,15 +97,13 @@ impl WindowsWeb {
     fn request(&self) -> std::sync::MutexGuard<'_, Request> {
         self.request.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn broken(&self) -> Answer {
-        let code = unsafe { GetLastError() };
-        Answer::failed(if self.request().stopped { STOPPED.into() } else { describe(code) })
+    fn broken(&self, e: &Error) -> Answer {
+        Answer::failed(if self.request().stopped { STOPPED.into() } else { describe(e) })
     }
-    /// None: see `broken()`.
-    fn ask(&self, url: &[u16], take: &mut dyn FnMut(&[u8]) -> bool) -> Option<Answer> {
+    fn ask(&self, url: &[u16], take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer> {
         // a length of 0 would mean "up to the next zero", wherever that may be
         if url.is_empty() {
-            return Some(Answer::failed(NO_ADDRESS));
+            return Ok(Answer::failed(NO_ADDRESS));
         }
         unsafe {
             let mut parts = URL_COMPONENTS {
@@ -116,7 +114,7 @@ impl WindowsWeb {
                 ..Default::default()
             };
             if WinHttpCrackUrl(url, 0, &mut parts).is_err() || parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
-                return Some(Answer::failed(NO_ADDRESS));
+                return Ok(Answer::failed(NO_ADDRESS));
             }
             let text = |at: *mut u16, length: u32| std::slice::from_raw_parts(at, length as usize);
             let host = HSTRING::from_wide(text(parts.lpszHostName.0, parts.dwHostNameLength));
@@ -124,7 +122,8 @@ impl WindowsWeb {
             let path = text(parts.lpszUrlPath.0, parts.dwUrlPathLength + parts.dwExtraInfoLength);
             let path = HSTRING::from_wide(path);
 
-            let some = |h: *mut c_void| Some(Handle(h)).filter(|h| !h.0.is_null()).or_else(|| None);
+            // the error is that of the last call, so it has to be asked for before a handle is closed
+            let some = |h: *mut c_void| if h.is_null() { Err(Error::from_thread()) } else { Ok(Handle(h)) };
             let name = HSTRING::from(&self.name);
             let none = PCWSTR::null();
             let session = WinHttpOpen(&name, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, none, none, 0);
@@ -138,7 +137,7 @@ impl WindowsWeb {
             {
                 let mut now = self.request();
                 if now.stopped {
-                    return Some(Answer::failed(STOPPED));
+                    return Ok(Answer::failed(STOPPED));
                 }
                 now.handle = Some(handle);
             }
@@ -148,27 +147,27 @@ impl WindowsWeb {
             result
         }
     }
-    unsafe fn answer(request: *mut c_void, take: &mut dyn FnMut(&[u8]) -> bool) -> Option<Answer> {
+    unsafe fn answer(request: *mut c_void, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer> {
         unsafe {
-            WinHttpSendRequest(request, None, None, 0, 0, 0).ok()?;
-            WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
+            WinHttpSendRequest(request, None, None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request, std::ptr::null_mut())?;
             let (mut status, mut size) = (0u32, 4);
             let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
             let to = Some((&raw mut status).cast());
-            WinHttpQueryHeaders(request, what, PCWSTR::null(), to, &mut size, std::ptr::null_mut()).ok()?;
+            WinHttpQueryHeaders(request, what, PCWSTR::null(), to, &mut size, std::ptr::null_mut())?;
             let answer = Answer { status, ..Default::default() };
             if !answer.good() {
-                return Some(answer);
+                return Ok(answer);
             }
             let mut buffer = vec![0u8; 128 << 10];
             loop {
                 let mut n = 0;
-                WinHttpReadData(request, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut n).ok()?;
+                WinHttpReadData(request, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut n)?;
                 if n == 0 {
-                    return Some(answer);
+                    return Ok(answer);
                 }
                 if !take(&buffer[..n as usize]) {
-                    return Some(Answer::failed(STOPPED));
+                    return Ok(Answer::failed(STOPPED));
                 }
             }
         }
@@ -177,7 +176,7 @@ impl WindowsWeb {
 impl Web for WindowsWeb {
     fn fetch(&self, url: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Answer {
         let url: Vec<u16> = url.encode_utf16().collect();
-        self.ask(&url, take).unwrap_or_else(|| self.broken())
+        self.ask(&url, take).unwrap_or_else(|e| self.broken(&e))
     }
     fn stop(&self) {
         let handle = {

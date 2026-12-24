@@ -259,6 +259,16 @@ pub fn format_of(name: &Path) -> Option<Format> {
 pub fn extension_length(name: &str) -> usize {
     extension_of(name).map_or(0, |e| e.0.len())
 }
+/// A name for an archive when there is one already: "a.tar.gz" becomes "a (2).tar.gz".
+pub fn numbered_archive(path: &Path, number: u32) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, end) = name.split_at(name.len() - extension_length(&name));
+    let end = format!(" ({number}){end}");
+    // no disk takes longer ones
+    let mut stem = stem.to_string();
+    while stem.encode_utf16().count() + end.encode_utf16().count() > 255 && stem.pop().is_some() {}
+    path.with_file_name(stem + &end)
+}
 /// Whether `Archive::open()` is worth trying, judging by the name.
 pub fn is_archive_name(name: &str) -> bool {
     extension_length(name) != 0
@@ -343,6 +353,9 @@ pub struct CreateOptions {
     pub exclude: Vec<String>,
     /// Record files that cannot be opened in `Stats::skipped`.
     pub skip_unreadable: bool,
+    /// When there is a file with the archive's name in the end, it stays, and the archive gets a number:
+    /// `Stats::archive`. Otherwise it is replaced.
+    pub keep_existing: bool,
 }
 impl Default for CreateOptions {
     fn default() -> Self {
@@ -354,6 +367,7 @@ impl Default for CreateOptions {
             comment: String::new(),
             exclude: Vec::new(),
             skip_unreadable: true,
+            keep_existing: false,
         }
     }
 }
@@ -374,6 +388,8 @@ pub struct Stats {
     pub folders: u32,
     pub seconds: f64,
     pub skipped: Vec<Skipped>,
+    /// What was made or changed.
+    pub archive: PathBuf,
 }
 
 /// Adds, replaces and removes entries. What is not touched is not compressed again, except in 7z and TAR archives.
@@ -557,6 +573,9 @@ mod tests {
         assert_eq!(extension_length("b.gz"), 3);
         assert_eq!(extension_length("folder/.gz"), 0);
         assert!(is_archive_name("a.7z.001") && !is_archive_name("a.txt"));
+        assert_eq!(numbered_archive(Path::new("C:\\x\\a.b.tar.gz"), 3), Path::new("C:\\x\\a.b (3).tar.gz"));
+        let long = numbered_archive(Path::new(&format!("{}.furl", "ä".repeat(250))), 12);
+        assert_eq!(long, Path::new(&format!("{} (12).furl", "ä".repeat(245))));
     }
 
     #[test]

@@ -726,7 +726,7 @@ impl Archive for MockArchive {
             files: info.files,
             folders: info.folders,
             seconds: start.elapsed().as_secs_f64(),
-            skipped: Vec::new(),
+            ..Default::default()
         })
     }
     fn read(&self, entry: u32, limit: u64) -> Result<Vec<u8>> {
@@ -821,7 +821,8 @@ pub fn create(
         }
     }
     stats.seconds = start.elapsed().as_secs_f64();
-    memory().created.insert(lower(archive), Nature { format, password: options.password.clone() });
+    stats.archive = if says(archive, "taken") { numbered_archive(archive, 2) } else { archive.into() };
+    memory().created.insert(lower(&stats.archive), Nature { format, password: options.password.clone() });
     Ok(stats)
 }
 

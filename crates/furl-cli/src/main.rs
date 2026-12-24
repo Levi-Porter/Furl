@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use furl_engine::base::trace;
 use furl_engine::*;
-use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, FILETIME, GetLastError, SYSTEMTIME, SetLastError};
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
@@ -43,7 +43,9 @@ Options
 
 /// When nobody listens any more, as behind `furl l x | more`, there is nothing left to do.
 fn put(to: &mut dyn Write, text: fmt::Arguments) {
-    if to.write_fmt(text).and_then(|()| to.flush()).is_err() {
+    // other tools of Windows look for lines that end like this
+    let text = text.to_string().replace('\n', "\r\n");
+    if to.write_all(text.as_bytes()).and_then(|()| to.flush()).is_err() {
         exit(1);
     }
 }
@@ -107,6 +109,8 @@ struct Options {
     terminal: bool,
 }
 
+/// Whoever has it writes to the last line.
+static SCREEN: Mutex<()> = Mutex::new(());
 /// Set by Ctrl+C.
 static STOP: OnceLock<StopToken> = OnceLock::new();
 fn stop() -> &'static StopToken {
@@ -132,6 +136,7 @@ impl Options {
         }
         let last = AtomicU64::new(u64::MAX);
         let r = run(Some(&|p| {
+            let Ok(_screen) = SCREEN.try_lock() else { return }; // somebody is being asked something
             let now = (p.bytes_done as u128 * 1000 / p.bytes_total.max(1) as u128) as u64;
             if last.swap(now, Ordering::Relaxed) != now {
                 let speed = if p.seconds > 0.0 { p.bytes_done as f64 / p.seconds / 1e6 } else { 0.0 };
@@ -159,24 +164,49 @@ impl Options {
                     && self.create.password.is_empty() =>
             {
                 show!("Password: ");
-                open(self.archive(), &hidden_line(), stop())
+                let password = answer(true);
+                say!("");
+                open(self.archive(), &password.ok_or(Errc::Cancelled)?, stop())
             }
             a => a,
         }
     }
 }
-/// Reads a line that does not appear on the screen.
-fn hidden_line() -> String {
+/// Reads a line. A `secret` one does not appear on the screen. None after Ctrl+C: the standard library would just go on
+/// reading then.
+fn answer(secret: bool) -> Option<String> {
     let mut line = String::new();
     unsafe {
         let (keyboard, mut mode) = (GetStdHandle(STD_INPUT_HANDLE), 0);
-        GetConsoleMode(keyboard, &mut mode);
-        SetConsoleMode(keyboard, mode & !ENABLE_ECHO_INPUT);
-        _ = stdin().read_line(&mut line);
-        SetConsoleMode(keyboard, mode);
+        if GetConsoleMode(keyboard, &mut mode) == 0 {
+            // a file, or another program
+            _ = stdin().read_line(&mut line);
+        } else {
+            if secret {
+                SetConsoleMode(keyboard, mode & !ENABLE_ECHO_INPUT);
+            }
+            let (mut all, mut part) = (Vec::new(), [0u16; 256]);
+            let good = loop {
+                let mut n = 0;
+                SetLastError(0);
+                let read =
+                    ReadConsoleW(keyboard, part.as_mut_ptr().cast(), part.len() as u32, &mut n, core::ptr::null());
+                if read == 0 || GetLastError() == ERROR_OPERATION_ABORTED {
+                    break false;
+                }
+                all.extend_from_slice(&part[..n as usize]);
+                if n == 0 || all.ends_with(&[u16::from(b'\n')]) {
+                    break true;
+                }
+            };
+            SetConsoleMode(keyboard, mode);
+            if !good {
+                return None;
+            }
+            line = String::from_utf16_lossy(&all);
+        }
     }
-    say!("");
-    line.trim_end_matches(['\r', '\n']).into()
+    Some(line.trim_end_matches(['\r', '\n']).into())
 }
 
 fn report_skipped(skipped: &[Skipped]) {
@@ -257,12 +287,11 @@ fn extract(o: &Options) -> Code {
         if let Some(all) = *all {
             return all;
         }
+        let _screen = SCREEN.lock();
         o.clear_line();
         let name = path_of(c.destination);
         show!("{name} exists. [r]eplace, [s]kip, [k]eep both, [R]eplace all, [S]kip all, [c]ancel? ");
-        let mut line = String::new();
-        _ = stdin().read_line(&mut line);
-        match line.chars().next() {
+        match answer(false).unwrap_or_default().chars().next() {
             Some('R') => *all.insert(Conflict::Replace),
             Some('S') => *all.insert(Conflict::Skip),
             Some('r') => Conflict::Replace,

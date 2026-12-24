@@ -3,13 +3,15 @@
 //! Everything here lies below `Software` in the registry: of the whole PC for a copy that the installer has put into Program
 //! Files (which only administrators may change, so that Windows asks), of the user for any other. Nothing is written unless
 //! somebody wants it, and taking it back removes exactly what is ours.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use furl_engine::{ARCHIVE_EXTENSIONS, EXTENSION};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows::core::HSTRING;
+
+use super::processes::same_place;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -216,8 +218,19 @@ impl Out {
 fn levels(key: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(key), |key| key.rfind('\\').map(|i| &key[..i]))
 }
+/// The key of the command that tells whose a value is: copies of Furl in other places use the same names.
+fn command_of(part: Part, key: &str) -> String {
+    const VERB: &str = "\\shell\\Furl.";
+    if let Some(at) = key.find(VERB) {
+        let name = at + VERB.len();
+        let end = key[name..].find('\\').map_or(key.len(), |i| name + i);
+        return format!("{}\\command", &key[..end]);
+    }
+    let program = if matches!(part, Part::OpenFiles | Part::Menu) { PROGRAM } else { OTHER_PROGRAM };
+    format!("Classes\\{program}\\shell\\open\\command")
+}
 /// False when Windows has refused; then nothing of it is there.
-fn add(store: &mut dyn RegistryStore, values: &[RegistryValue]) -> bool {
+fn add(store: &mut dyn RegistryStore, part: Part, values: &[RegistryValue]) -> bool {
     for v in values {
         // Someone else's value stays; ours would not come back out cleanly.
         let there = store.read(&v.key, &v.name);
@@ -225,20 +238,27 @@ fn add(store: &mut dyn RegistryStore, values: &[RegistryValue]) -> bool {
             continue;
         }
         if !store.write(v) {
-            remove(store, values);
+            remove(store, part, values);
             return false;
         }
     }
     true
 }
-/// Takes out what is still as we left it, then the keys that nothing else is in.
-fn remove(store: &mut dyn RegistryStore, values: &[RegistryValue]) {
-    for v in values {
+/// Takes out what is still as we left it, then the keys that nothing else is in. What another copy has written stays, also
+/// the parts of it that look the same.
+fn remove(store: &mut dyn RegistryStore, part: Part, values: &[RegistryValue]) {
+    let is_theirs = |v: &&RegistryValue| {
+        let command = command_of(part, &v.key);
+        let ours = values.iter().find(|x| x.key == command && x.name.is_empty());
+        store.read(&command, "").is_some_and(|there| ours.is_some_and(|ours| ours.data != there))
+    };
+    let ours: Vec<&RegistryValue> = values.iter().filter(|v| !is_theirs(v)).collect();
+    for v in &ours {
         if store.read(&v.key, &v.name).as_ref() == Some(&v.data) {
             store.erase(&v.key, &v.name);
         }
     }
-    for v in values.iter().rev() {
+    for v in ours.iter().rev() {
         levels(&v.key).for_each(|key| store.prune(key));
     }
 }
@@ -269,14 +289,14 @@ pub fn apply(store: &mut dyn RegistryStore, wish: ExplorerWish, exe: &Path) -> b
     // The last ones first: they may use a key that an earlier one made, and that has to be empty to go.
     for (part, on) in parts.into_iter().rev() {
         if !on {
-            remove(store, &values_of(part, exe));
+            remove(store, part, &values_of(part, exe));
         }
     }
     let mut all = true;
     for (part, on) in parts {
         let values = values_of(part, exe);
         if on && !is_there(store, &values) {
-            all &= add(store, &values);
+            all &= add(store, part, &values);
         }
     }
     all
@@ -293,6 +313,11 @@ impl OldRecord {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty() && self.keys.is_empty()
     }
+    /// Of the copy that wrote it.
+    fn program(&self) -> Option<PathBuf> {
+        let command = self.values.iter().find(|v| v.key.ends_with("\\command"))?;
+        command.data.strip_prefix('"')?.split_once('"').map(|(path, _)| path.into())
+    }
     pub fn take_back(&self, store: &mut dyn RegistryStore) {
         let full = |key: &str| format!("Classes\\{key}");
         for v in &self.values {
@@ -304,6 +329,10 @@ impl OldRecord {
     }
 }
 
+/// Whether they are about this program, or about one that is gone. Another copy that is still there needs its entries.
+pub fn are_free(records: &[OldRecord; 4], exe: &Path) -> bool {
+    records.iter().filter_map(OldRecord::program).all(|program| same_place(&program, exe) || !program.exists())
+}
 /// What an old version had switched on.
 pub fn state_of_old(records: &[OldRecord; 4]) -> ExplorerWish {
     let on = |i: usize| !records[i].is_empty();
@@ -469,10 +498,36 @@ mod tests {
         assert_eq!(state(&store, exe()), ExplorerWish::default());
         assert!(apply(&mut store, ALL, exe()));
         assert_eq!((state(&store, exe()), state(&store, old)), (ALL, ExplorerWish::default()));
-        // the old one cannot take away what the new one has written
+        // the old one cannot take away what the new one has written, not even when it is told to do something of its own
+        let before = store.clone();
         assert!(apply(&mut store, ExplorerWish::default(), old));
-        let command = store.read("Classes\\*\\shell\\Furl.Create2To\\command", "").unwrap();
-        assert!(command.contains("Program Files"));
+        assert_eq!(store, before);
+        assert!(apply(&mut store, ExplorerWish { open: true, ..Default::default() }, old));
+        assert_eq!(state(&store, old), ExplorerWish { open: true, ..Default::default() });
+        assert_eq!(state(&store, exe()).text(), "menu,others");
+        assert_eq!(store.read("Classes\\*\\shell\\Furl.Create1Here", "MUIVerb").unwrap(), "Furl here");
+        // and both together leave nothing behind
+        assert!(apply(&mut store, ExplorerWish::default(), exe()) && apply(&mut store, ExplorerWish::default(), old));
+        assert!(store.keys.is_empty(), "{:?}", store.keys);
+    }
+    #[test]
+    fn whose_records() {
+        let command = |exe: &str| RegistryValue {
+            key: "*\\shell\\Furl.Create\\command".into(),
+            data: format!("\"{exe}\" --create \"%1\""),
+            ..Default::default()
+        };
+        let of = |exe| {
+            [
+                OldRecord { values: vec![command(exe)], keys: Vec::new() },
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            ]
+        };
+        let (there, gone) = ("C:\\Windows\\explorer.exe", "C:\\Windows\\no such program.exe");
+        assert!(!are_free(&of(there), exe()) && are_free(&of(there), Path::new("c:\\windows\\Explorer.EXE")));
+        assert!(are_free(&of(gone), exe()) && are_free(&Default::default(), exe()));
     }
 
     #[test]

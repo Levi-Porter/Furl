@@ -159,7 +159,7 @@ pub struct JobView {
     checksums: bool,
     subject: String,
     verb: &'static str,
-    archive: PathBuf,
+    archive: RefCell<PathBuf>,
     destination: PathBuf,
     stripes: Vec<Stripe>,
     state: Cell<State>,
@@ -213,7 +213,7 @@ impl JobView {
             checksums: w.source.as_ref().is_none_or(|s| s.info().has_checksums),
             subject: plan.subject.clone(),
             verb,
-            archive: w.archive.clone(),
+            archive: RefCell::new(w.archive.clone()),
             destination: w.destination.clone(),
             stripes: plan.stripes.clone(),
             state: Cell::new(State::Running),
@@ -275,10 +275,10 @@ impl JobView {
     fn leave(&self) {
         let app = self.app();
         app.host().taskbar(TaskbarState::None, 0.0);
-        if app.one_task.get() {
-            app.host().close_window();
-        } else if self.kind == JobKind::Create && self.state.get() == State::Failed {
+        if !self.small && self.kind == JobKind::Create && self.state.get() == State::Failed {
             app.show_create(Vec::new()); // everything typed is still there
+        } else if app.one_task.get() {
+            app.host().close_window();
         } else if self.kind != JobKind::Create && app.session.borrow().is_some() {
             app.show_archive();
         } else {
@@ -360,7 +360,9 @@ impl JobView {
     }
     fn reveal(&self) {
         let app = self.app();
-        app.host().reveal(if self.kind == JobKind::Extract { &self.destination } else { &self.archive });
+        let place =
+            if self.kind == JobKind::Extract { self.destination.clone() } else { self.archive.borrow().clone() };
+        app.host().reveal(&place);
         if self.small {
             self.leave();
         }
@@ -406,7 +408,7 @@ impl JobView {
         };
         let mut summary = e.to_string();
         let back = match self.kind {
-            _ if self.app().one_task.get() => "Close",
+            _ if self.small => "Close",
             JobKind::Create => "Change and try again",
             _ => "Back",
         };
@@ -454,13 +456,18 @@ impl JobView {
                 let (before, after) = (format::size_round(s.bytes_in), format::size_round(s.bytes_packed));
                 let saved = format::saved_text(s.bytes_in, s.bytes_packed);
                 let saved = if saved.is_empty() { saved } else { format!(", {saved}") };
-                summary = format!("{before} became {after}{saved}");
+                let mut text = format!("{before} became {after}{saved}");
+                let name = name_of(&s.archive);
+                if !name.is_empty() && name != name_of(&self.archive.replace(s.archive.clone())) {
+                    text += &format!(".\nSomething with that name came first, so it is called {name}");
+                }
+                summary = text;
                 if !self.small {
                     self.add_result_button("Open archive", "open", |view| {
                         let app = view.app();
                         app.draft.take();
                         app.one_task.set(false);
-                        app.open_archive(&view.archive);
+                        app.open_archive(&view.archive.borrow().clone());
                     });
                 }
                 self.add_result_button("Show in folder", "show", Self::reveal);
@@ -812,7 +819,7 @@ fn curve(c: &Canvas, points: &[Vector2], ground: f32, area: bool) -> windows::co
 }
 impl View for JobView {
     fn title(&self) -> String {
-        if self.kind == JobKind::Extract { "Furl".into() } else { name_of(&self.archive) }
+        if self.kind == JobKind::Extract { "Furl".into() } else { name_of(&self.archive.borrow()) }
     }
     fn has_back(&self) -> bool {
         self.finished()

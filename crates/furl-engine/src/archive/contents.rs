@@ -316,7 +316,7 @@ impl<K: Kind> Contents<K> {
             bytes_in: info.bytes_unpacked,
             bytes_packed: info.bytes_packed,
             seconds: status.seconds(),
-            skipped: Vec::new(),
+            ..Default::default()
         })
     }
 

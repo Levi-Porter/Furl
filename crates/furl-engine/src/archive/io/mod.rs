@@ -26,7 +26,7 @@ pub use scan::{Found, now, refresh_size, scan, size_and_time};
 use crate::base::Sent;
 use crate::base::heap;
 use crate::base::pool::{lock, wait};
-use crate::{Errc, Error, Result};
+use crate::{Errc, Error, Result, numbered_archive};
 
 fn classify(e: u32) -> Errc {
     match e {
@@ -379,6 +379,8 @@ pub fn set_folder_times(path: &Path, modified: u64) -> Result {
 /// whatever the reason, nothing of it stays behind.
 pub struct NewFile {
     target: PathBuf,
+    /// Where it goes instead, because something else is there.
+    placed: Option<PathBuf>,
     temporary: PathBuf,
     // The same as the system wants them, made early so that nothing can fail at the end.
     from: Vec<u16>,
@@ -415,7 +417,7 @@ impl NewFile {
             ERROR_PATH_NOT_FOUND => Error { path: folder.to_path_buf(), ..e },
             _ => Error { path: target.to_path_buf(), ..e },
         })?;
-        Ok(Self { target: target.to_path_buf(), temporary, from, to, file: Some(file), there: true })
+        Ok(Self { target: target.to_path_buf(), placed: None, temporary, from, to, file: Some(file), there: true })
     }
     pub fn file(&self) -> &File {
         self.file.as_ref().unwrap()
@@ -430,16 +432,27 @@ impl NewFile {
     pub fn close(&mut self) {
         self.file = None;
     }
-    pub fn replace_target(mut self, web_mark: &[u8]) -> Result {
+    /// Gives the file its name, in one step that nothing can come between. If something with that name is there it is
+    /// replaced, or else, if it is to be kept, the file gets a number. Returns the path that it has in the end.
+    pub fn put_in_place(mut self, web_mark: &[u8], keep_existing: bool) -> Result<PathBuf> {
         self.close();
         set_web_mark(&self.temporary, web_mark);
+        let how = if keep_existing { 0 } else { MOVEFILE_REPLACE_EXISTING };
+        let mut number = 2;
         // Virus scanners and backup programs look at files that have just been written, and as long as they do nobody can
         // replace them. That is over in a moment.
         let old = unsafe { GetFileAttributesW(self.to.as_ptr()) };
         let locked = old != INVALID_FILE_ATTRIBUTES && old & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != 0;
         let mut wait = 1;
-        while unsafe { MoveFileExW(self.from.as_ptr(), self.to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        while unsafe { MoveFileExW(self.from.as_ptr(), self.to.as_ptr(), how) } == 0 {
             let e = last_error(&self.target);
+            if keep_existing && matches!(e.os_code, ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) {
+                let next = numbered_archive(&self.target, number);
+                self.to = native(&next);
+                self.placed = Some(next);
+                number += 1;
+                continue;
+            }
             let busy = matches!(e.os_code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION);
             if locked || !busy {
                 return Err(e);
@@ -453,7 +466,7 @@ impl NewFile {
             wait *= 2;
         }
         self.there = false;
-        Ok(())
+        Ok(self.placed.take().unwrap_or_else(|| core::mem::take(&mut self.target)))
     }
 }
 impl Drop for NewFile {
@@ -545,10 +558,29 @@ mod tests {
         new.file().write_at(0, b"new").unwrap();
         let temporary = new.temporary().to_path_buf();
         assert!(temporary.exists());
-        new.replace_target(b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert_eq!(new.put_in_place(b"[ZoneTransfer]\r\nZoneId=3\r\n", false).unwrap(), path);
         assert!(!temporary.exists());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(web_mark(&path), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        // several that want the same name at the same time: nobody loses anything
+        std::fs::create_dir(folder.0.join("b (3).tar.gz")).unwrap();
+        let places = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (folder, places) = (&folder.0, &places);
+                scope.spawn(move || {
+                    let new = NewFile::new(&folder.join("b.tar.gz")).unwrap();
+                    new.file().write_at(0, &[i]).unwrap();
+                    let place = new.put_in_place(b"", true).unwrap();
+                    assert_eq!(std::fs::read(&place).unwrap(), [i]);
+                    lock(places).push(place);
+                });
+            }
+        });
+        let mut places = places.into_inner().unwrap();
+        places.sort();
+        let names = ["b (2)", "b (4)", "b (5)", "b (6)", "b (7)", "b (8)", "b (9)", "b"];
+        assert_eq!(places, names.map(|name| folder.0.join(format!("{name}.tar.gz"))));
         let temporary = NewFile::new(&path).unwrap().temporary().to_path_buf();
         assert!(!temporary.exists() && path.exists());
         assert_eq!(File::open(&folder.0.join("none")).err().unwrap().code, Errc::NotFound);
