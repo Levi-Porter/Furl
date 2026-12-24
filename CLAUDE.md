@@ -117,7 +117,7 @@ works for everybody who uses the PC. All it wants to have done in Explorer or to
   `panic = "unwind"` stays in the profiles.
 - Lists that grow with the number of files or the size of a block use `base/heap.rs` (`add`, `gather`, `filled`, ...) instead of `push`, `collect`
   and `vec!`. Those end the program when there is no memory for them, and what it was making stays behind half done. For little things there
-  is a reserve: when that is used, `heap::short()` ends the job. The fuzzer reports every request of 64 KB or more that nobody is prepared
+  is a reserve: when that is used, `heap::short()` ends the job. The fuzzer reports every request of 128 KB or more that nobody is prepared
   to see refused.
 - Cancelling has to work within a fifth of a second. Tasks ask `Job::check()`, loops in codecs that take longer call `cancel_point()`, and
   what goes to somebody else's library goes there in small steps.

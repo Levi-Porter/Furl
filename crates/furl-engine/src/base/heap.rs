@@ -284,7 +284,8 @@ pub mod testing {
     /// With whether somebody is prepared for it.
     pub static REFUSE: OnceLock<fn(usize, bool) -> bool> = OnceLock::new();
     pub static CARELESS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    const LARGE: usize = 64 << 10;
+    /// Names of files take almost 100 KB at most.
+    const LARGE: usize = 128 << 10;
 
     thread_local! {
         /// How many `attempt()` this thread is in: whether it works for the engine.

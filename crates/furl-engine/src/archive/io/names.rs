@@ -6,11 +6,13 @@ use std::path::Path;
 
 use windows_sys::Win32::Globalization::{LCMAP_LOWERCASE, LCMapStringEx};
 
+use crate::base::heap::{self, Roomy};
+
 const BACKSLASH: u16 = b'\\' as u16;
 
 /// For functions of Windows: UTF-16 with a zero at the end.
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain([0]).collect()
+    heap::gather(s.as_ref().encode_wide().chain([0]))
 }
 
 /// Absolute path for functions of Windows, with the prefix that lifts the 260 character limit if it needs that.
@@ -42,20 +44,25 @@ pub fn native(path: &Path) -> Vec<u16> {
     for (i, part) in s[if network { 2 } else { 0 }..].split(|&c| c == BACKSLASH).enumerate() {
         let is = |x: &str| part.iter().copied().eq(x.encode_utf16());
         if i < fixed {
-            parts.push(part);
+            parts.add(part);
         } else if is("..") {
             if parts.len() > fixed {
                 parts.pop();
             }
         } else if !part.is_empty() && !is(".") {
-            parts.push(part);
+            parts.add(part);
         }
     }
-    out.extend(parts.join(&BACKSLASH));
-    if parts.len() <= fixed {
-        out.push(BACKSLASH);
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 {
+            out.add(BACKSLASH);
+        }
+        out.add_all(part);
     }
-    out.push(0);
+    if parts.len() <= fixed {
+        out.add(BACKSLASH);
+    }
+    out.add(0);
     out
 }
 
