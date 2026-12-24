@@ -25,7 +25,8 @@ cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|fo
                                  pages of mapped files; a failure prints the command that repeats it
 cargo run --profile quick -p furl-app --features mock [-- --selftest [--only NAME] | -- --shot SCENE|all OUT]
                                  the app on a fake engine with made-up archives, for work on the interface; the self-test drives
-                                 the real window off screen, --shot draws pictures of it; with --features dev on the real engine
+                                 the real window off screen, --shot draws pictures of it; with --features dev on the real engine.
+                                 --monkey [SECONDS] [SEED] clicks, types and drags at random and says where that panics
 cargo test -p furl-app -- --ignored --nocapture online       the updater asks the real GitHub instead of a pretended one
 .\installer\test.ps1 [-Only NAME]     installs, updates and removes "Furl Test", with a part of the registry for itself, also over a
                                  copy of 1.1.1 (old.iss); needs administrator rights and what build.ps1 has made

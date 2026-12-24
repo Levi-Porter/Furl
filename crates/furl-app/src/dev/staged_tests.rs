@@ -241,6 +241,54 @@ fn small_window(r: &Report) {
         r.check(!s.host.closed.get(), "it stays for somebody who uses the keyboard");
     }
     {
+        let s = command(&["D:\\Backups\\Harbour.furl"]);
+        s.wait_for(|| s.app.view_as::<ArchiveView>().is_some() && s.app.model().is_some());
+        let view = s.app.view_as::<ArchiveView>().unwrap();
+        // from one place to another whose name is shorter, by letters that take several bytes
+        for to in [
+            "localisation/港の歌 - 歌詞と注釈",
+            "assets/audio/music",
+            "localisation/港の歌 - 歌詞と注釈",
+            "localisation",
+        ] {
+            view.browse(to, true);
+            s.advance(0.1);
+        }
+        r.check(view.list().focus_row().is_some(), "the folder where one comes from is the one to stand on");
+        view.browse("assets/audio/effects", true);
+        s.advance(0.3);
+        let (list, before) = (view.list().rect(), view.list().selected_count());
+        s.press_at(point(list.x + 700.0, view.list().row_rect(2).centre().y));
+        s.hover_at(point(list.x + 400.0, list.bottom() + 25.0));
+        s.advance(1.5);
+        let (scrolled, many) = (view.list().scroll_offset(), view.list().selected_count());
+        s.app.ui.mouse_up(&MouseEvent::default());
+        r.check(
+            before == 0 && scrolled > 0.0 && many > 10,
+            "a rubber band beyond the edge scrolls and goes on selecting",
+        );
+    }
+    {
+        // a rubber band that begins before the archive has been read
+        let s = command(&["D:\\Backups\\huge.furl"]);
+        for _ in 0..400 {
+            if s.app.view_as::<ArchiveView>().is_some() {
+                break;
+            }
+            s.advance(0.02);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        s.app.ui.layout_now();
+        let early = s.app.model().is_none();
+        let list = s.app.view_as::<ArchiveView>().unwrap().list().rect();
+        s.press_at(point(list.x + 500.0, list.y + 40.0));
+        s.hover_at(point(list.x + 460.0, list.y + 60.0));
+        s.wait_for(|| s.app.model().is_some());
+        s.advance(0.1);
+        s.hover_at(point(list.x + 450.0, list.y + 70.0));
+        r.check(early && s.app.model().is_some(), "a rubber band from before the list was there");
+    }
+    {
         // "Furl into an archive..." asks for more, and that must not be lost
         let start = |name: &str| {
             let s = command(&["--create", "S:\\x\\Harbour"]);

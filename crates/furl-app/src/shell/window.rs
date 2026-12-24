@@ -1256,6 +1256,9 @@ impl Host for Window {
         platform::pick_archive(self.hwnd.get())
     }
 
+    fn make_folder(&self, folder: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(folder)
+    }
     fn reveal(&self, path: &Path) {
         platform::reveal_in_explorer(self.hwnd.get(), path);
     }

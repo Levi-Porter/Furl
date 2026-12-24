@@ -88,8 +88,10 @@ pub trait Host {
         None
     }
 
-    // ---- Explorer
+    // ---- the disk, and Explorer
 
+    /// With those that it lies in.
+    fn make_folder(&self, _: &Path) -> std::io::Result<()>;
     fn reveal(&self, _: &Path) {}
     /// For the taskbar's jump list.
     fn document_opened(&self, _: &Path) {}

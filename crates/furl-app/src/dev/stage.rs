@@ -16,7 +16,7 @@ use crate::gfx::device::{Gfx, Image, draw_offscreen, render_offscreen};
 use crate::gfx::text::TextEngine;
 use crate::gfx::theme::{Color, SystemColors, Tok, high_contrast};
 use crate::shell::explorer::{self, ExplorerWish, RegistryStore};
-use crate::ui::host::{Host, Post};
+use crate::ui::host::{DragOut, Host, Post};
 use crate::ui::widget::*;
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -34,6 +34,11 @@ pub struct StageHost {
     /// The Explorer switches only work with one.
     pub registry: RefCell<Option<Box<dyn RegistryStore>>>,
     pub shared_registry: Cell<bool>,
+    /// Whether somebody chooses something in the dialogs for files, and has something in the clipboard.
+    pub picks: Cell<bool>,
+    /// What goes on in the window while Windows runs a loop of its own: for such a dialog, or (true) while something is
+    /// being dragged.
+    pub meanwhile: RefCell<Option<Rc<dyn Fn(bool)>>>,
     posted: Arc<Mutex<Vec<Work>>>,
 }
 impl Default for StageHost {
@@ -49,6 +54,8 @@ impl Default for StageHost {
             page: RefCell::default(),
             registry: RefCell::default(),
             shared_registry: Cell::default(),
+            picks: Cell::default(),
+            meanwhile: RefCell::default(),
             posted: Arc::default(),
         }
     }
@@ -59,6 +66,16 @@ impl StageHost {
         let some = !batch.is_empty();
         batch.into_iter().for_each(|f| f());
         some
+    }
+    fn go_on(&self, dragging: bool) {
+        let meanwhile = self.meanwhile.borrow().clone();
+        if let Some(f) = meanwhile {
+            f(dragging);
+        }
+    }
+    fn picked(&self, names: &[&str]) -> Vec<PathBuf> {
+        self.go_on(false);
+        if self.picks.get() { names.iter().map(PathBuf::from).collect() } else { Vec::new() }
     }
 }
 /// Where the program would be.
@@ -83,8 +100,42 @@ impl Host for StageHost {
         self.closed.set(true);
     }
     fn pick_folder(&self, _: &str, _: &Path) -> Option<PathBuf> {
+        self.go_on(false);
         self.asked_for_folder.set(self.asked_for_folder.get() + 1);
         Some("D:\\Backups".into())
+    }
+    fn pick_files(&self) -> Vec<PathBuf> {
+        self.picked(&["S:\\x\\Größe.txt", "S:\\x\\b.zip"])
+    }
+    fn pick_folders(&self) -> Vec<PathBuf> {
+        self.picked(&["S:\\x\\Harbour"])
+    }
+    fn pick_archive(&self) -> Option<PathBuf> {
+        self.picked(&["D:\\Backups\\Harbour.zip"]).pop()
+    }
+    fn clipboard(&self) -> String {
+        if self.picks.get() { "ä😀b\r\nc\u{202e}d e\u{301}".into() } else { String::new() }
+    }
+    fn run_until(&self, done: &dyn Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !done() && Instant::now() < end {
+            self.run_posted();
+            self.go_on(true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn drag_out(&self, drag: DragOut) {
+        self.go_on(true);
+        if self.picks.get() {
+            _ = (drag.extract)();
+        }
+    }
+    /// Whatever has been typed, on the disk nothing happens but where it does no harm.
+    fn make_folder(&self, folder: &Path) -> std::io::Result<()> {
+        if folder.starts_with(std::env::temp_dir()) {
+            return std::fs::create_dir_all(folder);
+        }
+        Err(std::io::ErrorKind::PermissionDenied.into())
     }
     fn open_page(&self, page: &str) {
         *self.page.borrow_mut() = page.into();

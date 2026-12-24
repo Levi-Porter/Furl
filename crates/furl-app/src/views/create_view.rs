@@ -849,7 +849,7 @@ impl CreateView {
         let Ok(me) = any.downcast::<Self>().map(|me| Rc::downgrade(&me)) else { return };
         if !folder.is_dir() {
             let note = format!("{} does not exist yet.", folder.display());
-            let make = when(&me, move |view: &Self| match std::fs::create_dir_all(&folder) {
+            let make = when(&me, move |view: &Self| match view.app().host().make_folder(&folder) {
                 Ok(()) => view.create(),
                 Err(e) => {
                     let os_code = e.raw_os_error().unwrap_or(0) as u32;
