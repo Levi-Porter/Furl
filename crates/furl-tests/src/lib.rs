@@ -1,0 +1,59 @@
+//! What the tests of the engine have in common: made-up contents, folders that can be compared, archives made by hand.
+//!
+//! They are quick by default. `FURL_TESTS=long` makes them thorough, `FURL_SEED=5` gives them other contents, and with
+//! `FURL_WITHOUT_7ZIP=1` there is no 7z.dll, so that the library of Windows has to do everything.
+pub mod content;
+pub mod folders;
+pub mod handmade;
+
+pub use content::*;
+pub use folders::*;
+
+use std::env::var;
+
+pub fn quick() -> bool {
+    var("FURL_TESTS").as_deref() != Ok("long")
+}
+/// One of two numbers of rounds, sizes and the like.
+pub fn or_long<T>(quick: T, long: T) -> T {
+    if self::quick() { quick } else { long }
+}
+pub fn with_7zip() -> bool {
+    furl_engine::archive::other::SevenZip::get().is_some()
+}
+/// Before anything else.
+fn start() {
+    if var("FURL_WITHOUT_7ZIP").is_ok() {
+        furl_engine::archive::other::SevenZip::hide();
+    }
+}
+
+/// Random numbers that are the same every time.
+#[derive(Clone)]
+pub struct Rng(u64);
+impl Rng {
+    /// `name`: of the test, so that each has its own.
+    pub fn new(name: &str) -> Self {
+        let seed = var("FURL_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+        Self(name.bytes().fold(seed.wrapping_mul(1_000_003), |n, c| n.wrapping_mul(31).wrapping_add(c.into())))
+    }
+    pub fn from(seed: u64) -> Self {
+        Self(seed)
+    }
+    pub fn number(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ z >> 31
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.number() % n as u64) as usize
+    }
+    pub fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+    pub fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+        &from[self.below(from.len())]
+    }
+}

@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddre
 pub use inverse::{InverseJob, inverse};
 
 use crate::base::memory;
+use crate::base::pool::cancel_point;
 
 pub const MAX_BLOCK: usize = 1 << 24; // 16 MB
 pub const MAX_LANES: usize = 256;
@@ -186,11 +187,13 @@ pub unsafe fn forward(text: *const u8, n: usize, out: *mut u8, starts: &mut [u32
     if n == 0 {
         return;
     }
+    cancel_point();
     if is_large(n) {
         if two_stage::two_stage(text, n, out, starts, ws.reserve(two_stage::memory(n, 1))) {
             return check_transform(text, n, out, starts);
         }
         starts.fill(0);
+        cancel_point(); // perhaps it gave up for that
     }
     compact::sort(text, n, out, starts, ws.reserve(compact::memory(n)));
     check_transform(text, n, out, starts);

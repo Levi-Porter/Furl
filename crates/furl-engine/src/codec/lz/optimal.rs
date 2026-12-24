@@ -10,6 +10,7 @@ use core::hint::select_unpredictable;
 use super::models::{MIN_MATCH, length_class};
 use super::parse::{BIT, SequenceSink, common_length, estimate_literal_prices, log2_16};
 use super::{Effort, FarMatch, MAX_DISTANCE, Parsing, Sequence};
+use crate::base::pool::cancel_point;
 use crate::base::{likely, load, log2_floor, unlikely};
 
 const HOP: usize = 16; // lengths tried at once
@@ -825,6 +826,7 @@ impl<R: Rules> OptimalParser<'_, R> {
         let mut last = _mm_set1_epi32(-1);
         let mut ctx = context(false, at);
         while at < self.n {
+            cancel_point();
             let start = self.finder.move_to(at);
             let mut leap = Leap::default();
             let rest = self.n - at;

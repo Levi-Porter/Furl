@@ -1,0 +1,266 @@
+//! Archives put together by hand, with everything that can be unusual, old or broken about them.
+use furl_engine::archive::other::crc32;
+
+/// The lowest `bytes` of a number, little-endian.
+pub fn number(v: u64, bytes: usize) -> Vec<u8> {
+    v.to_le_bytes()[..bytes].to_vec()
+}
+fn crc(data: &[u8]) -> Vec<u8> {
+    crc32(0, data).to_le_bytes().to_vec()
+}
+/// Everything one behind the other.
+pub fn join(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+const WHEN: u32 = 1_735_732_800; // 2025-01-01 12:00
+
+/// Of a ZIP file.
+#[derive(Clone, Default)]
+pub struct Member {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    pub flags: u16,
+    pub method: u16,
+    /// Attributes.
+    pub outside: u32,
+    pub made_by: u8,
+    /// In the directory.
+    pub extra: Vec<u8>,
+    /// Of the data, if it is another one.
+    pub name_in_front: Option<Vec<u8>>,
+    /// Where the directory says that it lies.
+    pub at: Option<u64>,
+}
+/// Its name is in UTF-8, and says so.
+pub fn member(name: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> Member {
+    Member { name: name.as_ref().to_vec(), data: data.as_ref().to_vec(), flags: 0x800, ..Default::default() }
+}
+#[derive(Clone, Default)]
+pub struct Zip {
+    pub front: Vec<u8>,
+    pub behind: Vec<u8>,
+    pub comment: Vec<u8>,
+    /// The numbers in the archive do not know what is in front of it.
+    pub front_unknown: bool,
+    pub sizes_behind: bool,
+    pub large: bool,
+    pub count: Option<u16>,
+}
+impl Zip {
+    pub fn make(&self, members: &[Member]) -> Vec<u8> {
+        let (mut out, mut directory) = (Vec::new(), Vec::new());
+        let shift = if self.front_unknown { 0 } else { self.front.len() as u64 };
+        let small = |v: u64| number(if self.large { u64::MAX } else { v }, 4);
+        for m in members {
+            let flags = number(u64::from(m.flags | if self.sizes_behind { 8 } else { 0 }), 2);
+            let (at, size) = (m.at.unwrap_or(shift + out.len() as u64), m.data.len() as u64);
+            let front_name = m.name_in_front.as_ref().unwrap_or(&m.name);
+            let when = [number(0x6000, 2), number(0x5a21, 2)].concat();
+            let method = number(m.method.into(), 2);
+            let facts = [crc(&m.data), number(size, 4), number(size, 4)].concat();
+            let nothing = vec![0; 12];
+            let in_front = if self.sizes_behind { &nothing } else { &facts };
+            out.extend(join(&[b"PK\x03\x04", &number(20, 2), &flags, &method, &when, in_front]));
+            out.extend(join(&[&number(front_name.len() as u64, 2), &number(0, 2), front_name, &m.data]));
+            if self.sizes_behind {
+                out.extend(join(&[b"PK\x07\x08", &facts]));
+            }
+            let mut extra = m.extra.clone();
+            if self.large {
+                extra.extend([number(1, 2), number(24, 2), number(size, 8), number(size, 8), number(at, 8)].concat());
+            }
+            directory.extend(join(&[b"PK\x01\x02", &[20, m.made_by], &number(20, 2), &flags, &method, &when]));
+            directory.extend([crc(&m.data), small(size), small(size), number(m.name.len() as u64, 2)].concat());
+            directory.extend([number(extra.len() as u64, 2), vec![0; 6], number(m.outside.into(), 4)].concat());
+            directory.extend([&small(at)[..], &m.name, &extra].concat());
+        }
+        let (at, all) = (shift + out.len() as u64, members.len() as u64);
+        out.extend(&directory);
+        let size = directory.len() as u64;
+        if self.large {
+            let end = shift + out.len() as u64;
+            out.extend(join(&[b"PK\x06\x06", &number(44, 8), &number(45, 2), &number(45, 2), &[0; 8]]));
+            out.extend([number(all, 8), number(all, 8), number(size, 8), number(at, 8)].concat());
+            out.extend(join(&[b"PK\x06\x07", &[0; 4], &number(end, 8), &number(1, 4)]));
+        }
+        let said = number(if self.large { 0xffff } else { self.count.map_or(all, u64::from) }, 2);
+        out.extend(join(&[b"PK\x05\x06", &[0; 4], &said, &said, &small(size), &small(at)]));
+        out.extend(join(&[&number(self.comment.len() as u64, 2), &self.comment]));
+        join(&[&self.front, &out, &self.behind])
+    }
+}
+pub fn zip(members: &[Member]) -> Vec<u8> {
+    Zip::default().make(members)
+}
+
+#[derive(Clone, Default)]
+pub struct TarMember {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+    pub kind: u8,
+    pub link: Vec<u8>,
+    /// That it claims to have.
+    pub size: Option<u64>,
+    /// Of kind 'S': where its parts belong, as the header has it.
+    pub map: Vec<u8>,
+}
+pub fn entry(name: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> TarMember {
+    special(b'0', name, data)
+}
+pub fn special(kind: u8, name: impl AsRef<[u8]>, data: impl AsRef<[u8]>) -> TarMember {
+    TarMember { name: name.as_ref().to_vec(), data: data.as_ref().to_vec(), kind, ..Default::default() }
+}
+/// '1' is another name of a file, '2' a link.
+pub fn link(kind: u8, name: &str, to: &str) -> TarMember {
+    TarMember { link: to.into(), ..special(kind, name, "") }
+}
+/// Without its end, so that something can follow.
+pub fn tar_part(members: &[TarMember]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for m in members {
+        let mut h = [0u8; 512];
+        let mut put = |at: usize, s: &[u8]| h[at..at + s.len()].copy_from_slice(s);
+        put(0, &m.name[..m.name.len().min(100)]);
+        put(100, b"0000644");
+        put(108, b"0000000");
+        put(116, b"0000000");
+        put(124, format!("{:011o}", m.size.unwrap_or(m.data.len() as u64)).as_bytes());
+        put(136, format!("{WHEN:011o}").as_bytes());
+        put(148, b"        ");
+        put(156, &[m.kind]);
+        put(157, &m.link[..m.link.len().min(100)]);
+        // the first of these is GNU's
+        put(257, if m.kind == b'S' { b"ustar  \0" } else { b"ustar\x0000" });
+        put(386, &m.map);
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+        h[154] = 0;
+        out.extend(h);
+        out.extend(&m.data);
+        out.resize(out.len().next_multiple_of(512), 0);
+    }
+    out
+}
+pub fn tar(members: &[TarMember]) -> Vec<u8> {
+    [tar_part(members), vec![0; 1024]].concat()
+}
+/// The contents of an entry that says more about the next one.
+pub fn pax(facts: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (key, value) in facts {
+        let rest = key.len() + value.len() + 3;
+        let mut n = rest + 1;
+        while n.to_string().len() + rest != n {
+            n = n.to_string().len() + rest;
+        }
+        out.extend(format!("{n} {key}={value}\n").bytes());
+    }
+    out
+}
+
+/// A 7z archive in which nothing is packed. No member may be empty.
+pub fn seven_zip(members: &[Member]) -> Vec<u8> {
+    let count = |v: usize| [vec![0xff], number(v as u64, 8)].concat();
+    let (mut data, mut sizes, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut names, mut attributes) = (vec![0u8], vec![1u8, 0]);
+    for (i, m) in members.iter().enumerate() {
+        data.extend(&m.data);
+        if i + 1 < members.len() {
+            sizes.extend(count(m.data.len()));
+        }
+        sums.extend(crc(&m.data));
+        for c in String::from_utf8_lossy(&m.name).encode_utf16().chain([0]) {
+            names.extend(c.to_le_bytes());
+        }
+        attributes.extend(m.outside.to_le_bytes());
+    }
+    let (n, all) = (count(members.len()), count(data.len()));
+    let header = [
+        &b"\x01\x04\x06"[..],
+        &count(0),
+        &count(1),
+        b"\x09",
+        &all,
+        b"\0\x07\x0b",
+        &count(1),
+        b"\0",
+        &count(1),
+        b"\x01\0\x0c",
+        &all,
+        b"\0\x08\x0d",
+        &n,
+        b"\x09",
+        &sizes,
+        b"\x0a\x01",
+        &sums,
+        b"\0\0\x05",
+        &n,
+        b"\x11",
+        &count(names.len()),
+        &names,
+        b"\x15",
+        &count(attributes.len()),
+        &attributes,
+        b"\0\0",
+    ]
+    .concat();
+    let start = [number(data.len() as u64, 8), number(header.len() as u64, 8), crc(&header)].concat();
+    join(&[b"7z\xbc\xaf\x27\x1c\0\x04", &crc(&start), &start, &data, &header])
+}
+
+/// One member of a GZIP file; the data is not packed.
+pub fn gzip_with(data: &[u8], flags: u8) -> Vec<u8> {
+    let mut out = join(&[b"\x1f\x8b\x08", &[flags], b"\0\0\0\0\0\x0b"]);
+    for (flag, field) in [(4, &b"\x05\0extra"[..]), (8, b"name\0"), (16, b"comment\0")] {
+        if flags & flag != 0 {
+            out.extend(field);
+        }
+    }
+    if flags & 2 != 0 {
+        out.extend(&crc(&out)[..2]);
+    }
+    let mut rest = data;
+    loop {
+        let part = rest.split_off(..rest.len().min(65535)).unwrap();
+        let size = part.len() as u16;
+        out.push(rest.is_empty().into());
+        out.extend(size.to_le_bytes());
+        out.extend((!size).to_le_bytes());
+        out.extend(part);
+        if rest.is_empty() {
+            break;
+        }
+    }
+    join(&[&out, &crc(data), &number(data.len() as u64, 4)])
+}
+pub fn gzip(data: impl AsRef<[u8]>) -> Vec<u8> {
+    gzip_with(data.as_ref(), 0)
+}
+
+/// RAR 5 with files that are just stored. More than that only WinRAR may make.
+pub fn rar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let put = |mut v: usize| {
+        let mut s = Vec::new();
+        while v >= 0x80 {
+            s.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        s.push(v as u8);
+        s
+    };
+    let header = |body: Vec<u8>| {
+        let all = [put(body.len()), body].concat();
+        [crc(&all), all].concat()
+    };
+    let mut out = [b"Rar!\x1a\x07\x01\0".to_vec(), header(vec![1, 0, 0])].concat();
+    for (name, data) in files {
+        // a file with data behind it, with time and checksum, from Windows
+        let mut body = [vec![2, 2], put(data.len()), vec![2 | 4], put(data.len()), vec![0x20]].concat();
+        body.extend([WHEN.to_le_bytes().to_vec(), crc(data), vec![0, 0], put(name.len())].concat());
+        body.extend(name.bytes());
+        out.extend(header(body));
+        out.extend(*data);
+    }
+    out.extend(header(vec![5, 0, 0]));
+    out
+}

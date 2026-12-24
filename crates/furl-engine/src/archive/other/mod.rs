@@ -21,6 +21,7 @@ mod zip_writer;
 pub use open::{Other, open};
 pub use seven_zip::SevenZip;
 pub use write::{Task, Written, write};
+pub use zip::crc32;
 
 use crate::Error;
 use crate::base::Res;

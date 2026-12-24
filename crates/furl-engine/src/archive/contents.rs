@@ -267,14 +267,15 @@ impl<K: Kind> Contents<K> {
         let pool = Pool::new(thread_count(options.threads))?;
         // empty files have no content that would bring them into being
         let empty: Vec<u32> = todo.iter().copied().filter(|&i| !self.kind.has_content(list, i)).collect();
+        let job = Job { pool: &pool, stop, bytes_done: &status.bytes_done };
         pool.each(empty.len(), Priority::Normal, |k| {
+            job.check()?;
             target.opened(empty[k])?;
             target.close(empty[k], true)?;
             status.files_done.fetch_add(1, Ordering::Relaxed);
             Ok(())
         })?;
         stats.files = todo.len() as u32;
-        let job = Job { pool: &pool, stop, bytes_done: &status.bytes_done };
         self.kind.decode(list, Request { items: todo, target: &target, job, status, limit: None })?;
         if options.restore_times {
             for (path, i) in folder_items.iter().rev() {
@@ -366,8 +367,11 @@ fn make_folder(p: &Path) -> Result {
 
 /// Names Windows cannot handle well get an underscore.
 fn safe_name(part: &str) -> String {
-    let kept = part.trim_end_matches(['.', ' ']).len();
-    let mut s = format!("{}{}", &part[..kept], "_".repeat(part.len() - kept));
+    let mut s = part.to_string();
+    if s.ends_with(['.', ' ']) {
+        s.pop();
+        s.push('_');
+    }
     let stem = s.split('.').next().unwrap_or("").trim_end_matches(' '); // "nul .txt" is a device as well
     let up = stem.to_ascii_uppercase();
     let numbered = |x: &str| {
@@ -585,7 +589,7 @@ mod tests {
     fn names_that_windows_takes() {
         for (name, safe) in [
             ("a.txt", "a.txt"),
-            ("a. ..", "a____"),
+            ("a. ..", "a. ._"),
             ("nul", "nul_"),
             ("NUL.txt", "NUL_.txt"),
             ("nul .txt", "nul_ .txt"),
@@ -595,7 +599,7 @@ mod tests {
             ("lpt", "lpt"),
             ("conout$", "conout$_"),
             ("console", "console"),
-            ("...", "___"),
+            ("...", ".._"),
         ] {
             assert_eq!(safe_name(name), safe, "{name}");
         }

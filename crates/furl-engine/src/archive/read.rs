@@ -446,6 +446,7 @@ impl OfGroup<'_> {
             let ready = |offset: u64, size: u64| {
                 let first = parts.partition_point(|p| p.offset + p.size <= offset);
                 for (i, p) in parts.iter().enumerate().skip(first).take_while(|(_, p)| p.offset < offset + size) {
+                    job.check()?; // there can be thousands of small files in it
                     let (a, b) = (offset.max(p.offset), (offset + size).min(p.offset + p.size));
                     arrived(i, a - p.offset, b - a)?;
                 }

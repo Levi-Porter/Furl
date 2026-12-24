@@ -1,0 +1,1102 @@
+//! Archives of other kinds: made by the engine, and put together by hand with everything that is unusual, old, hostile or
+//! broken about them.
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use furl_engine::*;
+use furl_tests::handmade::*;
+use furl_tests::*;
+
+// ---- looking at them
+
+/// Opens an archive, compares what it lists, reads single files, extracts everything, tests it.
+struct Expected<'a> {
+    files: &'a Files,
+    /// What `test()` says.
+    sound: bool,
+    /// Links and the like.
+    refused: usize,
+    format: Option<Format>,
+    password: &'a str,
+}
+fn just(files: &Files) -> Expected<'_> {
+    Expected { files, sound: true, refused: 0, format: None, password: "" }
+}
+fn of(files: &Files, format: Format) -> Expected<'_> {
+    Expected { format: Some(format), ..just(files) }
+}
+#[track_caller]
+fn expect(s: &Scratch, path: &Path, e: Expected, what: &str) -> Box<dyn Archive> {
+    let a = good(open_with(path, e.password), &format!("{what}: open"));
+    assert!(!a.info().damaged, "{what}: is said to be damaged");
+    if let Some(format) = e.format {
+        assert_eq!(a.info().format, format, "{what}: format is {}", a.info().format_name);
+    }
+    let mut count = 0;
+    for (i, x) in a.entries().iter().enumerate().filter(|(_, x)| !x.is_folder()) {
+        count += 1;
+        let Some(data) = e.files.get(&x.path) else { continue }; // a link, or extracting complains
+        assert_eq!(x.size, data.len() as u64, "{what}: size of {}", x.path);
+        let read = good(a.whole(i), &format!("{what}: read {}", x.path));
+        assert!(read == *data, "{what}: read {} gives something else", x.path);
+        let part = data.len() / 2;
+        let read = good(a.read(i as u32, part as u64), &format!("{what}: read the beginning of {}", x.path));
+        assert!(read == data[..part], "{what}: the beginning of {}", x.path);
+    }
+    assert_eq!(count, e.files.len() + e.refused, "{what}: files listed");
+    assert_eq!(count, a.info().files as usize, "{what}: files counted");
+    let t = a.check();
+    if e.sound {
+        good(t, &format!("{what}: test"));
+    } else {
+        fails(t, Errc::Corrupt, &format!("{what}: test"));
+    }
+    let to = s.fresh();
+    let r = a.extract_all(&to);
+    if e.sound {
+        let r = good(r, &format!("{what}: extract"));
+        assert_eq!(r.skipped.len(), e.refused, "{what}: files skipped");
+    }
+    same_files(&files_in(&to), e.files, what);
+    remove_all(&to).unwrap();
+    a
+}
+/// Extracts whatever can be had, and says whether there was a complaint.
+fn salvage(s: &Scratch, a: &dyn Archive) -> (Files, bool) {
+    let to = s.fresh();
+    let r = a.extract_all(&to);
+    let files = files_in(&to);
+    remove_all(&to).unwrap();
+    (files, r.map_or(true, |r| !r.skipped.is_empty()))
+}
+fn in_code_page(s: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+    let mut w = [0u16; 100];
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, s.as_ptr(), s.len() as i32, w.as_mut_ptr(), 100) };
+    String::from_utf16_lossy(&w[..n as usize])
+}
+fn contains(all: &[u8], part: impl AsRef<[u8]>) -> bool {
+    let part = part.as_ref();
+    all.windows(part.len()).any(|w| w == part)
+}
+
+// ---- made by the engine
+
+struct Made {
+    format: Format,
+    name: &'static str,
+    exact_times: bool,
+    attributes: bool,
+}
+const fn made(format: Format, name: &'static str, exact: bool) -> Made {
+    Made { format, name, exact_times: exact, attributes: exact }
+}
+const KINDS: [Made; 7] = [
+    made(Format::Zip, "a.zip", true),
+    made(Format::SevenZip, "a.7z", true),
+    made(Format::Tar, "a.tar", false),
+    made(Format::TarGz, "a.tar.gz", false),
+    made(Format::TarBz2, "a.tar.bz2", false),
+    made(Format::TarXz, "a.tar.xz", false),
+    made(Format::TarZst, "a.tar.zst", false),
+];
+/// Leaves out what this kind cannot keep.
+fn as_kept(mut t: Tree, k: &Made) -> Tree {
+    for x in t.values_mut() {
+        if !k.exact_times {
+            x.modified /= 10_000_000;
+        }
+        if !k.attributes || x.folder {
+            x.attributes = 0;
+        }
+        if x.folder {
+            x.modified = 0;
+        }
+    }
+    t
+}
+
+#[test]
+fn archives_we_make() {
+    let s = Scratch::new("made");
+    let mut content = Content::new("made");
+    let folder = s.join("in");
+    some_files(&folder, &mut content, 40, or_long(60_000, 300_000));
+    fs::create_dir_all(folder.join("empty folder/nested")).unwrap();
+    save(folder.join("nothing"), "");
+    save(folder.join("docs/large.bin"), content.make(Kind::Mixed, or_long(1_500_000, 20_000_000)));
+    save(folder.join("locked.txt"), content.make(Kind::Text, 5000));
+    set_attributes(&folder.join("locked.txt"), true, true);
+    // too long for old TAR
+    save(folder.join("n".repeat(150) + ".txt"), content.make(Kind::Text, 100));
+    let tree = look(&folder);
+    for k in &KINDS {
+        let mut last = u64::MAX;
+        for level in Level::ALL {
+            if quick() && matches!(level, Level::Fast | Level::Maximum) {
+                continue;
+            }
+            let what = format!("{}, {level:?}", k.name);
+            let archive = s.join(k.name);
+            let r = good(pack(&archive, &folder, &at_level(level)), &format!("{what}: create"));
+            assert_eq!((r.bytes_packed, r.files), (fs::metadata(&archive).unwrap().len(), 44), "{what}: counts");
+            if !matches!(k.format, Format::Tar | Format::TarBz2) {
+                assert!(r.bytes_packed <= last.saturating_add(last / 20), "{what}: larger than a lower level");
+            }
+            last = r.bytes_packed;
+            let a = good(open_with(&archive, ""), &what);
+            let info = a.info();
+            assert_eq!((info.format, info.can_change), (k.format, true), "{what}");
+            assert_eq!((info.files, info.encrypted), (44, false), "{what}");
+            assert_eq!(info.has_checksums, k.format != Format::Tar, "{what}: checksums");
+            good(a.check(), &format!("{what}: test"));
+            let to = s.fresh();
+            good(a.extract_all(&to), &format!("{what}: extract"));
+            same(&as_kept(tree.clone(), k), &as_kept(look(&to), k), &what);
+        }
+        // the same however many threads there are
+        let archives = [1, 3, 16].map(|threads| {
+            let archive = s.join(format!("{threads}{}", k.name));
+            good(pack(&archive, &folder, &CreateOptions { threads, ..Default::default() }), k.name);
+            load(archive)
+        });
+        assert!(archives.iter().all(|a| *a == archives[0]), "{}: depends on the number of threads", k.name);
+    }
+    // a format that the name does not say
+    let photos = s.join("photos.cbz");
+    let zip = CreateOptions { format: Some(Format::Zip), ..Default::default() };
+    good(pack(&photos, &folder, &zip), "ZIP by another name");
+    assert_eq!(good(open_with(&photos, ""), "ZIP by another name").info().format, Format::Zip);
+    // names of archives that only others can make
+    for name in ["a.rar", "a.iso", "notes.txt.gz", "A.CAB"] {
+        fails(pack(s.join(name), &folder, &CreateOptions::default()), Errc::Unsupported, name);
+        assert!(!s.join(name).exists(), "creating {name} left something behind");
+    }
+    // nothing at all
+    fs::create_dir_all(s.join("none")).unwrap();
+    for k in &KINDS {
+        let archive = s.join(format!("empty {}", k.name));
+        good(make(&archive, &[input(s.join("none"), "none")], &CreateOptions::default()), k.name);
+        let a = good(open_with(&archive, ""), k.name);
+        assert_eq!((a.info().folders, a.info().files), (1, 0), "{}: one empty folder", k.name);
+    }
+}
+fn set_attributes(path: &Path, read_only: bool, hidden: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let read_only = if read_only { FILE_ATTRIBUTE_READONLY } else { 0 };
+    let attributes = read_only | if hidden { FILE_ATTRIBUTE_HIDDEN } else { 0 };
+    assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), attributes) }, 0);
+}
+
+/// What is peculiar about the files that go into an archive, or about its own name.
+#[test]
+fn peculiar_sources() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let s = Scratch::new("sources");
+    let count = AtomicU32::new(0);
+    let file = |name: &Path, data: &str| {
+        let p = s.join(count.fetch_add(1, Ordering::Relaxed).to_string()).join(name);
+        save(&p, data);
+        p
+    };
+    let named = |name: &str, data| file(Path::new(name), data);
+    let half = |surrogate: u16| {
+        let name = OsString::from_wide(&[u16::from(b'x'), surrogate, u16::from(b'y')]);
+        file(Path::new(&name), &format!("{surrogate:x}"))
+    };
+    let (one, two) = (named("readme.txt", "1"), named("README.txt", "2"));
+    let (new_one, new_two) = (named("readme.txt", "3"), named("readme.txt", "4"));
+    let halves = [half(0xd83d), half(0xd83e)];
+    let docs = named("docs/a.txt", "7").parent().unwrap().to_path_buf();
+    let more_docs = named("docs/a.txt", "8").parent().unwrap().to_path_buf();
+    let all = CreateOptions::default();
+    let list = |paths: &[&Path]| -> Vec<Input> { paths.iter().map(|p| p.to_path_buf().into()).collect() };
+    for name in ["a.furl", "a.zip", "a.7z", "a.tar", "a.tar.zst"] {
+        let what = format!("{name} from files of the same name");
+        let archive = s.join(name);
+        // different files, and one of them twice
+        let r = good(make(&archive, &list(&[&one, &two, &one]), &all), &what);
+        assert_eq!((r.files, r.skipped.len()), (2, 0), "{what}: count");
+        expect(&s, &archive, just(&files([("readme.txt", "1"), ("README (2).txt", "2")])), &what);
+        // new ones replace the old one of that name, but not one that just has the number they would get
+        let u = UpdateRequest { add: list(&[&new_one, &new_two]), ..Default::default() };
+        good(change(&archive, &u, &all), &format!("{what}: update"));
+        let now = files([("readme.txt", "3"), ("readme (3).txt", "4"), ("README (2).txt", "2")]);
+        expect(&s, &archive, just(&now), &format!("{what}: update"));
+        // folders become one
+        good(make(&archive, &list(&[&docs, &more_docs]), &all), &format!("{what}: folders"));
+        expect(&s, &archive, just(&files([("docs/a.txt", "7"), ("docs/a (2).txt", "8")])), &what);
+        // half a letter: nobody can write that in UTF-8
+        let r = good(make(&archive, &list(&[&one, &halves[0], &halves[1]]), &all), &format!("{what}: half a letter"));
+        assert_eq!((r.files, r.skipped.len()), (3, 0), "{what}: half a letter");
+        let now = files([("readme.txt", "1"), ("x\u{fffd}y", "d83d"), ("x\u{fffd}y (2)", "d83e")]);
+        expect(&s, &archive, just(&now), &format!("{what}: half a letter"));
+        // so long that nothing can be added to the name
+        let folder = s.join("long");
+        let p = folder.join("n".repeat(255 - name.len() + 1) + &name[1..]);
+        fs::create_dir_all(&folder).unwrap();
+        good(make(&p, &list(&[&one]), &all), &format!("{what}: long name"));
+        good(change(&p, &u, &all), &format!("{what}: long name, update"));
+        expect(&s, &p, just(&files([("readme.txt", "3"), ("readme (2).txt", "4")])), &format!("{what}: long name"));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "{what}: long name: something stayed behind");
+        remove_all(&folder).unwrap();
+    }
+    let only = list(&[&one]);
+    fails(make(s.join("none/a.zip"), &only, &all), Errc::NotFound, "a folder that is not there");
+    fails(make(s.join("n".repeat(260) + ".zip"), &only, &all), Errc::InvalidArgument, "a name that is too long");
+    fails(make(s.join("a?.zip"), &only, &all), Errc::InvalidArgument, "a name that cannot be");
+    if !quick() {
+        file_of_unknown_size(&s, &one);
+    }
+}
+/// Larger than 4 GB, but the folder does not know: that was written through another name of the file.
+fn file_of_unknown_size(s: &Scratch, other: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    let (a, b) = (s.join("unknown/a"), s.join("unknown/b"));
+    save(&a, "");
+    fs::hard_link(&a, &b).unwrap();
+    let mut f = fs::OpenOptions::new().write(true).open(&b).unwrap();
+    let (none, mut done) = (core::ptr::null_mut(), 0);
+    unsafe { DeviceIoControl(f.as_raw_handle(), FSCTL_SET_SPARSE, none, 0, none, 0, &mut done, none.cast()) };
+    f.seek(SeekFrom::Start(4300 << 20)).unwrap();
+    f.write_all(b"end").unwrap();
+    drop(f);
+    let archive = s.join("large.zip");
+    let r = good(make(&archive, &[a.into(), other.to_path_buf().into()], &at_level(Level::Fast)), "unknown size");
+    assert!(r.skipped.is_empty(), "a file of unknown size: {:?}", r.skipped);
+    let x = good(open_with(&archive, ""), "a file of unknown size");
+    assert_eq!(x.entries()[0].size, (4300 << 20) + 3, "a file of unknown size");
+    good(x.check(), "a file of unknown size: test");
+}
+
+#[test]
+fn updates() {
+    let s = Scratch::new("updates");
+    let mut content = Content::new("updates");
+    for k in &KINDS {
+        let (folder, file) = (s.join(k.name).join("in"), s.join(format!("x{}", k.name)));
+        some_files(&folder, &mut content, 12, 60_000);
+        good(pack(&file, &folder, &CreateOptions::default()), k.name);
+        let mut want = files_in(&folder);
+        for round in 0..or_long(5, 20) {
+            let what = format!("{}, round {round}", k.name);
+            let mut u = UpdateRequest::default();
+            let any = |content: &mut Content, want: &Files| {
+                (!want.is_empty()).then(|| want.keys().nth(content.rng.below(want.len())).unwrap().clone())
+            };
+            for i in 0..content.rng.below(3) {
+                let mut name = format!("new/ä{}.txt", content.rng.below(9));
+                if content.rng.one_in(3) {
+                    name = any(&mut content, &want).unwrap_or(name);
+                }
+                if u.add.iter().any(|i| i.archive_path == name) {
+                    continue;
+                }
+                let size = content.rng.below(50_000);
+                let data = content.any(size);
+                let source = s.join(format!("add {i}"));
+                save(&source, &data);
+                u.add.push(input(source, &name));
+                want.insert(name, data);
+            }
+            let added = |name: &str| u.add.iter().any(|i| i.archive_path == name);
+            if content.rng.one_in(2)
+                && let Some(gone) = any(&mut content, &want)
+                && !added(&gone)
+            {
+                want.remove(&gone);
+                u.remove.push(gone);
+            }
+            if round == 2 {
+                want.retain(|name, _| !name.starts_with("docs/") || added(name));
+                u.remove.push("docs".into());
+            }
+            if k.format == Format::Zip && content.rng.one_in(3) {
+                u.comment = Some(format!("Nummer {round} für dich"));
+            }
+            good(change(&file, &u, &CreateOptions::default()), &what);
+            let a = expect(&s, &file, of(&want, k.format), &what);
+            if let Some(comment) = u.comment {
+                assert_eq!(a.info().comment, comment, "{what}");
+            }
+        }
+    }
+}
+
+/// Archives that cannot be changed stay as they are.
+#[test]
+fn unchangeable_archives() {
+    let s = Scratch::new("fixed");
+    let a = [member("a.txt", "content")];
+    let tar_of = |name| tar(&[entry(name, "content")]);
+    let fixed = [
+        ("front.zip", Zip { front: b"MZ program".into(), ..Default::default() }.make(&a)),
+        ("behind.zip", Zip { behind: b"something".into(), ..Default::default() }.make(&a)),
+        ("more.tar", [tar_of("a.txt"), tar_of("b.txt")].concat()),
+        ("part.tar.001", tar_of("a.txt")),
+        ("notes.txt.gz", gzip("content")),
+        ("cut.tar", tar(&[entry("a.txt", "content"), entry("b.txt", "content")])[..1500].to_vec()),
+    ];
+    save(s.join("one.txt"), "content");
+    for (name, bytes) in fixed {
+        let p = s.join("fixed").join(name);
+        save(&p, &bytes);
+        let can = good(open_with(&p, ""), name).info().can_change;
+        assert!(!can || name == "more.tar", "{name}: says that it can be changed"); // that shows when it is copied
+        let u = UpdateRequest { add: vec![s.join("one.txt").into()], ..Default::default() };
+        fails(change(&p, &u, &CreateOptions::default()), Errc::Unsupported, name);
+        assert!(load(&p) == bytes, "{name} is not the same any more");
+    }
+}
+
+/// What others have made stays as it is: names that Windows does not take or that only differ in case, links, modes. A new
+/// file takes the place of the one with exactly its name.
+#[test]
+fn changing_archives_of_others() {
+    let s = Scratch::new("others");
+    let data = "content";
+    save(s.join("one.txt"), data);
+    let mut u = UpdateRequest { add: vec![input(s.join("one.txt"), "case")], ..Default::default() };
+    let want = files([("12_30", "1"), ("12_30 (2)", "2"), ("Case", "3"), ("case (2)", data)]);
+    let unix = |name, data, outside| Member { outside, ..member(name, data) };
+    let members =
+        [unix("12:30", "1", 0x81ed_8020), unix("12?30", "2", 0x81a4_8020), member("Case", "3"), member("case", "4")];
+    let archive = s.join("others.zip");
+    save(&archive, zip(&members));
+    good(change(&archive, &u, &CreateOptions::default()), "a ZIP file of others");
+    expect(&s, &archive, just(&want), "a ZIP file of others");
+    let now = load(&archive);
+    assert!(contains(&now, "12:30") && contains(&now, "12?30"), "a ZIP file of others: names");
+
+    let archive = s.join("others.7z");
+    save(&archive, seven_zip(&members));
+    good(change(&archive, &u, &at_level(Level::Store)), "a 7z archive of others");
+    expect(&s, &archive, just(&want), "a 7z archive of others");
+    let (now, wide) = (load(&archive), "12:30".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    assert!(contains(&now, wide), "a 7z archive of others: names");
+    assert!(contains(&now, 0x81ed_8020u32.to_le_bytes()) || !with_7zip(), "a 7z archive of others: modes");
+
+    let for_all = tar_part(&[special(b'g', "g", pax(&[("comment", "for all")]))]);
+    let kept = tar_part(&[
+        special(b'5', "./", ""),
+        entry("12:30", "1"),
+        entry("12?30", "2"),
+        entry("Case", "3"),
+        link(b'2', "back\\slash", "..\\up"),
+        entry("needed", "old"),
+        link(b'1', "hard", "needed"),
+        entry("needed", "new"),
+    ]);
+    // a header that counts for all entries stays even if the one behind it goes
+    let archive = s.join("others.tar");
+    let (x, rest) = (tar_part(&[entry("x", "4")]), tar(&[entry("case", "4"), entry("x", "5"), entry("x", "6")]));
+    save(&archive, [&for_all[..], &x, &kept, &rest].concat());
+    u.remove.push("x".into());
+    good(change(&archive, &u, &CreateOptions::default()), "a TAR archive of others");
+    let mut all = want;
+    all.extend(files([("needed", "new"), ("hard", "old")]));
+    expect(&s, &archive, Expected { refused: 1, ..just(&all) }, "a TAR archive of others");
+    let before = load(&archive);
+    assert!(before.starts_with(&[for_all, kept].concat()), "a TAR archive of others is not the same");
+    let mut gone = UpdateRequest { remove: vec!["needed".into()], ..Default::default() };
+    fails(change(&archive, &gone, &CreateOptions::default()), Errc::Unsupported, "a file with another name");
+    assert!(load(&archive) == before, "a file with another name: the archive was changed");
+    gone.remove.push("hard".into());
+    good(change(&archive, &gone, &CreateOptions::default()), "a file with all its names");
+}
+
+#[test]
+fn passwords() {
+    let s = Scratch::new("secrets");
+    let mut content = Content::new("secrets");
+    let folder = s.join("in");
+    some_files(&folder, &mut content, 12, 200_000);
+    let want = files_in(&folder);
+    save(s.join("more.txt"), "something more");
+    for name in ["a.zip", "a.7z"] {
+        let format = format_of(Path::new(name)).unwrap();
+        if format == Format::SevenZip && !with_7zip() {
+            continue; // the library of Windows cannot open these
+        }
+        for password in ["secret", "Straße 日本 🙂", " "] {
+            for level in [Level::Balanced, Level::Store] {
+                let options = CreateOptions { password: password.into(), level, ..Default::default() };
+                let archive = s.join(name);
+                let what = format!("{name}, {level:?}, \"{password}\"");
+                good(pack(&archive, &folder, &options), &what);
+                fails(open_with(&archive, ""), Errc::PasswordRequired, &format!("{what}: without the password"));
+                fails(open_with(&archive, "wrong"), Errc::WrongPassword, &format!("{what}: with a wrong password"));
+                let a = expect(&s, &archive, Expected { password, ..of(&want, format) }, &what);
+                assert!(a.info().encrypted, "{what}: it does not say that it is encrypted");
+                drop(a);
+                let bytes = load(&archive);
+                for data in want.values().filter(|d| d.len() > 64 && d.iter().any(|&b| b != 0)) {
+                    assert!(!contains(&bytes, &data[..48]), "{what}: contents can be seen");
+                }
+                // what is added is encrypted as well, and what is there stays
+                let u = UpdateRequest { add: vec![s.join("more.txt").into()], ..Default::default() };
+                good(change(&archive, &u, &options), &format!("{what}: add"));
+                let mut more = want.clone();
+                more.insert("more.txt".into(), "something more".into());
+                expect(&s, &archive, Expected { password, ..of(&more, format) }, &format!("{what}, after adding"));
+                assert!(!contains(&load(&archive), "something more"), "{what}: what was added is not encrypted");
+            }
+        }
+    }
+    for k in KINDS.iter().filter(|k| !find_format(k.format).unwrap().passwords) {
+        let options = CreateOptions { password: "secret".into(), ..Default::default() };
+        fails(pack(s.join(k.name), &folder, &options), Errc::InvalidArgument, k.name);
+        assert!(!s.join(k.name).exists(), "{} with a password left something behind", k.name);
+    }
+}
+
+// ---- made by hand
+
+fn zip_members(large: &[u8]) -> (Vec<Member>, Files) {
+    let sevens = [7u8; 5000];
+    let members = vec![
+        member("notes.txt", "some notes"),
+        member("folder/", ""),
+        member("folder/größe.txt", large),
+        member("folder/empty", ""),
+        member("日本/x.bin", sevens),
+    ];
+    let files = members.iter().filter(|m| m.name != b"folder/");
+    let files = files.map(|m| (String::from_utf8(m.name.clone()).unwrap(), m.data.clone())).collect();
+    (members, files)
+}
+#[test]
+fn zip_files_of_all_kinds() {
+    let s = Scratch::new("zip");
+    let large = Content::new("zip").make(Kind::Text, 700_000);
+    let (members, want) = zip_members(&large);
+    let p = s.join("a.zip");
+    for n in 0..96 {
+        let bit = |b: usize| n >> b & 1 != 0;
+        let behind: &[u8] = [&b""[..], b"\r\n", b"PK\x05\x06"][n / 32];
+        let (front, comment) = (if bit(0) { "MZ not really a program" } else { "" }, bit(1).then_some("a comment"));
+        let z = Zip {
+            front: front.into(),
+            behind: behind.into(),
+            comment: comment.unwrap_or("").into(),
+            front_unknown: bit(2),
+            sizes_behind: bit(3),
+            large: bit(4),
+            count: None,
+        };
+        let what = format!(
+            "ZIP behind {front:?} (unknown: {}), in front of {behind:?}, comment {comment:?}, sizes behind: {}, large: {}",
+            z.front_unknown, z.sizes_behind, z.large
+        );
+        save(&p, z.make(&members));
+        let a = expect(&s, &p, Expected { sound: behind.is_empty(), ..of(&want, Format::Zip) }, &what);
+        assert_eq!(a.info().comment, comment.unwrap_or(""), "{what}");
+        assert_eq!(a.info().can_change, front.is_empty() && behind.is_empty(), "{what}: can_change");
+        assert_eq!(a.info().folders, 1, "{what}: folders");
+        assert_ne!(a.entries()[0].modified, 0, "{what}: time");
+    }
+    // more files than the number in the archive can count to
+    let many: Vec<Member> = (0..66_000).map(|i| member(format!("{}/{i}", i % 100), i.to_string())).collect();
+    save(&p, zip(&many));
+    let a = good(open_with(&p, ""), "66,000 files");
+    assert_eq!(a.info().files, 66_000);
+    good(a.check(), "66,000 files: test");
+}
+#[test]
+fn zip_files_with_peculiarities() {
+    let s = Scratch::new("zip2");
+    let large = Content::new("zip2").make(Kind::Text, 700_000);
+    let p = s.join("a.zip");
+    // names in the character set of the command line, and what a newer program added
+    let old_name = b"\x84\x94\x81.txt";
+    let old = |name: &[u8], data| Member { flags: 0, ..member(name, data) };
+    let newer = "ż.txt".as_bytes();
+    let extra = [&number(0x7075, 2)[..], &number(5 + newer.len() as u64, 2), &[1]].concat();
+    let extra = [extra, archive::other::crc32(0, b"z.txt").to_le_bytes().to_vec(), newer.to_vec()].concat();
+    // UTF-8 although nothing says so
+    let euro = old("€.txt".as_bytes(), "3");
+    let z = Member { extra, ..old(b"z.txt", "4") };
+    save(&p, zip(&[old(old_name, "1"), old(b"plain.txt", "2"), euro, z]));
+    let want = files([(&in_code_page(old_name)[..], "1"), ("plain.txt", "2"), ("€.txt", "3"), ("ż.txt", "4")]);
+    expect(&s, &p, just(&want), "names of all ages");
+    // folders and links of other systems
+    let of_unix = |name, data, mode: u32| Member { outside: mode << 16, made_by: 3, ..member(name, data) };
+    let dir = Member { outside: 0x10, ..member("dir", "") };
+    let (unix, link) = (of_unix("unix", "", 0o040755), of_unix("link", "target", 0o120777));
+    save(&p, zip(&[dir, unix, link, of_unix("file", "x", 0o100644)]));
+    let a = expect(&s, &p, Expected { refused: 1, ..just(&files([("file", "x")])) }, "folders and links");
+    assert_eq!(a.info().folders, 2, "folders without a slash");
+    drop(a);
+    // the two places that tell about a file contradict each other
+    let (a, b) = (member("a.txt", "1"), member("b.txt", "2"));
+    save(&p, zip(&[a.clone(), Member { name_in_front: Some(b"c.txt".into()), ..b.clone() }]));
+    let x = good(open_with(&p, ""), "contradiction");
+    fails(x.check(), Errc::Corrupt, "contradiction: test");
+    let (have, complaint) = salvage(&s, &*x);
+    assert!(!complaint, "contradiction: extract");
+    same_files(&have, &files([("a.txt", "1"), ("b.txt", "2")]), "contradiction");
+    drop(x);
+    // a size that has become zero
+    let mut emptied = Zip { sizes_behind: true, ..Default::default() }.make(&[a.clone(), b.clone()]);
+    let at = emptied.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap() + 24;
+    emptied[at..at + 4].fill(0);
+    save(&p, emptied);
+    let x = good(open_with(&p, ""), "a size that has become zero");
+    fails(x.check(), Errc::Corrupt, "a size that has become zero: test");
+    let (have, complaint) = salvage(&s, &*x);
+    assert!(complaint, "a size that has become zero: not a word");
+    same_files(&have, &files([("a.txt", "1")]), "a size that has become zero");
+    drop(x);
+    // two entries that share their data, as in archives that are made to blow up
+    save(&p, zip(&[member("a.txt", &large), Member { at: Some(0), ..member("b.txt", &large) }]));
+    if let Ok(x) = open_with(&p, "") {
+        _ = x.check();
+        for (name, data) in salvage(&s, &*x).0 {
+            assert!(data == large, "shared data: {name} is wrong");
+        }
+    }
+    // methods nobody knows
+    save(&p, zip(&[a, Member { method: 77, ..b }]));
+    let x = good(open_with(&p, ""), "unknown method");
+    assert!(x.check().is_err(), "unknown method: test");
+    let to = s.fresh();
+    let r = good(x.extract_all(&to), "unknown method: extract");
+    assert_eq!(r.skipped.iter().map(|s| s.reason.code).collect::<Vec<_>>(), [Errc::Unsupported]);
+    same_files(&files_in(&to), &files([("a.txt", "1")]), "unknown method");
+}
+/// What is there can still be had.
+#[test]
+fn zip_files_without_directory() {
+    let s = Scratch::new("zip3");
+    let large = Content::new("zip3").make(Kind::Text, 700_000);
+    let (members, want) = zip_members(&large);
+    let whole = zip(&members);
+    let directory = whole.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    for size in [whole.len() - 5, whole.len() - 100, directory] {
+        let what = format!("ZIP without its last {} bytes", whole.len() - size);
+        save(s.join("a.zip"), &whole[..size]);
+        let a = good(open_with(s.join("a.zip"), ""), &what);
+        assert!(a.info().damaged, "{what}: says nothing about it");
+        fails(a.check(), Errc::Corrupt, &format!("{what}: test"));
+        let to = s.fresh();
+        fails(a.extract_all(&to), Errc::Corrupt, &format!("{what}: extract"));
+        same_files(&files_in(&to), &want, &what);
+    }
+}
+
+#[test]
+fn hostile_names() {
+    let s = Scratch::new("names");
+    // and what is on the disk afterwards
+    let cases = [
+        ("../evil.txt", "__/evil.txt"),
+        ("a/../../evil2.txt", "a/__/__/evil2.txt"),
+        ("/absolute.txt", "absolute.txt"),
+        ("C:/drive.txt", "C_/drive.txt"),
+        ("C:relative.txt", "C_relative.txt"),
+        ("//server/share/x.txt", "server/share/x.txt"),
+        ("./here.txt", "here.txt"),
+        ("double//slash.txt", "double/slash.txt"),
+        ("stream.txt:hidden", "stream.txt_hidden"),
+        ("nul", "nul_"),
+        ("con.txt", "con_.txt"),
+        ("COM1.log/x", "COM1_.log/x"),
+        ("dots...", "dots.._"),
+        ("space ", "space_"),
+        ("line\nbreak", "line_break"),
+        ("all<>|?*\"", "all______"),
+        ("case.txt", "case.txt"),
+        ("CASE.txt", "CASE (2).txt"),
+        ("twice/file", "twice/file"),
+        ("both", "both (2)"),
+        ("both/inside", "both/inside"),
+        // different here, but not for Windows
+        ("12:30", "12_30"),
+        ("12?30", "12_30 (2)"),
+        ("12_30", "12_30 (3)"),
+        ("dot.", "dot_"),
+        ("dot_", "dot_ (2)"),
+        ("nul_", "nul_ (2)"),
+        ("gap /x", "gap_/x"),
+        ("gap_/x", "gap_/x (2)"),
+    ];
+    let mut names: Vec<(&str, String)> = cases.iter().enumerate().map(|(i, c)| (c.0, i.to_string())).collect();
+    let mut want: Files = cases.iter().enumerate().map(|(i, c)| (c.1.into(), i.to_string().into())).collect();
+    // the last one with the very same name counts
+    names.push(("twice/file", "last".into()));
+    want.insert("twice/file".into(), "last".into());
+    let in_tar = tar(&names.iter().map(|(name, data)| entry(name, data)).collect::<Vec<_>>());
+    save(s.join("a.zip"), zip(&names.iter().map(|(name, data)| member(name, data)).collect::<Vec<_>>()));
+    save(s.join("a.tar"), &in_tar);
+    save(s.join("a.tar.gz"), gzip(&in_tar));
+    for name in ["a.zip", "a.tar", "a.tar.gz"] {
+        let a = good(open_with(s.join(name), ""), name);
+        for e in a.entries() {
+            let fine = !e.path.is_empty()
+                && !e.path.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                && e.path.split('/').all(|part| !part.is_empty() && part != "..");
+            assert!(fine, "{name}: {} is listed", e.path);
+        }
+        let outside = s.fresh();
+        let to = outside.join("in/here");
+        let r = good(a.extract_all(&to), name);
+        assert!(r.skipped.is_empty(), "{name}: {:?}", r.skipped);
+        same_files(&files_in(&to), &want, name);
+        assert_eq!(files_in(&outside).len(), want.len(), "{name}: something was written elsewhere");
+    }
+    assert!(!Path::new("C:/drive.txt").exists() && !Path::new("relative.txt").exists(), "written elsewhere");
+    // a backslash separates in ZIP files, but in TAR archives it is just a letter
+    save(s.join("b.zip"), zip(&[member("a\\b.txt", "1"), member("..\\up.txt", "2")]));
+    let want = files([("a/b.txt", "1"), ("__/up.txt", "2")]);
+    expect(&s, &s.join("b.zip"), just(&want), "backslashes in ZIP");
+    save(s.join("b.tar"), tar(&[entry("a\\b.txt", "1"), entry("..\\up.txt", "2")]));
+    let want = files([("a_b.txt", "1"), (".._up.txt", "2")]);
+    expect(&s, &s.join("b.tar"), just(&want), "backslashes in TAR");
+    // A short name can stand for thousands of folders. Their paths together would take gigabytes.
+    let deep: Vec<Member> = (0..40).map(|i| member(i.to_string() + &"/a".repeat(15_000), "1")).collect();
+    save(s.join("deep.zip"), zip(&deep));
+    assert_eq!(good(open_with(s.join("deep.zip"), ""), "deep folders").info().files, 40);
+    // names that are too long, or none at all
+    save(s.join("c.zip"), zip(&[member("x".repeat(40_000), "1"), member("", "2"), member("ok", "3")]));
+    let have = salvage(&s, &*good(open_with(s.join("c.zip"), ""), "endless name")).0;
+    assert_eq!(have.get("ok"), Some(&b"3".to_vec()), "endless name: the others are extracted");
+}
+/// Files that are in the way get another name, which must not be that of a file yet to come.
+#[test]
+fn names_that_are_taken() {
+    let s = Scratch::new("taken");
+    save(s.join("x"), "1");
+    save(s.join("y"), "2");
+    for name in ["d.furl", "d.zip"] {
+        let inputs = [
+            input(s.join("x"), "a.txt"),
+            input(s.join("y"), "a (2).txt"),
+            input(s.join("x"), "b."),
+            input(s.join("y"), "B_"),
+        ];
+        good(make(s.join(name), &inputs, &CreateOptions::default()), name);
+        let to = s.fresh();
+        save(to.join("a.txt"), "0");
+        let options = ExtractOptions { on_conflict: Some(&|_| Conflict::Rename), ..Default::default() };
+        let a = good(open_with(s.join(name), ""), name);
+        let r = good(a.extract(&[], &to, &options, NO_PROGRESS, &never()), name);
+        assert!(r.skipped.is_empty(), "{name}: {:?}", r.skipped);
+        let want = [("a.txt", "0"), ("a (3).txt", "1"), ("a (2).txt", "2"), ("B_", "2"), ("b_ (2)", "1")];
+        same_files(&files_in(&to), &files(want), name);
+    }
+}
+
+#[test]
+fn tar_archives() {
+    let s = Scratch::new("tar");
+    let mut content = Content::new("tar");
+    let large = content.make(Kind::Code, 300_000);
+    let p = s.join("a.tar");
+    let long_name = format!("folder/{}/ä.txt", "l".repeat(180));
+    save(
+        &p,
+        tar(&[
+            entry("notes.txt", "1"),
+            special(b'5', "folder/", ""),
+            entry("folder/large.txt", &large),
+            entry("ü.txt", "3"),
+            special(b'x', "pax", pax(&[("path", &long_name), ("mtime", "1700000000.5")])),
+            entry("short", "4"),
+            special(b'L', "././@LongLink", format!("{long_name}2\0")),
+            entry("short", "5"),
+            link(b'1', "folder/again.txt", "folder/large.txt"),
+            link(b'2', "soft", "notes.txt"),
+            link(b'1', "lost", "not/there"),
+            entry("notes.txt", "newer"),
+        ]),
+    );
+    let mut want =
+        files([("notes.txt", "newer"), ("ü.txt", "3"), (&long_name, "4"), (&(long_name.clone() + "2"), "5")]);
+    want.extend(files([("folder/large.txt", &large), ("folder/again.txt", &large)]));
+    expect(&s, &p, Expected { refused: 2, ..of(&want, Format::Tar) }, "TAR");
+    // stretches of zeros that are left out, one of them at the end
+    let place = |v: u32| format!("{v:011o}\0").into_bytes();
+    let map = [place(1000), place(5), place(90_000), place(0), vec![0; 49], place(90_000)].concat();
+    save(&p, tar(&[TarMember { map, ..special(b'S', "holes", "12345") }, entry("next", "6")]));
+    let holes = [vec![0; 1000], b"12345".to_vec(), vec![0; 88_995]].concat();
+    expect(&s, &p, just(&files([("holes", holes), ("next", b"6".to_vec())])), "TAR with holes");
+    // more than may wait for other threads, when there are none
+    let many: Vec<TarMember> = (0..40).map(|i| entry(i.to_string(), vec![b'0' + i as u8; 1_000_000])).collect();
+    save(&p, tar(&many));
+    let to = s.fresh();
+    let alone = ExtractOptions { threads: 1, ..Default::default() };
+    let a = good(open_with(&p, ""), "TAR with one thread");
+    good(a.extract(&[], &to, &alone, NO_PROGRESS, &never()), "TAR with one thread");
+    let all = many.into_iter().map(|m| (String::from_utf8(m.name).unwrap(), m.data)).collect();
+    same_files(&files_in(&to), &all, "TAR with one thread");
+    drop(a);
+    // names in the character set of the command line
+    save(&p, tar(&[entry(b"\x84\x94.txt", "1"), entry("plain", "2")]));
+    let want = files([(&in_code_page(b"\x84\x94.txt")[..], "1"), ("plain", "2")]);
+    expect(&s, &p, just(&want), "TAR with old names");
+    // cut off in the middle: what is there can be had, and somebody hears of it
+    let whole = tar(&[entry("a.txt", "1"), entry("b.txt", &large), entry("c.txt", "3")]);
+    for size in [whole.len() - 1024 - 512, whole.len() - 1024 - 700, 100_000] {
+        save(&p, &whole[..size]);
+        let what = format!("TAR of {size} bytes");
+        let (have, complaint) = salvage(&s, &*good(open_with(&p, ""), &what));
+        assert!(complaint, "{what}: nobody hears that something is missing");
+        assert_eq!(have.get("a.txt"), Some(&b"1".to_vec()), "{what}");
+        assert!(have.get("b.txt").is_none_or(|b| *b == large), "{what}: half a file");
+    }
+    // a damaged header: the files before and behind it can be had
+    let mut damaged = whole;
+    let at = damaged.windows(5).position(|w| w == b"b.txt").unwrap();
+    damaged[at] ^= 1;
+    save(&p, damaged);
+    let what = "TAR with a damaged header";
+    let a = good(open_with(&p, ""), what);
+    assert!(a.info().damaged && !a.info().can_change, "{what}: not a word");
+    fails(a.check(), Errc::Corrupt, what);
+    let to = s.fresh();
+    fails(a.extract_all(&to), Errc::Corrupt, what);
+    same_files(&files_in(&to), &files([("a.txt", "1"), ("c.txt", "3")]), what);
+    drop(a);
+    // sizes that cannot be
+    for size in [1 << 32, (1 << 33) - 1] {
+        save(&p, tar(&[entry("a.txt", "1"), TarMember { size: Some(size), ..entry("b.txt", "2") }]));
+        if let Ok(a) = open_with(&p, "") {
+            assert!(a.check().is_err(), "TAR with a size that cannot be: test");
+            assert!(!salvage(&s, &*a).0.contains_key("b.txt"), "TAR with a size that cannot be: half a file");
+        }
+    }
+}
+/// The checksum of what is packed as a whole counts, however far behind the end of the archive it stands.
+#[test]
+fn damage_behind_the_end_of_tar_archives() {
+    let s = Scratch::new("far");
+    let random = Content::new("far").make(Kind::Random, 200_000);
+    for name in ["far.tar.zst", "far.tar.xz", "far.tar.bz2", "far.tar.gz"] {
+        for size in [128 * 1024 - 1536 - 512, 128 * 1024 - 1536, 128 * 1024 - 1024, 50_000] {
+            save(s.join("far.bin"), &random[..size]);
+            good(make(s.join(name), &[s.join("far.bin").into()], &CreateOptions::default()), name);
+            let mut b = load(s.join(name));
+            let middle = b.len() / 2;
+            b[middle] ^= 1;
+            save(s.join(name), b);
+            if let Ok(a) = open_with(s.join(name), "") {
+                fails(a.check(), Errc::Corrupt, &format!("{name} of {size} bytes: test"));
+            }
+        }
+    }
+}
+
+#[test]
+fn gzip_files() {
+    let s = Scratch::new("gzip");
+    let data = Content::new("gzip").make(Kind::Text, 200_000);
+    let all = gzip(&data);
+    let and_more = [&data[..], b"more"].concat();
+    let padded = |zeros| [&all[..], &vec![0; zeros]].concat();
+    let cases = [
+        ("notes.txt.gz", "notes.txt", all.clone(), &data[..]),
+        ("flags.gz", "flags", gzip_with(&data, 2 | 4 | 8 | 16), &data),
+        ("two.gz", "two", [&all[..], &gzip("more")].concat(), &and_more),
+        ("padded.gz", "padded", padded(700), &data),
+        ("padding between.gz", "padding between", [padded(7), gzip("more")].concat(), &and_more),
+        ("empty.gz", "empty", gzip(""), b""),
+        ("zeros.gz", "zeros", gzip([0; 5000]), &[0; 5000]),
+        ("no ending", "no ending", all.clone(), &data),
+    ];
+    for (name, inside, bytes, data) in cases {
+        save(s.join(name), bytes);
+        let a = expect(&s, &s.join(name), of(&files([(inside, data)]), Format::Other), name);
+        assert_eq!((a.info().has_checksums, &a.info().format_name[..]), (true, "GZIP"), "{name}");
+    }
+    // every kind of damage is noticed
+    let sound = gzip("hello, hello");
+    let notices = |bytes: &[u8], what: &str| {
+        save(s.join("bad.gz"), bytes);
+        assert!(
+            open_with(s.join("bad.gz"), "").is_err() || open_with(s.join("bad.gz"), "").unwrap().check().is_err(),
+            "GZIP: {what}"
+        );
+    };
+    for i in 10..sound.len() {
+        for bit in 0..8 {
+            if i == 10 && bit > 2 {
+                continue; // nobody uses these
+            }
+            let mut bad = sound.clone();
+            bad[i] ^= 1 << bit;
+            notices(&bad, &format!("damage in byte {i}"));
+        }
+    }
+    notices(&sound[..sound.len() - 3], "cut");
+    notices(&[&sound[..], b"x"].concat(), "garbage behind");
+    notices(&[&sound[..], &sound[..20]].concat(), "second part cut");
+    // a TAR archive in it, whatever it is called
+    let inner = [gzip(tar(&[entry("x/y.txt", &data)])), gzip("")].concat();
+    for name in ["a.tar.gz", "b.tgz", "c.bin", "d.gz"] {
+        save(s.join(name), &inner);
+        expect(&s, &s.join(name), of(&files([("x/y.txt", &data)]), Format::TarGz), name);
+    }
+}
+
+#[test]
+fn rar_archives() {
+    let s = Scratch::new("rar");
+    let large = Content::new("rar").make(Kind::Text, 300_000);
+    let sound = rar(&[("notes.txt", b"some notes"), ("folder/größe.txt", &large)]);
+    let want = files([("notes.txt", &b"some notes"[..]), ("folder/größe.txt", &large)]);
+    let p = s.join("a.rar");
+    save(&p, &sound);
+    let a = expect(&s, &p, of(&want, Format::Other), "RAR");
+    assert_eq!((&a.info().format_name[..], a.info().can_change), ("RAR 5", false));
+    save(s.join("more.txt"), "more");
+    let u = UpdateRequest { add: vec![s.join("more.txt").into()], ..Default::default() };
+    fails(change(&p, &u, &CreateOptions::default()), Errc::Unsupported, "RAR was changed");
+    assert!(load(&p) == sound, "RAR is not the same any more");
+    // the library of Windows does not look at the checksums of such files, and that has to be said
+    assert_eq!(a.info().has_checksums, with_7zip(), "RAR: whether damage would show");
+    drop(a);
+    let mut bad = sound;
+    let at = bad.len() - 1000;
+    bad[at] ^= 1;
+    save(&p, bad);
+    let a = good(open_with(&p, ""), "damaged RAR");
+    if with_7zip() {
+        fails(a.check(), Errc::Corrupt, "damaged RAR: test");
+    }
+}
+
+/// Archives that are cut into parts of the same size.
+#[test]
+fn archives_in_parts() {
+    let s = Scratch::new("parts");
+    let folder = s.join("in");
+    some_files(&folder, &mut Content::new("parts"), 10, 100_000);
+    let want = files_in(&folder);
+    for k in &KINDS {
+        good(pack(s.join(k.name), &folder, &CreateOptions::default()), k.name);
+        let b = load(s.join(k.name));
+        let part_name = |n: usize| s.join("cut").join(format!("{}.00{n}", k.name));
+        for (n, part) in b.chunks(b.len() / 5 + 1).enumerate() {
+            save(part_name(n + 1), part);
+        }
+        expect(&s, &part_name(1), of(&want, k.format), &format!("{} in parts", k.name));
+        // one of them is gone
+        fs::remove_file(part_name(3)).unwrap();
+        if let Ok(a) = open_with(part_name(1), "") {
+            let (have, complaint) = salvage(&s, &*a);
+            assert!(complaint, "{}: nobody hears that a part is missing", k.name);
+            for (name, data) in have {
+                assert!(want.get(&name) == Some(&data), "{}: part missing: {name}", k.name);
+            }
+        }
+    }
+}
+
+/// Single flipped bits, missing ends, exchanged bytes: whatever `test()` says is in order must be right.
+#[test]
+fn damage() {
+    let s = Scratch::new("damage");
+    let mut content = Content::new("damage");
+    let folder = s.join("in");
+    some_files(&folder, &mut content, 6, 3000);
+    let want = files_in(&folder);
+    let r = &mut content.rng;
+    for k in &KINDS {
+        for level in [Level::Balanced, Level::Store] {
+            good(pack(s.join(k.name), &folder, &at_level(level)), k.name);
+            let sound = load(s.join(k.name));
+            let (mut noticed, rounds) = (0, or_long(40, 400));
+            for round in 0..rounds {
+                let mut b = sound.clone();
+                let at = r.below(b.len());
+                let what = match round % 5 {
+                    4 => {
+                        b.truncate(at);
+                        format!("cut to {at} bytes")
+                    }
+                    3 => {
+                        b.iter_mut().skip(at).take(8).for_each(|b| *b = r.number() as u8);
+                        format!("other bytes at {at}")
+                    }
+                    _ => {
+                        let bit = r.below(8);
+                        b[at] ^= 1 << bit;
+                        format!("byte {at}, bit {bit}")
+                    }
+                };
+                let what = format!("{}, {level:?}: {what}", k.name);
+                let p = s.join("bad").join(k.name);
+                save(&p, b);
+                let Ok(a) = open_with(&p, "") else {
+                    noticed += 1;
+                    continue;
+                };
+                let sound = a.check().is_ok();
+                noticed += u32::from(!sound);
+                let (have, complaint) = salvage(&s, &*a);
+                if k.format == Format::Tar {
+                    continue;
+                }
+                if sound {
+                    same_files(&have, &want, &what);
+                    assert!(!complaint, "{what}: extracting fails, the test does not");
+                }
+                // a file that is there is right, or it was reported
+                if !complaint && a.info().files as usize == want.len() {
+                    for (name, data) in &have {
+                        assert!(want.get(name).is_none_or(|x| x == data), "{what}: {name} is wrong");
+                    }
+                }
+            }
+            println!("{:<10} {level:?}: {noticed} of {rounds} noticed", k.name);
+        }
+    }
+}
+
+/// One archive object in the hands of several threads.
+#[test]
+fn several_threads_with_one_archive() {
+    let s = Scratch::new("together");
+    let folder = s.join("in");
+    some_files(&folder, &mut Content::new("together"), 20, 100_000);
+    let want = files_in(&folder);
+    for k in &KINDS {
+        good(pack(s.join(k.name), &folder, &CreateOptions::default()), k.name);
+        let a = good(open_with(s.join(k.name), ""), k.name);
+        let over = AtomicBool::new(false);
+        let wrong = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for first in 0..3 {
+                let (a, over, wrong, want) = (&*a, &over, &wrong, &want);
+                scope.spawn(move || {
+                    let mut i = first;
+                    while !over.load(Ordering::Relaxed) {
+                        let e = &a.entries()[i];
+                        if !e.is_folder() && a.whole(i).ok().as_ref() != Some(&want[&e.path]) {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                        i = (i + 1) % a.entries().len();
+                    }
+                });
+            }
+            for _ in 0..or_long(4, 20) {
+                wrong.fetch_add(a.check().is_err().into(), Ordering::Relaxed);
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(wrong.into_inner(), 0, "{} in several threads", k.name);
+    }
+}
+
+#[test]
+fn cancelling() {
+    let s = Scratch::new("cancelling");
+    let mut content = Content::new("cancelling");
+    let folder = s.join("in");
+    some_files(&folder, &mut content, 30, or_long(60_000, 400_000));
+    save(folder.join("large"), content.make(Kind::Text, or_long(1_000_000, 6_000_000)));
+    let work = s.join("work");
+    fs::create_dir_all(&work).unwrap();
+    for k in &KINDS {
+        let archive = work.join(k.name);
+        good(pack(&archive, &folder, &CreateOptions::default()), k.name);
+        for _ in 0..or_long(2, 6) {
+            let after = content.rng.below(6) as u32;
+            let cancelled = |doing: &str, run: &dyn Fn(Option<ProgressFn>, &StopToken) -> Result<Stats>| {
+                let (stop, n) = (never(), AtomicU32::new(0));
+                let watch = |_: &Progress| {
+                    if n.fetch_add(1, Ordering::Relaxed) >= after {
+                        stop.stop();
+                    }
+                };
+                if let Err(e) = run(Some(&watch), &stop) {
+                    assert_eq!(e.code, Errc::Cancelled, "{}: {doing}: {e}", k.name);
+                }
+            };
+            let options = CreateOptions::default();
+            cancelled("creating", &|p, stop| create(&archive, &inputs_in(&folder), &options, p, stop));
+            let a = good(open_with(&archive, ""), &format!("{}: open after a cancelled run", k.name));
+            cancelled("testing", &|p, stop| a.test(p, stop));
+            let to = s.fresh();
+            cancelled("extracting", &|p, stop| a.extract(&[], &to, &ExtractOptions::default(), p, stop));
+            for (name, data) in files_in(&to) {
+                let source = folder.join(if name == "large again" { "large" } else { &name });
+                assert!(load(source) == data, "{}: half a file after cancelling: {name}", k.name);
+            }
+            remove_all(&to).unwrap();
+            drop(a);
+            let u = UpdateRequest { add: vec![input(folder.join("large"), "large again")], ..Default::default() };
+            cancelled("changing", &|p, stop| update(&archive, &u, &options, p, stop));
+            for e in fs::read_dir(&work).unwrap() {
+                let name = e.unwrap().file_name();
+                assert!(KINDS.iter().any(|x| *x.name == *name), "{}: left {name:?} behind", k.name);
+            }
+        }
+    }
+}
+
+/// Files that are no archives at all, or only look like some.
+#[test]
+fn strangers() {
+    let s = Scratch::new("strangers");
+    let mut content = Content::new("strangers");
+    let cases: [(&str, Vec<u8>); 10] = [
+        ("empty.zip", b"".into()),
+        ("text.zip", b"This is not an archive.".into()),
+        ("random.7z", content.make(Kind::Random, 5000)),
+        ("head.7z", b"7z\xbc\xaf\x27\x1c\0\x04".into()),
+        ("head.rar", b"Rar!\x1a\x07\x01\0".into()),
+        ("zeros.tar", vec![0; 3000]),
+        ("head.gz", b"\x1f\x8b\x08".into()),
+        ("head.xz", b"\xfd7zXZ\0\0\x04".into()),
+        ("head.zst", b"\x28\xb5\x2f\xfd".into()),
+        ("picture.iso", content.make(Kind::Dense, 60_000)),
+    ];
+    for (name, bytes) in cases {
+        save(s.join(name), bytes);
+        match open_with(s.join(name), "") {
+            Ok(_) => assert!(matches!(name, "zeros.tar" | "head.rar"), "{name} was opened"), // these pass for empty ones
+            Err(e) => {
+                let fine = matches!(e.code, Errc::NotAnArchive | Errc::Corrupt | Errc::Unsupported);
+                assert!(fine, "{name}: {e}");
+            }
+        }
+    }
+    fails(open_with(s.join("missing.zip"), ""), Errc::NotFound, "a file that is not there");
+    // empty archives are fine
+    save(s.join("nothing.zip"), zip(&[]));
+    expect(&s, &s.join("nothing.zip"), of(&Files::new(), Format::Zip), "ZIP without files");
+    // anything at all
+    let heads: [&[u8]; 12] = [
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"7z\xbc\xaf\x27\x1c\0\x04",
+        b"Rar!\x1a\x07\0",
+        b"MSCF",
+        b"\x1f\x8b\x08",
+        b"BZh9",
+        b"\xfd7zXZ\0",
+        b"\x28\xb5\x2f\xfd",
+        b"xar!",
+        b"070701",
+        b"!<arch>\n",
+    ];
+    for _ in 0..or_long(100, 3000) {
+        let size = 1 + content.rng.below(3000);
+        let mut b = content.any(size);
+        let head = *content.rng.pick(&heads);
+        let n = head.len().min(b.len());
+        b[..n].copy_from_slice(&head[..n]);
+        save(s.join("any"), b);
+        if let Ok(a) = open_with(s.join("any"), "") {
+            _ = a.check();
+        }
+    }
+}

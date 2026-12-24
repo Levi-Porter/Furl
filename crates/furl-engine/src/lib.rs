@@ -13,4 +13,5 @@ pub mod codec;
 
 pub use api::*;
 pub use archive::create::{create, update};
+pub use archive::io::wildcard_match as matches;
 pub use archive::open;

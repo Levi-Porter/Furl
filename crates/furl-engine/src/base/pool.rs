@@ -3,9 +3,9 @@ use core::any::Any;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::null;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddre
 use super::disk::{DiskFailed, with_disk};
 use super::memory::{self, NoMemory};
 use super::{Apart, Fault, Res, Sent, per_thread};
-use crate::{Errc, Error};
+use crate::{Errc, Error, StopToken};
 
 /// Higher runs first. Long tasks get high priorities so that they do not end up alone at the end of a job.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +30,9 @@ fn fault_of(why: Box<dyn Any + Send>) -> Fault {
     if why.is::<NoMemory>() {
         return Fault::NoMemory;
     }
+    if why.is::<Stopped>() {
+        return Fault::Cancelled;
+    }
     let what = why.downcast_ref::<&str>().map(|s| s.to_string());
     let what = what.or_else(|| why.downcast_ref::<String>().cloned()).unwrap_or_default();
     Fault::from(Error { code: Errc::Io, detail: format!("Furl has made a mistake: {what}"), ..Default::default() })
@@ -38,10 +41,35 @@ fn fault_of(why: Box<dyn Any + Send>) -> Fault {
 /// Calls f() and turns all that can go wrong in it into a `Fault`: no memory, a disk that fails while a file is
 /// read or written as memory, and mistakes in this program.
 pub fn attempt<R>(f: impl FnOnce() -> Res<R>) -> Res<R> {
-    match catch_unwind(AssertUnwindSafe(|| with_disk(f))) {
+    let before = STOP.get();
+    let r = catch_unwind(AssertUnwindSafe(|| with_disk(f)));
+    STOP.set(before);
+    match r {
         Ok(Ok(r)) => r,
         Ok(Err(DiskFailed)) => Err(Fault::DiskFailed),
         Err(why) => Err(fault_of(why)),
+    }
+}
+
+// Codecs know nothing about jobs, but some of their loops take a second. So every thread remembers whom it works for.
+thread_local!(static STOP: Cell<*const AtomicBool> = const { Cell::new(null()) });
+/// What a task ends with that nobody needs any more.
+struct Stopped;
+/// Until the end of the innermost `attempt()`. The token has to live that long.
+pub fn works_for(stop: &StopToken) {
+    STOP.set(stop.flag());
+}
+/// Whether the job of this thread has been cancelled.
+#[inline(always)]
+pub fn cancelled() -> bool {
+    let stop = STOP.get();
+    !stop.is_null() && unsafe { (*stop).load(Ordering::Relaxed) }
+}
+/// Leaves the task if that is so.
+#[inline(always)]
+pub fn cancel_point() {
+    if cancelled() {
+        resume_unwind(Box::new(Stopped));
     }
 }
 

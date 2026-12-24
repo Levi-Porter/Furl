@@ -8,6 +8,7 @@ use super::block::*;
 use super::codes::{self, Codes, prepend};
 use super::word_sort::{WORD_BASE, sort_words};
 use super::{CHECKS, prefetch};
+use crate::base::pool::cancelled;
 use crate::base::{likely, load, unlikely};
 
 #[derive(Clone, Copy)]
@@ -753,6 +754,9 @@ impl<'a> Worker<'a> {
 
     /// Sorts the records of a list and hands them to the sink. Frees the blocks before.
     pub unsafe fn sort<R: Record, S: Sink>(&self, list: List, mut bucket: Bucket, sink: &mut S) {
+        if cancelled() {
+            give_up();
+        }
         if list.count == 0 {
             return self.give_block::<R>(list.block);
         }

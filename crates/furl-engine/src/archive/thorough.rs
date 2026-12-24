@@ -294,6 +294,7 @@ impl<'a> Coder<'a> {
             } else {
                 let sort = unsafe { bwt::ForwardJob::new(from, n, to, starts, &mut space, helpers) };
                 job.pool.each(helpers, Priority::Urgent, |_| {
+                    job.check()?;
                     let _span = trace::span("sort");
                     sort.work();
                     Ok(())

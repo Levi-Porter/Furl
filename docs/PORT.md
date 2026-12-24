@@ -11,11 +11,13 @@ same look. The result replaces it under the same name, format, AppId and update 
 - Jobs from the right-click menu get a small window of their own, like 7-Zip's. It shows the result for 1 second and closes (a setting changes
   that: at once, 1, 3, 5 seconds, never). Failures stay open.
 - Cancelling was buggy. Known causes: LZMA parts of 16 to 64 MB (7z, TAR.XZ) and Zstandard parts go to the library in one call, which takes up to
-  half a minute to notice: feed small steps. Furl's own worst cases were 0.8 s (`-2`) and 1.1 s (`-3`): look more often. After "Cancel" the
+  half a minute to notice: feed small steps. Furl's own worst cases were 0.8 s (`-2`) and 1.1 s (`-3`): look more often. The engine is done with
+  that: 0.2 s at most, 0.05 s on average (0.8 s for TAR.ZST, whose threads belong to Windows' library). After "Cancel" the
   close button asks once more: it must not. Closing while a job runs must feel immediate.
 
 ## Layout
-- `crates/furl-engine`: `base` (C++ `core`), `codec`, `archive`, `api.rs` (C++ `furl.hpp`). `crates/furl-cli`, `crates/furl-app`: to come.
+- `crates/furl-engine`: `base` (C++ `core`), `codec`, `archive`, `api.rs` (C++ `furl.hpp`). `crates/furl-cli`: furl.exe. `crates/furl-app`: to come. `crates/furl-tests`: tests from
+  outside, `FURL_TESTS=long` for the thorough ones.
 - The C++ tree stays in the branch until everything is ported, then it is deleted.
 
 ## Conventions
@@ -23,7 +25,7 @@ same look. The result replaces it under the same name, format, AppId and update 
   texts that the block sort gives up on unwind; `pool::attempt` and the public functions catch that.
 - Kernels are `unsafe` with raw pointers like the original; the rest is safe code. Encoder and decoder share one kernel with a trait `Io`.
 - `SLACK` readable bytes behind every buffer. `memory::Arena::enter` is unsafe: everything taken in it is given back before the next one.
-- Archive names are `String` (files whose names are no valid Unicode are skipped, as before). C++ sorted names by UTF-16 units: keep that order.
+- Archive names are `String`; what is no valid Unicode in the name of a file becomes U+FFFD. C++ sorted names by UTF-16 units: keep that order.
 
 ## Checking against C++
 `furl-test\wt` on the SP SSD has the C++ 1.1.1 tree with a release build, `furl-test\old\v111.exe` its program. `furl-test\xref` builds the C++
@@ -37,9 +39,9 @@ into a folder: `tools/check.sh` in `furl-test` calls the tools directly.
 |---|---|
 | base: memory, pool, agenda, disk failures, topology, trace, hash | done, unit tests |
 | codec: all of them (`xref` compares) | done, identical to C++, same speed within 5 % |
-| archive | |
-| archive/other | |
-| cli | |
+| archive | done, archives identical to C++ (`furl-test/tools/alike.py`), same speed |
+| archive/other | done, archives identical (`furl-test/tools/others.py`), tests in `crates/furl-tests/tests/formats.rs` |
+| cli | done, same output |
 | app | |
 | tests, fuzzers, benches | |
 | installer, release script, CI, documents | |

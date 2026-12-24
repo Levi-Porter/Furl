@@ -6,7 +6,7 @@ use super::index::Repeat;
 use crate::StopToken;
 use crate::base::bytes::ByteWriter;
 use crate::base::memory::{Arena, Stock};
-use crate::base::pool::Pool;
+use crate::base::pool::{Pool, works_for};
 use crate::base::{Buffer, Fault, Res, SLACK};
 use crate::codec::text::words::WordCounter;
 use crate::codec::{bwt, lz, runs};
@@ -29,7 +29,9 @@ pub struct Job<'a> {
     pub bytes_done: &'a AtomicU64,
 }
 impl Job<'_> {
+    /// Also tells the codecs that this thread calls afterwards when to stop.
     pub fn check(&self) -> Res {
+        works_for(self.stop);
         if self.stop.stopped() { Err(Fault::Cancelled) } else { Ok(()) }
     }
     pub fn done(&self, bytes: u64) {

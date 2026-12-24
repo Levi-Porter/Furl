@@ -132,6 +132,9 @@ impl StopToken {
     pub fn stopped(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+    pub(crate) fn flag(&self) -> *const AtomicBool {
+        Arc::as_ptr(&self.0)
+    }
 }
 
 // ---- kinds of archives

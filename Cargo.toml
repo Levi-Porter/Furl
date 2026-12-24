@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/furl-engine"]
+members = ["crates/furl-engine", "crates/furl-cli", "crates/furl-tests"]
 
 [workspace.package]
 version = "1.2.0" # the version of Furl: the programs, the installer and the updater all take it from here
@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 furl-engine = { path = "crates/furl-engine" }
 windows-sys = "0.101"
+embed-resource = "3"
 
 [workspace.lints.rust]
 # The kernels of the codecs are unsafe from end to end; a second marker inside each of them says nothing new.
