@@ -725,7 +725,9 @@ const SCENES: &[(&str, Scene)] = &[
         s.focus("default-level");
         s.advance(0.3);
     }),
+    // of a copy that the installer has put there
     ("settings-explorer", |s| {
+        s.host.shared_registry.set(true);
         explorer_switches(s, true, true, true);
         home(s);
         s.app.show_settings();

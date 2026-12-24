@@ -21,14 +21,19 @@ $version = $matches[1]
 
 # Cargo reads .cargo\config.toml (static C runtime, AVX2) and rust-toolchain.toml from the current folder. Only these two
 # packages: the tests switch on things in the engine that the programs must not have.
+# Messages about mistakes name the source file that they come from. Where that lies on this PC, with the name of its user, is
+# nobody's business.
+$hide = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$HOME=~', '--remap-path-prefix=$root=.']"
 Push-Location $root
-try { Run cargo build --release --locked -p furl-app -p furl-cli } finally { Pop-Location }
+try { Run cargo build --release --locked --config $hide -p furl-app -p furl-cli } finally { Pop-Location }
 $programs = 'FurlApp.exe', 'furl.exe' | ForEach-Object { Join-Path $root "target\release\$_" }
 foreach ($program in $programs) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($program))
     # They must start on a clean Windows, where there is no runtime of Visual C++.
-    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($program)) -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
+    if ($text -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
         throw "$program links the C runtime dynamically; .cargo\config.toml was not applied."
     }
+    if ($text.Contains($HOME) -or $text.Contains($root)) { throw "$program contains paths of this PC." }
     if ((Get-Item $program).VersionInfo.ProductVersion -notlike "$version*") { throw "$program has another version than $version." }
 }
 if ($ProgramsOnly) { return }

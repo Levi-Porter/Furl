@@ -21,10 +21,11 @@ use crate::ui::text_field::TextField;
 use crate::ui::widget::*;
 use crate::update::Stage;
 
-const ROW: f32 = 40.0;
-const TALL_ROW: f32 = 52.0;
+// Everything has to fit into the window as it opens for the first time, without scrolling.
+const ROW: f32 = 38.0;
+const TALL_ROW: f32 = 50.0;
 const FOLDER: f32 = 44.0;
-const ABOUT: f32 = 48.0;
+const ABOUT: f32 = 46.0;
 const GAP: f32 = 12.0;
 const TITLE: f32 = 24.0;
 const INDENT: f32 = 20.0;
@@ -126,7 +127,7 @@ impl SettingsBody {
             open: Switch::new("Open .furl files with Furl", ""),
             menu: Switch::new("Show Furl in the right-click menu", ""),
             others: Switch::new("Also for ZIP, 7z, RAR, TAR and others", note),
-            defaults: Button::plain("Default apps..."),
+            defaults: Button::new("Default apps...", Icon::None, Look::Ghost),
             close_after: Segmented::new(
                 "How long the small window of a job stays when it is done",
                 &["0 s", "1 s", "3 s", "5 s", "Never"],
@@ -255,7 +256,7 @@ impl SettingsBody {
         if self.app().settings.borrow().beside { 0.0 } else { FOLDER }
     }
     fn explorer_height(&self) -> f32 {
-        3.0 * ROW + TALL_ROW + if self.defaults.visible() { ROW } else { 0.0 }
+        3.0 * ROW + TALL_ROW
     }
 
     fn explorer_changed(&self) {
@@ -339,6 +340,10 @@ impl Widget for SettingsBody {
         control(inner, &*self.threads, (inner.w * 0.42).min(220.0));
 
         p.titles[1] = r.cut_top(TITLE, 0.0);
+        if self.defaults.visible() {
+            let (line, w) = (p.titles[1], self.defaults.measure(0.0).w);
+            self.defaults.place(rect(line.right() - w, line.y - 6.0, w, 28.0));
+        }
         p.explorer = r.cut_top(self.explorer_height(), GAP);
         inner = p.explorer;
         self.open.place(inner.cut_top(ROW, 0.0).inset_by(PAD, 4.0));
@@ -347,9 +352,6 @@ impl Widget for SettingsBody {
         let mut sub = inner.cut_top(TALL_ROW, 0.0).inset_by(PAD, 0.0);
         sub.cut_left(INDENT, 0.0);
         self.others.place(sub.middle(sub.w, self.others.measure(sub.w).h));
-        if self.defaults.visible() {
-            control(inner.cut_top(ROW, 0.0), &*self.defaults, self.defaults.measure(0.0).w);
-        }
         p.window = inner;
         control(inner, &*self.close_after, self.close_after.measure(0.0).w);
 
@@ -401,11 +403,6 @@ impl Widget for SettingsBody {
         rule(p.explorer, p.explorer.y + ROW);
         let e = p.explorer;
         c.hline(e.x + PAD + INDENT, e.right() - PAD, e.y + 2.0 * ROW, c[Tok::Line]);
-        if self.defaults.visible() {
-            let row = rect(e.x, p.window.y - ROW, e.w, ROW);
-            rule(e, row.y);
-            name(row, "What opens other archives");
-        }
         rule(e, p.window.y);
         name(p.window, "Small window closes after");
 
