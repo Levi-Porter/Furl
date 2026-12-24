@@ -2,7 +2,7 @@
 # Furl-Setup.exe (that needs Inno Setup 6). Run from PowerShell 7. release.ps1 calls this, signs the result and publishes it.
 #
 #   .\build.ps1                 everything
-#   .\build.ps1 -ProgramsOnly   only target\release\FurlApp.exe and furl.exe
+#   .\build.ps1 -ProgramsOnly   only target\release\FurlApp.exe, furl.exe and Furl.sfx
 #
 # The version stands in Cargo.toml, under [workspace.package].
 param([switch]$ProgramsOnly)
@@ -24,9 +24,21 @@ $version = $matches[1]
 # Messages about mistakes name the source file that they come from. Where that lies on this PC, with the name of its user, is
 # nobody's business.
 $hide = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$HOME=~', '--remap-path-prefix=$root=.']"
-Push-Location $root
-try { Run cargo build --release --locked --config $hide -p furl-app -p furl-cli } finally { Pop-Location }
-$programs = 'FurlApp.exe', 'furl.exe' | ForEach-Object { Join-Path $root "target\release\$_" }
+# Furl.sfx, which self-extracting archives begin with, is the app once more, with next to nothing in it: see crates\furl-app\src\extractor.rs.
+# It is made at the same time, in a folder of its own.
+$builds = @(
+    , @('build', '--release', '--locked', '--config', $hide, '-p', 'furl-app', '-p', 'furl-cli')
+    , @('build', '--profile', 'small', '--locked', '--config', $hide, '-p', 'furl-app', '--features', 'extractor', '--target-dir', 'target\extractor')
+)
+$codes = $builds | ForEach-Object -Parallel {
+    Set-Location $using:root
+    $arguments = $_
+    cargo @arguments 2>&1 | ForEach-Object { "$_" } | Out-Host # what cargo tells would count as an error out here
+    $LASTEXITCODE
+}
+if (@($codes | Where-Object { $_ -ne 0 }).Count -or @($codes).Count -ne 2) { throw 'The programs do not compile.' }
+Copy-Item "$root\target\extractor\small\FurlApp.exe" "$root\target\release\Furl.sfx" -Force
+$programs = 'FurlApp.exe', 'furl.exe', 'Furl.sfx' | ForEach-Object { Join-Path $root "target\release\$_" }
 foreach ($program in $programs) {
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($program))
     # They must start on a clean Windows, where there is no runtime of Visual C++.
@@ -36,6 +48,25 @@ foreach ($program in $programs) {
     if ($text.Contains($HOME) -or $text.Contains($root)) { throw "$program contains paths of this PC." }
     if ((Get-Item $program).VersionInfo.ProductVersion -notlike "$version*") { throw "$program has another version than $version." }
 }
+# An archive that unpacks itself has to do so.
+$try = Join-Path ([IO.Path]::GetTempPath()) "furl-build-$PID"
+New-Item -ItemType Directory "$try\in" | Out-Null
+try {
+    Copy-Item "$root\README.md", "$root\LICENSE", $programs[0] "$try\in"
+    Run $programs[1] a "$try\try.furl.exe" "$try\in" -q
+    $p = Start-Process "$try\try.furl.exe" -ArgumentList '-s', '-o', "`"$try\out`"" -PassThru
+    if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'A self-extracting archive does not come to an end.' }
+    $same = foreach ($f in Get-ChildItem "$try\in") { (Get-FileHash $f.FullName).Hash -eq (Get-FileHash "$try\out\in\$($f.Name)" -ErrorAction SilentlyContinue).Hash }
+    # It has to look like Furl in Explorer.
+    Add-Type -AssemblyName System.Drawing
+    $icons = foreach ($f in "$try\try.furl.exe", $programs[0]) {
+        $m = [IO.MemoryStream]::new()
+        [Drawing.Icon]::ExtractAssociatedIcon($f).ToBitmap().Save($m, [Drawing.Imaging.ImageFormat]::Bmp)
+        [Convert]::ToBase64String($m.ToArray())
+    }
+    if ($icons[0] -ne $icons[1]) { throw 'A self-extracting archive does not have the icon of Furl.' }
+    if ($p.ExitCode -ne 0 -or @($same).Count -ne 3 -or $same -contains $false) { throw "A self-extracting archive does not unpack itself ($($p.ExitCode))." }
+} finally { Remove-Item $try -Recurse -Force }
 if ($ProgramsOnly) { return }
 
 $name = "Furl-$version"
@@ -52,6 +83,7 @@ Furl $version
 
 FurlApp.exe   the app. Drop files on it to furl them, or an archive to unfurl it.
 furl.exe      the same for the command line; start it without anything for a list of commands.
+Furl.sfx      what self-extracting archives begin with. Keep it in the same folder as the programs.
 7z.dll        opens RAR, 7z and others. Keep it in the same folder as the programs.
 
 Needs Windows 10 or 11 and a processor with AVX2 (Intel since 2013, AMD since 2015). There is nothing to install.

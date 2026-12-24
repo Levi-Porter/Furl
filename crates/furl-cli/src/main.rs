@@ -24,16 +24,19 @@ const HELP: &str = "Furl {version} - rolls files up tight
   furl d <archive> <names>...              delete from the archive
   furl i <archive>                         show details
 
-The name of a new archive decides on its kind: .furl (small and quick), .zip, .7z, .tar, .tar.gz, .tar.bz2,
-.tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but not made.
+The name of a new archive decides on its kind: .furl (small and quick), .furl.exe (unpacks itself, for people without
+Furl), .zip, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst. RAR, ISO, CAB, LZH and many others can be opened, but
+not made.
 
 Options
   -0 -1 -2 -3     store, fast, balanced (default), maximum
-  -p <password>   encrypt (.furl, .zip, .7z), or open an encrypted archive
+  -p <password>   encrypt (.furl, .furl.exe, .zip, .7z), or open an encrypted archive
   -o <folder>     where to extract to (default: current folder)
   -t <threads>    how many threads to use (default: all)
   -x <pattern>    leave out matching names, e.g. -x *.tmp
   -c <text>       comment
+  -sfx            make an archive that unpacks itself, whatever its name
+  --open <name>   a file in there that is to be opened when it has unpacked itself, for example setup.exe
   -y              replace existing files without asking
   -s              skip existing files
   -q              quiet
@@ -106,6 +109,7 @@ struct Options {
     skip: bool,
     quiet: bool,
     comment: bool,
+    unpacks_itself: bool,
     terminal: bool,
 }
 
@@ -240,10 +244,20 @@ fn add(o: &Options) -> Code {
         return 2;
     }
     let mut archive = o.names[0].clone();
-    if Path::new(&archive).extension().is_none() {
+    if o.unpacks_itself {
+        let has = |end: &str| archive.to_string_lossy().to_lowercase().ends_with(end);
+        if !has(PROGRAM_EXTENSION) {
+            let more = if has(EXTENSION) { PROGRAM_EXTENSION } else { SELF_EXTRACTING };
+            archive.push(more);
+        }
+    } else if Path::new(&archive).extension().is_none() {
         archive.push(EXTENSION);
     }
     let archive = Path::new(&archive);
+    if !o.create.open_after.is_empty() && (archive.exists() || format_of(archive) != Some(Format::SelfExtracting)) {
+        complain!("furl: --open is only for new archives that unpack themselves (.furl.exe)");
+        return 2;
+    }
     let inputs: Vec<Input> = o.names[1..].iter().map(|n| PathBuf::from(n).into()).collect();
     let r = o.watch(|progress| {
         if !archive.exists() {
@@ -366,11 +380,11 @@ fn info(o: &Options) -> Code {
         Err(e) => return fail(e),
     };
     let i = a.info();
-    let own = i.format == Format::Furl;
+    let own = i.format.is_own();
     let (before, after) = (bytes(i.bytes_unpacked), bytes(i.bytes_packed));
     say!("Archive    {}", path_of(&std::path::absolute(a.path()).unwrap_or(a.path().into())));
     if own {
-        say!("Format     Furl, version {}, {} blocks", i.format_version, i.blocks);
+        say!("Format     {}, version {}, {} blocks", i.format_name, i.format_version, i.blocks);
     } else {
         say!("Format     {}", plain(&i.format_name));
     }
@@ -391,6 +405,10 @@ fn info(o: &Options) -> Code {
     }
     if i.created != 0 {
         say!("Created    {}", date(i.created));
+    }
+    let opens = archive::program::settings_of(a.path()).open;
+    if !opens.is_empty() {
+        say!("Opens      {} when it has unpacked itself", plain(&opens));
     }
     if !i.comment.is_empty() {
         say!("Comment    {}", plain(&i.comment));
@@ -461,13 +479,15 @@ fn parse(o: &mut Options, mut arguments: impl Iterator<Item = OsString>) -> Opti
             "-y" => o.replace = true,
             "-s" => o.skip = true,
             "-q" => o.quiet = true,
-            "-p" | "-o" | "-t" | "-x" | "-c" => {
+            "-sfx" | "--sfx" => o.unpacks_itself = true,
+            "-p" | "-o" | "-t" | "-x" | "-c" | "--open" => {
                 let Some(v) = value() else { return Some(2) };
                 match &a[..] {
                     "-p" => o.create.password = text(v),
                     "-o" => o.folder = v.into(),
                     "-t" => o.create.threads = text(v).trim().parse().unwrap_or(0),
                     "-x" => o.create.exclude.push(text(v)),
+                    "--open" => o.create.open_after = text(v),
                     _ => {
                         o.create.comment = text(v);
                         o.comment = true;

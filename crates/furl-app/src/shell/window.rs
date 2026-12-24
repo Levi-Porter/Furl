@@ -32,6 +32,7 @@ use super::drag_drop::{DropCalls, drop_target, run_drag};
 use super::explorer::{self, ExplorerWish, Software};
 use super::old_copy;
 use super::platform;
+use crate::EXTRACTOR;
 use crate::base::geom::*;
 use crate::core::app::App;
 use crate::core::settings::Settings;
@@ -59,7 +60,7 @@ const DEFAULT: Size = Size { w: 1080.0, h: 720.0 };
 const RESIZE_BAND: f32 = 6.0;
 /// Where tests put their windows.
 const AWAY: i32 = -20000;
-pub const CLASS: PCWSTR = w!("FurlWindow");
+pub const CLASS: PCWSTR = if EXTRACTOR { w!("FurlExtractorWindow") } else { w!("FurlWindow") };
 
 fn border(dpi: u32) -> i32 {
     unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
@@ -251,16 +252,20 @@ impl Window {
         }
         self.read_scale();
         let host: Weak<dyn Host> = self.me.clone();
-        let mut settings = Settings::load(o.settings.as_deref());
+        let mut settings = if EXTRACTOR { Settings::default() } else { Settings::load(o.settings.as_deref()) };
         let old = settings.old_records.iter().any(|r| !r.is_empty());
-        if !o.test && old && explorer::are_free(&settings.old_records, &platform::own_path()) {
+        if !o.test && !EXTRACTOR && old && explorer::are_free(&settings.old_records, &platform::own_path()) {
             self.renew_explorer(&mut settings);
         }
         // For everybody the installer does that.
-        if !o.test && !is_installed_copy() && explorer::renew(&mut self.software(false), &platform::own_path()) {
+        if !o.test
+            && !EXTRACTOR
+            && !is_installed_copy()
+            && explorer::renew(&mut self.software(false), &platform::own_path())
+        {
             explorer::notify();
         }
-        if !o.test && is_installed_copy() {
+        if !o.test && !EXTRACTOR && is_installed_copy() {
             old_copy::leave_quietly(ENTRY);
         }
         let app = App::new(&host, self.text.clone(), settings, o.settings.clone());
@@ -274,28 +279,9 @@ impl Window {
             app.set_updates(Some(make(Box::new(move || news.send(())))));
         }
 
-        let calls = DropCalls {
-            enter: Box::new(self.with_app(true, |app, files| app.drag_over(files))),
-            over: {
-                let me = self.me.clone();
-                Box::new(move |at| {
-                    if let Some((window, app)) = me.upgrade().and_then(|w| Some((w.clone(), w.app.get()?.clone()))) {
-                        app.drag_move(window.screen_to_dips(at));
-                    }
-                })
-            },
-            leave: Box::new(when(&self.me, |w: &Self| w.app().drag_leave())),
-            // The source waits until the drop returns; do the work after that.
-            drop: Box::new(self.with_app((), move |app, files| {
-                let me = Rc::downgrade(app);
-                app.ui.after(0.0, app.drop_timer(), move || {
-                    if let Some(app) = me.upgrade() {
-                        app.drop_files(files);
-                    }
-                });
-            })),
-        };
-        _ = unsafe { RegisterDragDrop(self.hwnd.get(), &drop_target(self.hwnd.get(), calls)) };
+        if !EXTRACTOR {
+            self.take_drops();
+        }
 
         app.ui.on_structure.set(when(&self.me, |w: &Self| {
             if w.fixed.get().is_some() {
@@ -318,6 +304,30 @@ impl Window {
             Some(app) => f(&app, value),
             None => otherwise,
         }
+    }
+    fn take_drops(&self) {
+        let calls = DropCalls {
+            enter: Box::new(self.with_app(true, |app, files| app.drag_over(files))),
+            over: {
+                let me = self.me.clone();
+                Box::new(move |at| {
+                    if let Some((window, app)) = me.upgrade().and_then(|w| Some((w.clone(), w.app.get()?.clone()))) {
+                        app.drag_move(window.screen_to_dips(at));
+                    }
+                })
+            },
+            leave: Box::new(when(&self.me, |w: &Self| w.app().drag_leave())),
+            // The source waits until the drop returns; do the work after that.
+            drop: Box::new(self.with_app((), move |app, files| {
+                let me = Rc::downgrade(app);
+                app.ui.after(0.0, app.drop_timer(), move || {
+                    if let Some(app) = me.upgrade() {
+                        app.drop_files(files);
+                    }
+                });
+            })),
+        };
+        _ = unsafe { RegisterDragDrop(self.hwnd.get(), &drop_target(self.hwnd.get(), calls)) };
     }
     /// Whoever reads the screen, if there is somebody.
     fn listener(&self, f: impl FnOnce(&Accessibility)) {
@@ -732,7 +742,7 @@ impl Window {
             WM_COPYDATA => {
                 // Another instance, started by Explorer for the next file of the same selection.
                 let data = unsafe { &*(l.0 as *const COPYDATASTRUCT) };
-                if data.dwData != 1 || data.lpData.is_null() || data.cbData > 1 << 20 {
+                if EXTRACTOR || data.dwData != 1 || data.lpData.is_null() || data.cbData > 1 << 20 {
                     return DONE;
                 }
                 let text = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2) };
@@ -1248,16 +1258,19 @@ impl Host for Window {
     }
 
     fn pick_files(&self) -> Vec<PathBuf> {
-        platform::pick_files(self.hwnd.get())
+        if EXTRACTOR { Vec::new() } else { platform::pick_files(self.hwnd.get()) }
     }
     fn pick_folders(&self) -> Vec<PathBuf> {
-        platform::pick_folders(self.hwnd.get())
+        if EXTRACTOR { Vec::new() } else { platform::pick_folders(self.hwnd.get()) }
+    }
+    fn pick_file(&self, title: &str, start: &Path) -> Option<PathBuf> {
+        if EXTRACTOR { None } else { platform::pick_file(self.hwnd.get(), title, start) }
     }
     fn pick_folder(&self, title: &str, start: &Path) -> Option<PathBuf> {
         platform::pick_folder(self.hwnd.get(), title, start)
     }
     fn pick_archive(&self) -> Option<PathBuf> {
-        platform::pick_archive(self.hwnd.get())
+        if EXTRACTOR { None } else { platform::pick_archive(self.hwnd.get()) }
     }
 
     fn make_folder(&self, folder: &Path) -> std::io::Result<()> {
@@ -1267,7 +1280,7 @@ impl Host for Window {
         platform::reveal_in_explorer(self.hwnd.get(), path);
     }
     fn document_opened(&self, path: &Path) {
-        if !self.options.test && path.exists() {
+        if !self.options.test && !EXTRACTOR && path.exists() {
             let name = HSTRING::from(path);
             unsafe { SHAddToRecentDocs(SHARD_PATHW.0 as u32, Some(name.as_ptr().cast())) };
         }
@@ -1276,7 +1289,7 @@ impl Host for Window {
         platform::open_with_windows(self.hwnd.get(), path)
     }
     fn open_page(&self, page: &str) {
-        if !self.options.test {
+        if !self.options.test && !EXTRACTOR {
             platform::open_page(self.hwnd.get(), page);
         }
     }
@@ -1295,6 +1308,9 @@ impl Host for Window {
         others(self.hwnd.get()).any(|other| !unsafe { GetPropW(other, self.busy_mark()) }.0.is_null())
     }
     fn drag_out(&self, drag: DragOut) {
+        if EXTRACTOR {
+            return;
+        }
         // A small label under the pointer: what is being dragged.
         let text = match &drag.names[..] {
             [name] => name.rsplit('/').next().unwrap_or(name).to_string(),
@@ -1326,13 +1342,13 @@ impl Host for Window {
     }
 
     fn explorer(&self) -> ExplorerWish {
-        if self.options.test {
+        if self.options.test || EXTRACTOR {
             return ExplorerWish::default();
         }
         explorer::state(&self.software(self.explorer_is_shared()), &platform::own_path())
     }
     fn set_explorer(&self, wish: ExplorerWish) -> bool {
-        if self.options.test {
+        if self.options.test || EXTRACTOR {
             return false;
         }
         if self.explorer_is_shared() {

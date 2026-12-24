@@ -11,6 +11,9 @@
 //! *torn*        opens, but the end is missing: extracting or testing everything says so in the end
 //! *damaged*     one of its files is damaged
 //! strange.*     fails with Errc::Unsupported
+//! any.furl.exe  an archive that unpacks itself; "opens" in its name: and wants to have a program opened afterwards
+//! any.exe       the same, but for
+//! program.exe   a program without anything in it
 //! links.*       has something in it that would get lost, so it cannot be changed whatever its kind
 //! *quick*       jobs take 0.3 s instead of 4 s
 //! *clean*       jobs without conflicts and skipped files
@@ -21,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use furl_engine::archive::program::Settings;
 use furl_engine::*;
 
 const DAY: u64 = 864_000_000_000;
@@ -494,6 +498,7 @@ struct Edits {
 struct Nature {
     format: Format,
     password: String,
+    open_after: String,
 }
 #[derive(Default)]
 struct Memory {
@@ -509,7 +514,7 @@ fn nature_of(path: &Path) -> Nature {
         return nature.clone();
     }
     let password = if stem_of(path) == "locked" { "furl" } else { "" };
-    Nature { format: format_of(path).unwrap_or(Format::Other), password: password.into() }
+    Nature { format: format_of(path).unwrap_or(Format::Other), password: password.into(), ..Default::default() }
 }
 fn name_of(format: Format, path: &Path) -> String {
     if let Some(info) = find_format(format) {
@@ -552,7 +557,7 @@ struct MockArchive {
 }
 impl MockArchive {
     fn new(path: &Path, mut entries: Vec<Entry>, format: Format, encrypted: bool) -> Self {
-        let own = format == Format::Furl;
+        let own = format.is_own();
         let format_name = name_of(format, path);
         let mut info = ArchiveInfo {
             format,
@@ -737,9 +742,13 @@ impl Archive for MockArchive {
     }
 }
 
+pub fn is_archive(path: &Path) -> bool {
+    is_archive_name(&path.to_string_lossy())
+        || (format_of(path) == Some(Format::SelfExtracting) && stem_of(path) != "program")
+}
 pub fn open(path: &Path, password: &str, _: &StopToken) -> Result<Box<dyn Archive>> {
     let stem = stem_of(path);
-    if !is_archive_name(&path.to_string_lossy()) {
+    if !is_archive(path) {
         return failed(Errc::NotAnArchive, "No known signature at the start.", path, 0);
     }
     match &stem[..] {
@@ -765,6 +774,12 @@ pub fn open(path: &Path, password: &str, _: &StopToken) -> Result<Box<dyn Archiv
     };
     apply_edits(path, &mut entries);
     Ok(Box::new(MockArchive::new(path, entries, nature.format, !nature.password.is_empty())))
+}
+
+pub fn settings_of(archive: &Path) -> Settings {
+    let made = memory().created.get(&lower(archive)).map(|nature| nature.open_after.clone());
+    let named = if says(archive, "opens") { "bin/harbour.exe" } else { "" };
+    Settings { open: made.unwrap_or(named.into()) }
 }
 
 pub fn create(
@@ -822,7 +837,8 @@ pub fn create(
     }
     stats.seconds = start.elapsed().as_secs_f64();
     stats.archive = if says(archive, "taken") { numbered_archive(archive, 2) } else { archive.into() };
-    memory().created.insert(lower(&stats.archive), Nature { format, password: options.password.clone() });
+    let nature = Nature { format, password: options.password.clone(), open_after: options.open_after.clone() };
+    memory().created.insert(lower(&stats.archive), nature);
     Ok(stats)
 }
 

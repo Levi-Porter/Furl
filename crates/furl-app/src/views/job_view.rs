@@ -161,6 +161,8 @@ pub struct JobView {
     verb: &'static str,
     archive: RefCell<PathBuf>,
     destination: PathBuf,
+    /// What "Show in folder" shows.
+    result: PathBuf,
     stripes: Vec<Stripe>,
     state: Cell<State>,
     texts: RefCell<Texts>,
@@ -194,22 +196,6 @@ pub struct JobView {
 impl JobView {
     /// What the small window has below its title bar.
     pub const SMALL: Size = size(460.0, 168.0);
-    /// What the small window grows by to show what was left out, or the details of an error.
-    pub fn wants_more(&self) -> Size {
-        const MOST: usize = 6;
-        const WIDER: f32 = 120.0;
-        if !self.small || self.running() {
-            return Size::default();
-        }
-        if let Some(details) = &*self.details.borrow() {
-            return size(0.0, details.measure(Self::SMALL.w - 40.0).h + 8.0);
-        }
-        match self.skipped.count().min(MOST) {
-            0 => Size::default(),
-            rows => size(WIDER, rows as f32 * 32.0 + 8.0 + 14.0),
-        }
-    }
-
     pub fn new(app: &Weak<App>, plan: &JobPlan, small: bool) -> Rc<Self> {
         let w = &plan.work;
         let (verb, spoken) = match w.kind {
@@ -230,6 +216,7 @@ impl JobView {
             verb,
             archive: RefCell::new(w.archive.clone()),
             destination: w.destination.clone(),
+            result: plan.result.clone().unwrap_or_else(|| w.destination.clone()),
             stripes: plan.stripes.clone(),
             state: Cell::new(State::Running),
             texts: RefCell::new(Texts {
@@ -375,8 +362,7 @@ impl JobView {
     }
     fn reveal(&self) {
         let app = self.app();
-        let place =
-            if self.kind == JobKind::Extract { self.destination.clone() } else { self.archive.borrow().clone() };
+        let place = if self.kind == JobKind::Extract { self.result.clone() } else { self.archive.borrow().clone() };
         app.host().reveal(&place);
         if self.small {
             self.leave();
@@ -411,8 +397,9 @@ impl JobView {
         self.ui().on_structure.call(); // the small window may need another size now
     }
     fn folder(&self) -> String {
-        let name = name_of(&self.destination);
-        if name.is_empty() { self.destination.display().to_string() } else { name }
+        let folder = if self.result.is_dir() { &self.result } else { &self.destination };
+        let name = name_of(folder);
+        if name.is_empty() { folder.display().to_string() } else { name }
     }
     fn fail(&self, e: &furl_engine::Error) {
         let headline = match self.kind {
@@ -432,6 +419,10 @@ impl JobView {
             // The engine has written all that it could read before it gave up on the rest.
             summary += &format!("\nWhat could be read is in {}, but something may be missing.", self.folder());
             self.add_result_button("Show in folder", "show", Self::reveal);
+        }
+        if self.app().unpacks_itself() {
+            // another folder may do
+            self.add_result_button("Back", "back", |view| view.app().show_unfurl());
         }
         self.add_result_button(back, "done", Self::leave);
         let mut t = self.texts.borrow_mut();
@@ -850,7 +841,26 @@ fn curve(c: &Canvas, points: &[Vector2], ground: f32, area: bool) -> windows::co
 }
 impl View for JobView {
     fn title(&self) -> String {
-        if self.kind == JobKind::Extract { "Furl".into() } else { name_of(&self.archive.borrow()) }
+        match self.kind {
+            JobKind::Extract if self.app.upgrade().is_some_and(|app| app.unpacks_itself()) => self.subject.clone(),
+            JobKind::Extract => "Furl".into(),
+            _ => name_of(&self.archive.borrow()),
+        }
+    }
+    /// To show what was left out, or the details of an error.
+    fn wants_more(&self) -> Size {
+        const MOST: usize = 6;
+        const WIDER: f32 = 120.0;
+        if !self.small || self.running() {
+            return Size::default();
+        }
+        if let Some(details) = &*self.details.borrow() {
+            return size(0.0, details.measure(Self::SMALL.w - 40.0).h + 8.0);
+        }
+        match self.skipped.count().min(MOST) {
+            0 => Size::default(),
+            rows => size(WIDER, rows as f32 * 32.0 + 8.0 + 14.0),
+        }
     }
     fn has_back(&self) -> bool {
         self.finished()

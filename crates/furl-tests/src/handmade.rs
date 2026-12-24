@@ -272,3 +272,22 @@ pub fn rar(files: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend(header(vec![5, 0, 0]));
     out
 }
+
+/// Something that looks like a program for Windows of this size, with some text in it. Nobody could start it.
+pub fn program(size: usize, text: &str) -> Vec<u8> {
+    let mut p = vec![0x90u8; size];
+    p[..0x200].fill(0);
+    p[..2].copy_from_slice(b"MZ");
+    p[60] = 128;
+    p[128..132].copy_from_slice(b"PE\0\0");
+    p[132..134].copy_from_slice(&number(0x8664, 2));
+    p[134..136].copy_from_slice(&number(1, 2));
+    p[148..150].copy_from_slice(&number(240, 2));
+    p[152..154].copy_from_slice(&number(0x20b, 2));
+    let section = 152 + 240;
+    p[section..section + 5].copy_from_slice(b".text");
+    p[section + 16..section + 20].copy_from_slice(&number(size as u64 - 0x200, 4));
+    p[section + 20..section + 24].copy_from_slice(&number(0x200, 4));
+    p[0x300..0x300 + text.len()].copy_from_slice(text.as_bytes());
+    p
+}

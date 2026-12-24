@@ -35,6 +35,7 @@ use furl_engine::Level;
 use furl_engine::archive::io;
 use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::memory;
+use furl_tests::handmade::program;
 use furl_tests::{Content, Kind, Rng, SmallGroups};
 
 use desk::{Desk, Expected};
@@ -130,6 +131,18 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
     (list, small)
 }
 
+/// Sometimes, as if it could unpack itself.
+fn behind_a_program(file: Vec<u8>, rng: &mut Rng) -> Vec<u8> {
+    if !rng.one_in(6) {
+        return file;
+    }
+    let mut all = program(0x400 + rng.below(70_000), "");
+    note(format!("behind a program of {} bytes", all.len()));
+    all.resize(all.len() + if rng.one_in(2) { 0 } else { rng.below(5000) }, 0);
+    all.extend_from_slice(&file);
+    all
+}
+
 fn archives(seconds: f64) {
     let mut rng = Rng::from(options().seed);
     let mut content = Content::new("archives");
@@ -156,7 +169,7 @@ fn archives(seconds: f64) {
             note("an unlikely archive");
             memory::trim();
             content.rng = Rng::from(rng.number());
-            let file = write(&mut unlikely::make(&mut content, rng), &mut honestly);
+            let file = behind_a_program(write(&mut unlikely::make(&mut content, rng), &mut honestly), rng);
             let expected = Expected { all_steps: rng.one_in(2), ..all };
             return desk.try_everything(&file, "", rng, expected);
         }
@@ -166,6 +179,7 @@ fn archives(seconds: f64) {
         memory::trim(); // so that every case is charged for what it takes itself
         let mut v = Vandal::new(b, rng);
         let file = v.work();
+        let file = behind_a_program(file, v.rng);
         let password = std::mem::take(&mut v.model.password);
         desk.try_everything(&file, &password, rng, Expected::default());
     });

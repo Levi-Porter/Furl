@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use furl_engine::archive::group::PATIENCE;
 use furl_engine::archive::io::{File, View, never_map, part_size, set_part_size};
+use furl_engine::archive::program::{MARK, PLACE, Settings, settings_of};
 use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::*;
 use furl_tests::*;
@@ -691,6 +692,118 @@ fn without_mappings() {
     let _pretend = Pretend::new();
     let options = CreateOptions { password: "secret".into(), ..Fast.options() };
     round_trip(&s, &folder, &options, "with a password and without mappings");
+}
+
+/// Archives behind a program that unpacks them. This one only looks like a program.
+#[test]
+fn self_extracting() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("program"), Content::new("program"));
+    let (folder, module) = (s.join("in"), s.join("Furl.sfx"));
+    save(folder.join("big.dat"), c.make(Kind::Repeats, (2 << 20) + 777));
+    save(folder.join("book.txt"), c.make(Kind::Text, 600_000));
+    save(folder.join("again/big.dat"), &load(folder.join("big.dat"))[1_000_000..]);
+    some_files(&folder, &mut c, 25, 100_000);
+    let all = look(&folder);
+    let program = handmade::program(70_321, MARK);
+    let archive = s.join("a.furl.exe");
+
+    // what Furl.sfx can have
+    *PLACE.lock().unwrap() = Some(module.clone());
+    fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, "no Furl.sfx");
+    for (bytes, what) in [
+        (program[..70_000].to_vec(), "a part of it"),
+        ([&program[..], b"x"].concat(), "with something behind it"),
+        (b"MZ".to_vec(), "hardly anything"),
+        (handmade::program(70_321, "Furl unpacks itself, 0.9."), "another version"),
+    ] {
+        save(&module, bytes);
+        fails(pack(&archive, &folder, &Fast.options()), Errc::Unsupported, what);
+        assert!(!archive.exists(), "{what}");
+    }
+    save(&module, &program);
+
+    let ways = WAYS.map(|way| (way, 0)).into_iter().chain([Fast, Balanced, Maximum].map(|way| (way, 1)));
+    for (way, megabytes) in ways {
+        let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+        let locked = matches!(way, Balanced | Maximum).then_some((true, "secret"));
+        for (mapped, password) in [(true, ""), (false, "")].into_iter().chain(locked) {
+            let what = format!("{way:?}, {megabytes} MB, mapped {mapped}, password {password:?}");
+            let options = CreateOptions { password: password.into(), ..way.options() };
+            never_map(!mapped);
+            let packed = pack(&archive, &folder, &options);
+            never_map(false);
+            good(packed, &what);
+            let bytes = load(&archive);
+            assert!(bytes.starts_with(&program), "{what}: the program is as it was");
+            assert!(is_archive(&archive) && settings_of(&archive) == Settings::default(), "{what}");
+            // behind it lies an archive like any other
+            let cut = s.join("cut.furl");
+            save(&cut, &bytes[program.len()..]);
+            for (file, format) in [(&archive, Format::SelfExtracting), (&cut, Format::Furl)] {
+                let a = good(open_with(file, password), &what);
+                assert_eq!((a.info().format, a.info().can_change), (format, true), "{what}");
+                good(a.check(), &what);
+                let to = s.fresh();
+                good(a.extract_all(&to), &what);
+                same(&all, &look(&to), &what);
+                remove_all(&to).unwrap();
+            }
+            if password.is_empty() {
+                let usual = s.join("usual.furl");
+                good(pack(&usual, &folder, &options), &what);
+                assert!(contents_of(&usual) == contents_of(&cut), "{what}: the same archive");
+            }
+            // it stays a program when something is added
+            let new = [input(folder.join("book.txt"), "new.txt")].to_vec();
+            let request = UpdateRequest { add: new, remove: vec!["docs".into()], ..Default::default() };
+            good(change(&archive, &request, &options), &what);
+            assert!(load(&archive).starts_with(&program), "{what}: still a program");
+            let a = good(open_with(&archive, password), &what);
+            good(a.check(), &what);
+            let names: Vec<&str> = a.entries().iter().map(|e| &e.path[..]).collect();
+            assert!(names.contains(&"new.txt") && !names.iter().any(|n| n.starts_with("docs")), "{what}: {names:?}");
+        }
+    }
+
+    // what is opened afterwards has to be there; the settings stay when something is added
+    let opens = |open: &str| CreateOptions { open_after: open.into(), ..Fast.options() };
+    fails(pack(&archive, &folder, &opens("nothing.txt")), Errc::InvalidArgument, "not there");
+    fails(pack(&archive, &folder, &opens("again")), Errc::InvalidArgument, "a folder");
+    good(pack(&archive, &folder, &opens("BOOK.TXT")), "opens a book");
+    let request = UpdateRequest { remove: vec!["again".into()], ..Default::default() };
+    good(change(&archive, &request, &Fast.options()), "without some");
+    assert_eq!(settings_of(&archive).open, "book.txt");
+    // the end of its name decides, unless somebody has chosen a kind
+    good(pack(s.join("b.furl"), &folder, &Fast.options()), "a plain one");
+    assert!(load(s.join("b.furl")).starts_with(b"FURL"));
+    good(pack(s.join("Typed.Exe"), &folder, &Fast.options()), "a whole name that somebody has typed");
+    assert!(load(s.join("Typed.Exe")).starts_with(&program) && is_archive(&s.join("Typed.Exe")));
+    let options = CreateOptions { keep_existing: true, ..Fast.options() };
+    assert_eq!(good(pack(&archive, &folder, &options), "another").archive, s.join("a (2).furl.exe"));
+
+    // what lies behind it does not matter: whoever signs the whole file puts something there
+    good(pack(&archive, &folder, &Balanced.options()), "a new one");
+    let bytes = load(&archive);
+    let signed = s.join("signed.furl.exe");
+    save(&signed, [&bytes[..], &[0x30; 5000]].concat());
+    good(open_with(&signed, "").and_then(|a| a.check()), "with something behind it");
+    good(change(&signed, &request, &Fast.options()), "changed");
+    good(open_with(&signed, "").and_then(|a| a.check()), "after that");
+    // damage anywhere in the archive is found, and a file that is cut off as well
+    for i in 0..or_long(30, 300) {
+        let mut bad = bytes.clone();
+        let at = program.len() + c.rng.below(bad.len() - program.len());
+        if i % 3 == 0 {
+            bad.truncate(at)
+        } else {
+            bad[at] ^= 1 + c.rng.below(255) as u8
+        }
+        save(s.join("bad.furl.exe"), bad);
+        let sound = open_with(s.join("bad.furl.exe"), "").and_then(|a| a.check());
+        assert!(sound.is_err() || (program.len()..program.len() + 30).contains(&at), "damage at {at} is not found");
+    }
+    *PLACE.lock().unwrap() = None;
 }
 
 /// More than one group, and files that continue in the next one.

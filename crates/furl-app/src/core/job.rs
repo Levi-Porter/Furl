@@ -36,6 +36,8 @@ pub struct Work {
     pub which: Vec<u32>,
     pub destination: PathBuf,
     pub strip_prefix: String,
+    /// Extract: files that are there already, without asking.
+    pub replace: bool,
     /// The archive file must be closed before it can be replaced.
     pub wait_for: Weak<ArchiveModel>,
 }
@@ -46,6 +48,8 @@ pub struct JobPlan {
     pub subject: String,
     /// The roll to show.
     pub stripes: Vec<Stripe>,
+    /// Extract: what there is to see afterwards, if not the folder.
+    pub result: Option<PathBuf>,
     /// A small errand (open one file, change the archive): shown only if it takes a while, and when it is done the app goes
     /// on by itself instead of presenting a result.
     pub quiet: bool,
@@ -201,6 +205,9 @@ impl Runner {
         }
     }
     fn ask(&self, c: &ConflictInfo) -> Conflict {
+        if self.work.replace {
+            return Conflict::Replace;
+        }
         let mut state = self.shared.lock();
         if let Some(always) = state.always {
             return always;

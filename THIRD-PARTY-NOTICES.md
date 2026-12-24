@@ -1,7 +1,8 @@
 # Third-party notices
 
 Furl itself is released under the MIT License (`LICENSE`; beside the programs it is called `License.txt`). This lists what others have
-contributed to `FurlApp.exe` and `furl.exe`, and to what comes with them.
+contributed to `FurlApp.exe`, `furl.exe` and `Furl.sfx`, and to what comes with them. `Furl.sfx` is a part of every self-extracting archive that Furl
+makes; it is built from the same parts as `FurlApp.exe`.
 
 ## 7-Zip
 

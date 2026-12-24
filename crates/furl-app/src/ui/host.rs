@@ -81,6 +81,10 @@ pub trait Host {
     fn pick_folders(&self) -> Vec<PathBuf> {
         Vec::new()
     }
+    /// Any single one, `start`: where to look first.
+    fn pick_file(&self, _title: &str, _start: &Path) -> Option<PathBuf> {
+        None
+    }
     fn pick_folder(&self, _title: &str, _start: &Path) -> Option<PathBuf> {
         None
     }

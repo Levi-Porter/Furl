@@ -2,6 +2,16 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.4.0
+
+- New: self-extracting archives. Choose `.furl.exe` as the kind of a new archive, and it unpacks itself on any PC with Windows 10 or 11, for people who do not
+  have Furl. You can suggest a file that is opened afterwards, a setup.exe for example. It takes 1.6 MB more. Windows usually hides ".exe", so such an
+  archive is seen as "name.furl" with Furl's icon.
+- They can be protected with a password, opened with Furl and changed like any other archive. For the command line there are `-sfx` and `--open`, and the
+  archives themselves understand `-s`, `-y`, `-o` and `-p`.
+- Self-extracting archives of 7-Zip and WinRAR also open when their file names are encrypted, and when you drop them on the window.
+- Adding files to a self-extracting archive of 7-Zip no longer turns it into something that cannot be started. Furl leaves those as they are now.
+
 ## 1.3.1
 
 - The right-click menu has one entry now, "Furl", with all commands in its submenu. Up to now there were as many as five on an archive.

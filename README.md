@@ -69,6 +69,10 @@ and screen reader support.
 name and kind first. Archives of all kinds also have "Unfurl here" and "Unfurl to...". A job from there has a small window, which closes by itself a second after all
 went well. Windows 11 shows the entry under "Show more options".
 
+**Self-extracting archives.** Choose `.furl.exe` for a new one: it unpacks itself on any PC with Windows 10 or 11, for people who do not have Furl. They
+choose where it goes in a small window, and you can suggest a file that is opened afterwards, a `setup.exe` for example. Windows usually hides `.exe`, so
+they see "photos.furl" with Furl's icon. Furl opens and changes them like any other archive, and opens those of 7-Zip and WinRAR.
+
 **Installing.** Furl goes into Program Files. The installer has a tick for the right-click menu, for opening `.furl` files with Furl, for offering
 Furl under "Open with" for ZIP, 7z, RAR and other archives, and for the `furl` command in the command line (PATH). Untick what you do not want;
 the first three are switches in Settings as well. Versions 1.0 and 1.1 were installed for one user, in AppData: such a copy moves over by
@@ -82,6 +86,7 @@ is installed whose signature, size and checksum are not right. Then Windows asks
 
 ```
 furl a photos.furl D:\Photos          create an archive, or add to it
+furl a photos.furl.exe D:\Photos      the same as a program that unpacks itself
 furl x photos.furl -o D:\Restored     extract
 furl l photos.furl                    list
 furl t photos.furl                    test every checksum
@@ -90,6 +95,7 @@ furl i photos.furl                    details
 ```
 
 `-1`, `-2` (default) and `-3` choose between fast, balanced and maximum, `-p` sets a password, `furl` alone lists the rest.
+A self-extracting archive can be told what to do as well: `photos.furl.exe -s -o D:\Restored` works without a window, `-y` without questions, `-?` lists all.
 The exit code is 0 if all went well, 1 if something failed or files had to be left out, 2 if the command makes no sense, and 130 after Ctrl+C.
 
 ## Other formats
@@ -98,7 +104,8 @@ The name of a new archive decides on its format; the app has a list to choose fr
 
 | | open, extract, test | create, add, delete | passwords |
 |---|---|---|---|
-| Furl | yes | yes | yes, the names are encrypted as well |
+| Furl, also self-extracting (`.furl.exe`) | yes | yes | yes, the names are encrypted as well |
+| self-extracting archives of 7-Zip and WinRAR | yes | | open |
 | ZIP | yes | yes | yes (AES-256; older ones can be opened) |
 | 7z | yes | yes | yes, the names are encrypted as well |
 | TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST | yes | yes | |
@@ -108,7 +115,8 @@ The name of a new archive decides on its format; the app has a list to choose fr
 All of them are packed with all cores, which makes TAR.GZ, TAR.BZ2 and large ZIP files several times faster than with the usual
 tools. ZIP and GZIP are read by Furl itself. For the rest it uses the library behind the `tar` command that is a part of Windows, and
 [7-Zip's](https://www.7-zip.org) `7z.dll`, which comes with Furl. Without that file next to the program most archives still
-open, but not encrypted 7z and RAR, archives in several RAR parts, and the rarer kinds.
+open, but not encrypted 7z and RAR, archives in several RAR parts, and the rarer kinds. Self-extracting archives need `Furl.sfx`, which has to lie
+there as well.
 
 RAR archives can only be made by WinRAR; its licence does not allow anyone else to do that. TAR, ISO, CPIO and AR archives have no
 checksums for the contents of files, so nobody can tell if those are damaged. Furl says so when it tests them.
@@ -136,7 +144,9 @@ quarter of the free memory in addition, 4 GB at most; with less it only takes lo
 
 ## Limits
 
-- One archive is one file; Furl opens archives in several parts but does not make them, nor self-extracting ones.
+- One archive is one file; Furl opens archives in several parts but does not make them.
+- What makes an archive self-extracting takes 1.6 MB. It needs the same processor as Furl does. Windows warns about programs from the internet that nobody
+  has signed; whoever has a certificate can sign them like any other program.
 - Links in archives of other kinds are not extracted; the list of files that were left out says so. Changing a TAR or ZIP archive
   keeps them, and everything else that Windows does not know, like owners and modes, as it was. 7z archives with links in them
   can only be read.
@@ -150,7 +160,7 @@ Needs [Rust](https://rustup.rs) (rustup takes the version from `rust-toolchain.t
 the linker, the C runtime and the resource compiler) and PowerShell 7. The installer also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```
-.\build.ps1 -ProgramsOnly       target\release\FurlApp.exe and furl.exe
+.\build.ps1 -ProgramsOnly       target\release\FurlApp.exe, furl.exe and Furl.sfx
 .\build.ps1                     also what people get, in dist\: a folder, the same as a ZIP file, and the installer
 cargo test --profile quick      the tests, a few minutes
 ```

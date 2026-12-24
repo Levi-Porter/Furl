@@ -410,6 +410,7 @@ struct Labels {
     name: Rect,
     folder: Rect,
     level: Rect,
+    open: Rect,
 }
 pub struct CreateForm {
     me: Weak<CreateForm>,
@@ -422,6 +423,9 @@ pub struct CreateForm {
     folder: Rc<TextField>,
     browse: Rc<Button>,
     levels: Rc<LevelCards>,
+    /// What an archive that unpacks itself opens then. Only there for one.
+    open: Rc<TextField>,
+    find: Rc<Button>,
     protect: Rc<Switch>,
     password: Rc<TextField>,
     repeated: Rc<TextField>,
@@ -430,10 +434,15 @@ pub struct CreateForm {
 }
 /// "Furl, ZIP and 7z"
 fn formats_with_passwords() -> String {
-    let names: Vec<&str> = CREATABLE_FORMATS.iter().filter(|f| f.passwords).map(|f| f.name).collect();
+    let names: Vec<&str> = CREATABLE_FORMATS
+        .iter()
+        .filter(|f| f.passwords && f.format != Format::SelfExtracting)
+        .map(|f| f.name)
+        .collect();
     let (last, first) = names.split_last().unwrap();
     format!("{} and {last}", first.join(", "))
 }
+const NOT_INSIDE: &str = "Only a file that goes into the archive can be opened afterwards.";
 impl CreateForm {
     fn new(app: &Weak<App>, draft: &SharedDraft) -> Rc<Self> {
         let form = Rc::new_cyclic(|me: &Weak<Self>| Self {
@@ -446,6 +455,8 @@ impl CreateForm {
             folder: TextField::new("Save in", "Next to the files"),
             browse: Button::plain("Browse"),
             levels: LevelCards::new(),
+            open: TextField::new("Open afterwards", "Nothing"),
+            find: Button::plain("Browse"),
             protect: Switch::new("Protect with a password", ""),
             password: TextField::new("Password", "Password"),
             repeated: TextField::new("Repeat password", "Repeat password"),
@@ -495,6 +506,15 @@ impl CreateForm {
         self.levels.on_change.set_with(when_told(me, |form: &Self, &level: &Level| {
             form.draft.borrow_mut().level = level;
         }));
+        self.add(self.open.clone()).set_tag("open-after");
+        self.open.set_tooltip("Opened when somebody has unpacked it, a setup.exe for example");
+        self.open.on_change.set_with(when_told(me, |form: &Self, text: &str| {
+            form.draft.borrow_mut().open_after = text.into();
+            form.open.set_error(false);
+        }));
+        self.add(self.find.clone()).set_tag("find");
+        self.find.set_label("Browse for the file to open afterwards");
+        self.find.on_click(when(me, Self::find_opened));
         self.add(self.protect.clone()).set_tag("protect");
         self.protect.on_change.set_with(when_told(me, |form: &Self, &on: &bool| {
             form.draft.borrow_mut().protect = on;
@@ -518,6 +538,22 @@ impl CreateForm {
         }));
         self.add(self.strength.clone()).set_tag("strength");
     }
+    fn find_opened(&self) {
+        let Some(app) = self.app.upgrade() else { return };
+        let first = self.draft.borrow().items.first().map(|item| (item.path.clone(), item.folder));
+        let Some((path, folder)) = first else { return self.ui().toast("Add the files first.", Icon::Warning) };
+        let start = if folder { &path } else { path.parent().unwrap_or(&path) };
+        let Some(picked) = app.host().pick_file("Open afterwards", start) else { return };
+        let inside = self.draft.borrow().path_inside(&picked);
+        match inside {
+            Some(inside) => {
+                self.open.set_text(&inside);
+                self.open.set_error(false);
+                self.draft.borrow_mut().open_after = inside;
+            }
+            None => self.ui().toast(NOT_INSIDE, Icon::Warning),
+        }
+    }
     /// From the draft.
     fn load(&self) {
         let d = self.draft.borrow().clone();
@@ -526,6 +562,7 @@ impl CreateForm {
         self.levels.select(d.level);
         self.password.set_text(&d.password);
         self.repeated.set_text(&d.repeated);
+        self.open.set_text(&d.open_after);
         self.format_changed(false);
     }
     fn open_formats(&self) {
@@ -540,7 +577,7 @@ impl CreateForm {
         let under = rect(button.x, field.y, field.right() - button.x, field.h);
         open_menu_under(&self.ui(), under, entries.collect(), start);
     }
-    fn choose(&self, format: Format) {
+    pub fn choose(&self, format: Format) {
         self.draft.borrow_mut().choose(format);
         if let Some(app) = self.app.upgrade() {
             app.settings.borrow_mut().format = format;
@@ -612,6 +649,9 @@ impl CreateForm {
         if !d.folder.as_os_str().is_empty() && !d.folder.is_absolute() {
             return point_at(&self.folder, "That is not a folder on this PC.");
         }
+        if d.unpacks_itself() && !d.open_after.trim().is_empty() && d.file_of(&d.open_after).is_none() {
+            return point_at(&self.open, NOT_INSIDE);
+        }
         if d.encrypted() && d.password.is_empty() {
             return point_at(&self.password, "Type a password, or turn protection off.");
         }
@@ -629,6 +669,9 @@ impl Widget for CreateForm {
     fn measure(&self, max_width: f32) -> Size {
         let fixed = 2.0 * (LABEL + 32.0 + 14.0) + LABEL + 2.0 + 10.0;
         let mut h = fixed + self.levels.measure(max_width).h + self.protect.measure(max_width).h;
+        if self.draft.borrow().unpacks_itself() {
+            h += LABEL + 32.0 + 10.0;
+        }
         if self.draft.borrow().encrypted() {
             h += 6.0 + 32.0 + 8.0 + 32.0 + 10.0 + self.strength.measure(max_width).h;
         }
@@ -648,6 +691,15 @@ impl Widget for CreateForm {
         self.folder.place(row);
         labels.level = r.cut_top(LABEL, 2.0);
         self.levels.place(r.cut_top(self.levels.measure(r.w).h, 10.0));
+        let opens = self.draft.borrow().unpacks_itself();
+        self.open.show(opens);
+        self.find.show(opens);
+        if opens {
+            labels.open = r.cut_top(LABEL, 0.0);
+            let mut row = r.cut_top(32.0, 10.0);
+            self.find.place(row.cut_right(self.find.measure(0.0).w, 8.0));
+            self.open.place(row);
+        }
         self.protect.place(r.cut_top(self.protect.measure(r.w).h, 6.0));
         self.labels.set(labels);
         let on = self.draft.borrow().encrypted();
@@ -665,6 +717,9 @@ impl Widget for CreateForm {
         c.text_top(labels.name, "Name", Type::Row, c[Tok::Text2]);
         c.text_top(labels.folder, "Save in", Type::Row, c[Tok::Text2]);
         c.text_top(labels.level, "Level", Type::Row, c[Tok::Text2]);
+        if labels.open.h > 0.0 {
+            c.text_top(labels.open, "Open afterwards", Type::Row, c[Tok::Text2]);
+        }
         if !self.levels.enabled() {
             c.text_top(labels.level, "TAR does not compress", Type::Caption.end(), c[Tok::Text2]);
         }

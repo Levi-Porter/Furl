@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -12,10 +13,10 @@ use std::time::Duration;
 use furl_engine::archive::io::{set_web_mark, web_mark};
 use furl_engine::*;
 
-use super::archive_model::{ArchiveModel, NodeId, simplify};
+use super::archive_model::{ArchiveModel, NodeId, ROOT, simplify};
 use super::draft::{Draft, DraftItem, free_name};
 use super::job::{Job, JobKind, JobPlan, Listener, Work};
-use super::names::compare_names;
+use super::names::{bare_name, compare_names};
 use super::scan::name_of;
 use super::settings::{Recent, Settings, ThemeChoice};
 use super::worker::LatestWorker;
@@ -42,8 +43,10 @@ use crate::views::job_view::JobView;
 use crate::views::opening_view::OpeningView;
 use crate::views::settings_sheet::settings_sheet;
 use crate::views::title_bar::TitleBar;
+use crate::views::unfurl_view::{UnfurlView, suggested_folder};
 use crate::views::update_sheet::UpdateSheet;
 use crate::views::{DragFiles, View};
+use crate::{EXTRACTOR, engine};
 
 // seconds
 /// Opening faster than this never shows an empty archive view.
@@ -88,6 +91,18 @@ enum Then {
     ExtractAsk,
     ExtractHere,
     Test,
+    /// Of a program that has it behind itself.
+    Unfurl,
+}
+/// What a self-extracting archive has been told on its command line.
+#[derive(Clone, Default, Debug)]
+pub struct Wishes {
+    pub folder: Option<PathBuf>,
+    pub password: String,
+    /// Without any question.
+    pub at_once: bool,
+    /// What would be opened afterwards is not to be.
+    pub leave_closed: bool,
 }
 
 /// The job that is running.
@@ -151,6 +166,14 @@ pub struct App {
     pub one_task: Cell<bool>,
     /// In a window that has only room for that.
     small: Cell<bool>,
+    /// The program is an archive that unpacks itself, and this window is there for nothing else.
+    wishes: RefCell<Option<Wishes>>,
+    /// What the small window has grown by; it does not shrink again under the pointer.
+    grown: Cell<f32>,
+    /// The last job of this window did all that it was to do.
+    went_well: Cell<bool>,
+    /// To be opened when all is unpacked, with its size and time.
+    open_after: RefCell<Option<(PathBuf, u64, u64)>>,
 
     opener: LatestWorker,
     load_timer: u32,
@@ -205,6 +228,10 @@ impl App {
             session: RefCell::default(),
             one_task: Cell::default(),
             small: Cell::default(),
+            wishes: RefCell::default(),
+            grown: Cell::default(),
+            went_well: Cell::default(),
+            open_after: RefCell::default(),
             opener: LatestWorker::default(),
             load_timer: next_id(),
             job_timer: next_id(),
@@ -252,7 +279,7 @@ impl App {
 
     /// Soon, and in another thread: a busy disk can take its time.
     pub fn save_settings(&self) {
-        if let Some(file) = self.settings_file.clone() {
+        if let Some(file) = self.settings_file.clone().filter(|_| !EXTRACTOR) {
             let (settings, order) = (self.settings.borrow().clone(), self.next_order());
             let write = move || write_settings(&settings, &file, order);
             _ = std::thread::Builder::new().name("furl settings".into()).spawn(write);
@@ -260,7 +287,7 @@ impl App {
     }
     /// Now, before the program ends.
     pub fn flush_settings(&self) {
-        if let Some(file) = &self.settings_file {
+        if let Some(file) = self.settings_file.as_ref().filter(|_| !EXTRACTOR) {
             write_settings(&self.settings.borrow(), file, self.next_order());
         }
     }
@@ -317,6 +344,9 @@ impl App {
         drop(old);
     }
     pub fn show_home(&self) {
+        if EXTRACTOR {
+            return self.host().close_window();
+        }
         self.opener.cancel();
         self.ui.cancel_timers(self.load_timer);
         self.session.take();
@@ -329,6 +359,9 @@ impl App {
         self.draft.borrow_mut().get_or_insert_with(new).clone()
     }
     pub fn show_create(&self, add: Vec<PathBuf>) {
+        if EXTRACTOR {
+            return;
+        }
         if self.view_as::<CreateView>().is_none() {
             let Some(me) = self.me.upgrade() else { return };
             self.put_view(CreateView::new(&me));
@@ -337,6 +370,9 @@ impl App {
     }
     /// More files from the same Explorer selection. False if it is too late for them.
     pub fn add_paths_late(&self, paths: Vec<PathBuf>) -> bool {
+        if EXTRACTOR {
+            return false;
+        }
         if let Some(create) = self.view_as::<CreateView>() {
             create.add_paths(paths);
         } else if !self.gathered.borrow().is_empty() {
@@ -347,6 +383,9 @@ impl App {
         true
     }
     pub fn show_archive(&self) {
+        if EXTRACTOR {
+            return;
+        }
         let session = self.session.borrow().clone();
         if let Some(session) = session {
             self.put_view(ArchiveView::new(&self.me, &session));
@@ -366,6 +405,9 @@ impl App {
         }
     }
     pub fn show_settings(&self) {
+        if EXTRACTOR {
+            return;
+        }
         if let Some(me) = self.me.upgrade().filter(|_| !self.ui.modal()) {
             self.ui.open(settings_sheet(&me));
         }
@@ -388,7 +430,7 @@ impl App {
             return true;
         }
         let ctrl = e.mods == Mods::CTRL;
-        let usable = !self.small.get();
+        let usable = !self.small.get() && !EXTRACTOR;
         match e.vk {
             key::ESCAPE if !e.mods.ctrl && !e.mods.alt => view.back(),
             key::COMMA if ctrl && usable => self.show_settings(),
@@ -420,7 +462,7 @@ impl App {
         type Opened = std::result::Result<Arc<ArchiveModel>, Error>;
         let (file, secret) = (path.to_path_buf(), password.to_string());
         let work = move |stop: &StopToken| -> Option<Opened> {
-            match crate::engine::open(&file, &secret, stop) {
+            match engine::open(&file, &secret, stop) {
                 Ok(archive) => ArchiveModel::build(archive, stop).map(Ok),
                 Err(e) => Some(Err(e)),
             }
@@ -464,7 +506,9 @@ impl App {
     }
     fn loaded(&self, path: &Path, password: &str, model: Arc<ArchiveModel>, then: Then, toast: &str) {
         self.ui.cancel_timers(self.load_timer);
-        self.remember(path, &model);
+        if then != Then::Unfurl && !EXTRACTOR {
+            self.remember(path, &model);
+        }
         if !self.is_open(path) {
             *self.session.borrow_mut() = Some(Session::new(path));
         }
@@ -477,10 +521,14 @@ impl App {
                 return self.extract_into(Vec::new(), String::new(), here, name_of(path));
             }
             Then::Test => return self.test_archive(),
+            Then::Unfurl => return self.show_unfurl(),
             Then::ExtractAsk if self.small.get() => {
                 return self.extract_to(Vec::new(), String::new(), name_of(path));
             }
             _ => {}
+        }
+        if EXTRACTOR {
+            return;
         }
         match self.view_as::<ArchiveView>().filter(|v| v.shows(&session)) {
             Some(view) => {
@@ -525,7 +573,7 @@ impl App {
             give_up();
         }
         let dialog = error_dialog(e, &format!("{name} could not be opened"));
-        if e.code == Errc::NotFound && self.settings.borrow().recent.iter().any(|r| r.path == path) {
+        if !EXTRACTOR && e.code == Errc::NotFound && self.settings.borrow().recent.iter().any(|r| r.path == path) {
             let path = path.to_path_buf();
             dialog.add_button(
                 "Remove from list",
@@ -610,7 +658,7 @@ impl App {
             }),
             done: self.told(|app, result| app.job_done(result)),
         };
-        let JobPlan { work, subject, stripes, quiet, failure, then } = plan;
+        let JobPlan { work, subject, stripes, quiet, failure, then, .. } = plan;
         let kind = work.kind;
         #[cfg(feature = "dev")]
         {
@@ -670,6 +718,7 @@ impl App {
         }
         host.taskbar(TaskbarState::None, 0.0);
 
+        self.went_well.set(result.as_ref().is_ok_and(|s| s.skipped.is_empty()));
         let cancelled = matches!(&result, Err(e) if e.code == Errc::Cancelled);
         if quiet {
             if shown.is_some() {
@@ -686,6 +735,9 @@ impl App {
             return;
         }
         if cancelled {
+            if self.wishes.borrow().as_ref().is_some_and(|w| !w.at_once) {
+                return self.show_unfurl();
+            }
             if self.small.get() {
                 return host.close_window();
             }
@@ -709,6 +761,7 @@ impl App {
                 });
                 self.save_settings();
             }
+            Ok(stats) if stats.skipped.is_empty() && self.open_unpacked() => return host.close_window(),
             Ok(_) => {}
             Err(_) => host.taskbar(TaskbarState::Error, 1.0),
         }
@@ -732,6 +785,75 @@ impl App {
             None if self.one_task.get() => self.host().close_window(),
             None => {}
         }
+    }
+    /// The program is an archive that unpacks itself, `path`.
+    pub fn unpack_itself(&self, path: &Path, wishes: Wishes) {
+        self.be_small();
+        // Whoever has got it from somebody wants to know where things are, so the window stays.
+        self.settings.borrow_mut().close_after = if wishes.at_once { Some(0) } else { None };
+        let password = wishes.password.clone();
+        *self.wishes.borrow_mut() = Some(wishes);
+        self.load(path, &password, Then::Unfurl, "");
+    }
+    pub fn went_well(&self) -> bool {
+        self.went_well.get()
+    }
+    pub fn unpacks_itself(&self) -> bool {
+        self.wishes.borrow().is_some()
+    }
+    /// Asks where to. Or does not.
+    pub fn show_unfurl(&self) {
+        let (Some((archive, model)), Some(me)) = (self.open_model(), self.me.upgrade()) else { return };
+        let Some(wishes) = self.wishes.borrow().clone() else { return };
+        let folder = wishes.folder.unwrap_or_else(|| suggested_folder(&archive, &model));
+        let opens = self.opened_afterwards(&archive, &model).map_or(String::new(), |e| e.path.clone());
+        let view = UnfurlView::new(&me, &archive, model, &folder, &opens, !wishes.leave_closed);
+        self.put_view(view.clone());
+        self.ui.on_structure.call(); // the window may need another size
+        if wishes.at_once {
+            view.start();
+        }
+    }
+    /// The file that whoever made it wants to have opened, if it is there.
+    fn opened_afterwards(&self, archive: &Path, model: &ArchiveModel) -> Option<Entry> {
+        let path = engine::settings_of(archive).open.to_lowercase();
+        let entries = model.archive()?.entries().iter();
+        entries.filter(|e| !e.is_folder()).find(|e| !path.is_empty() && e.path.to_lowercase() == path).cloned()
+    }
+    pub fn unfurl_to(&self, folder: &Path, open: bool) {
+        let Some((archive, model)) = self.open_model() else { return };
+        if let Some(wishes) = &mut *self.wishes.borrow_mut() {
+            // for when somebody comes back to the page
+            (wishes.folder, wishes.leave_closed) = (Some(folder.into()), !open);
+        }
+        let on_disk = |path: &str| path.split('/').fold(folder.to_path_buf(), |at, name| at.join(name));
+        let entry = self.opened_afterwards(&archive, &model).filter(|_| open);
+        *self.open_after.borrow_mut() = entry.map(|e| (on_disk(&e.path), e.size, e.modified));
+        let result = match model.children(ROOT) {
+            &[one] => on_disk(model.name(one)),
+            _ => folder.to_path_buf(),
+        };
+        self.start(JobPlan {
+            stripes: model.stripes().to_vec(),
+            subject: bare_name(&name_of(&archive)).into(),
+            result: Some(result),
+            work: Work {
+                kind: JobKind::Extract,
+                archive,
+                source: Some(model),
+                destination: folder.into(),
+                replace: self.wishes.borrow().as_ref().is_some_and(|w| w.at_once),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.ui.on_structure.call();
+    }
+    /// Only what has just been unpacked: something else may have been there under that name, and have been kept.
+    fn open_unpacked(&self) -> bool {
+        let Some((file, size, modified)) = self.open_after.take() else { return false };
+        let is_it = std::fs::metadata(&file).is_ok_and(|m| m.len() == size && m.last_write_time() == modified);
+        is_it && self.host().open_file(&file)
     }
     pub fn extract_into(&self, which: Vec<u32>, strip_prefix: String, destination: PathBuf, what: String) {
         let Some((archive, model)) = self.open_model() else { return };
@@ -798,6 +920,7 @@ impl App {
             quiet: true,
             failure: "The archive was not changed".into(),
             then: Some(Box::new(then)),
+            ..Default::default()
         });
     }
     /// Into the folder on screen, or the one given.
@@ -900,6 +1023,7 @@ impl App {
                 source: Some(model.clone()),
                 ..Default::default()
             },
+            ..Default::default()
         });
     }
     pub fn drag_out(&self, nodes: Vec<NodeId>) {
@@ -942,6 +1066,7 @@ impl App {
                     options: app.with_threads(),
                     ..Default::default()
                 },
+                ..Default::default()
             });
             app.host().run_until(&|| done.get().is_some());
             done.get().unwrap_or(false).then_some(folder)
@@ -1103,6 +1228,9 @@ impl App {
         self.updates_changed();
     }
     pub fn show_update(&self) {
+        if EXTRACTOR {
+            return;
+        }
         let (Some(updates), Some(me)) = (self.updates(), self.me.upgrade()) else { return };
         if self.ui.find("update-sheet").is_none() {
             self.update_trouble.borrow_mut().clear(); // the other window may be done by now
@@ -1181,7 +1309,11 @@ impl App {
     }
     /// How large the small window has to be for what is in it, title bar included.
     pub fn small_size(&self) -> Size {
-        let more = self.view_as::<JobView>().map_or(Size::default(), |v| v.wants_more());
+        let mut more = self.view().map_or(Size::default(), |v| v.wants_more());
+        if self.unpacks_itself() {
+            self.grown.set(self.grown.get().max(more.h));
+            more.h = self.grown.get();
+        }
         let base = size(JobView::SMALL.w + more.w, JobView::SMALL.h + TitleBar::HEIGHT + more.h);
         let top = self.ui.top().map(|o| o as Rc<dyn Widget>);
         let dialog = top.as_ref().and_then(|w| w.as_a::<Dialog>());

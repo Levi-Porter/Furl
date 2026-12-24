@@ -13,13 +13,14 @@ The flags of all builds stand in `.cargo/config.toml` (static C runtime, AVX2). 
 Visual Studio.
 
 ```
-.\build.ps1 -ProgramsOnly        target\release\FurlApp.exe and furl.exe; takes minutes, because all code is optimised as one
+.\build.ps1 -ProgramsOnly        target\release\FurlApp.exe, furl.exe and Furl.sfx; takes minutes, because all code is optimised as one
 .\build.ps1                      what people get, in dist\: folder, ZIP file and installer (Inno Setup 6)
 .\release.ps1 [-Publish]         the whole release, see below
 cargo build --profile quick -p furl-cli       nearly the same in target\quick, without that wait
 cargo test --profile quick       all tests, a few minutes; in the dev profile the codecs are too slow for them
 cargo test --profile quick -p furl-tests --test formats rar        a single one
-cargo clippy --workspace --all-targets        and again with --features furl-app/mock,furl-tests/fuzz; then cargo fmt --all
+cargo clippy --workspace --all-targets        and again with --features furl-app/mock,furl-tests/fuzz, and with -p furl-app --features
+                                 extractor; then cargo fmt --all
 cargo fuzz [--quick] [--seconds N] [--seed N] [--only attacks|codecs|archives|formats]
                                  hostile archives with valid checksums, and a system that fails: memory, system calls, single
                                  pages of mapped files; a failure prints the command that repeats it
@@ -93,6 +94,12 @@ through the libarchive of Windows (`library.rs`, loaded when needed; GZIP is unp
 (`seven_zip.rs`), the one beside the program or that of an installed 7-Zip, which comes first for 7z and RAR. `write.rs` creates and
 changes them. `ParallelPacker` (`pack.rs`) lets the library's single-threaded coders work on parts side by side and joins the results.
 
+**Self-extracting archives** are a program with an archive behind it (`archive/program.rs`); `Container::start` says where that begins, and all
+positions in the index count from there. The program is `Furl.sfx`, which lies beside Furl's own: furl-app built with the feature `extractor` and the
+profile `small`. There `EXTRACTOR` is true, a constant, and cuts off every way to the rest of the app where it branches, so that the compiler leaves it out;
+`extractor.rs` starts it, `views/unfurl_view.rs` is its page. The app has that page as well (`App::unpack_itself`), for tests and pictures. The test in
+`crates/furl-cli/tests/cli.rs` needs `Furl.sfx` beside `target\quick\furl.exe` and says so when it is not there.
+
 **Live bytes.** Long repeats are taken out of a group first. Everything behind that (extents, pieces, blocks) counts in *live*
 bytes, the ones that are left; `LiveMap` (`index.rs`) translates to raw positions.
 
@@ -104,6 +111,9 @@ sides (`Io`, in `exe` `Port`), or at least their models, so that they cannot dri
 pictures. All of this lives in one thread; calls of the engine have threads of their own (`core/job.rs`, `worker.rs`) and report to it.
 `shell/` is what concerns Windows: Explorer, drag and drop, screen readers, moving away from an old copy. `dev/mock_engine.rs`
 replaces the engine with the feature `mock`. A mistake inside leaves a line in `%LOCALAPPDATA%\Furl\crash.log`.
+
+**Benchmarks.** The README always shows current ones. Whoever changes size, speed or memory measures again with `bench/compare.py` and brings `README.md` and
+`docs/BENCHMARKS.md` up to date in the same change, with the version that was measured.
 
 **Releases and updates** (`crates/furl-app/src/update`, `installer/Furl.iss`, `release.ps1`). The version stands in `Cargo.toml` alone; what
 is new in it stands in `CHANGELOG.md`, which the app shows. `release.ps1` builds the commit that is checked out in a folder of its own on
@@ -158,6 +168,10 @@ works for everybody who uses the PC. All it wants to have done in Explorer or to
 - The programs' manifest (`crates/furl.manifest`) must not switch the character set of the process to UTF-8. What old ZIP files are written in,
   and passwords for them, is ANSI and OEM (`old_code_pages()`), for 7-Zip's and Windows' libraries as well. Tests have no manifest, so
   what depends on one belongs in `crates/furl-cli/tests/cli.rs`, which runs the real program.
+- What a self-extracting archive does on somebody's PC is decided by whoever starts it, never by the archive: it can suggest to open a file, and that is all.
+  `Furl.sfx` is started among downloads, so it must not take libraries from its own folder (`resources.rs` and the first line of `main()`). A new
+  dependency on a library of Windows other than kernel32, user32 and the like goes into the list there. Anything new in the app that the extractor can
+  reach makes every such archive larger: look at the size of `Furl.sfx` (1.6 MB).
 - Programs for others come from `build.ps1`. It builds `-p furl-app -p furl-cli` and nothing else: cargo joins the features of all it builds at a
   time, and the engine's `testing`, with which memory can be refused, is for the fuzzer alone. It also takes the paths of this PC, with the
   name of its user, out of them.

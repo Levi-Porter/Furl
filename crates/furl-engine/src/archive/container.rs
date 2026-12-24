@@ -9,12 +9,15 @@
 //!  56  checksum of the 56 bytes before
 //!  64  payload of the groups, then the index: size of its first half (4 bytes), then both halves, each packed
 //! ```
+//!
+//! All positions count from the signature: an archive that unpacks itself lies behind a program, see `program.rs`.
 use std::path::Path;
 
 use super::crypto::Cipher;
 use super::decode::{unpack_parts, unpack_small};
 use super::index::{FIRST_VERSION, Group, Index, WITH_FAR_COPIES};
 use super::io::File;
+use super::program::archive_behind;
 use crate::base::hash::hash_leaf;
 use crate::base::{Buffer, Fault, Res};
 use crate::{Errc, Error, StopToken};
@@ -112,6 +115,8 @@ impl Header {
 /// An archive file opened for reading.
 pub struct Container {
     pub file: File,
+    /// Where the archive begins in there.
+    pub start: u64,
     pub header: Header,
     pub file_size: u64,
     pub cipher: Option<Cipher>,
@@ -122,10 +127,18 @@ impl Container {
         let file = File::open(path)?;
         let file_size = file.size()?;
         let mut head = [0; HEADER_SIZE];
-        let got = file.read_at(0, &mut head)?;
+        let mut got = file.read_at(0, &mut head)?;
+        let mut start = 0;
+        if head.starts_with(b"MZ")
+            && let Some(behind) = archive_behind(&file)?.filter(|b| b.own)
+        {
+            start = behind.start;
+            got = file.read_at(start, &mut head)?;
+        }
         let header = Header::unpack(&head[..got], path)?;
         let (at, size) = (header.index_at, header.index_size);
-        if at < HEADER_SIZE as u64 || at > file_size || size > file_size - at || size > 1 << 31 {
+        let there = file_size.saturating_sub(start);
+        if at < HEADER_SIZE as u64 || at > there || size > there - at || size > 1 << 31 {
             return Err(corrupt(path));
         }
         let mut cipher = None;
@@ -137,7 +150,7 @@ impl Container {
         }
         // the checksum covers the stored bytes, so damage and a wrong password can be told apart
         let mut packed = Buffer::<u8>::with_size(size as usize);
-        let n = file.read_at(at, &mut packed)?;
+        let n = file.read_at(start + at, &mut packed)?;
         if n != packed.len() || hash_leaf(&packed, 0) != header.index_check {
             return Err(corrupt(path));
         }
@@ -160,7 +173,7 @@ impl Container {
             Index::parse(&unpack(groups)?, &unpack(items)?, at, packed_items, header.version)
         };
         let Some(index) = parse() else { return Err(corrupt(path)) };
-        Ok(Self { file, header, file_size, cipher, index })
+        Ok(Self { file, start, header, file_size, cipher, index })
     }
     /// Reads and, if needed, decrypts the payload of a block.
     pub fn read(&self, group: &Group, block: usize) -> Res<Buffer<u8>> {
@@ -168,7 +181,7 @@ impl Container {
         let size = plain_size + if self.cipher.is_some() { Cipher::OVERHEAD } else { 0 };
         let mut stored = Buffer::<u8>::with_size(size);
         let at = stored_at(group, block, self.cipher.is_some());
-        if self.file.read(at, &mut stored, true)? != size {
+        if self.file.read(self.start + at, &mut stored, true)? != size {
             return Err(corrupt(self.file.path()));
         }
         if let Some(cipher) = &self.cipher {

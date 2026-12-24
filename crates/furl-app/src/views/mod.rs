@@ -8,14 +8,13 @@ pub mod job_view;
 pub mod opening_view;
 pub mod settings_sheet;
 pub mod title_bar;
+pub mod unfurl_view;
 pub mod update_sheet;
 
 use std::path::PathBuf;
 
-use furl_engine::is_archive_name;
-
-use crate::base::geom::Point;
-use crate::core::scan::name_of;
+use crate::base::geom::{Point, Size};
+use crate::engine::is_archive;
 use crate::ui::widget::{KeyEvent, Widget};
 
 /// Something dragged over the window from outside.
@@ -27,10 +26,6 @@ impl DragFiles {
         matches!(&self.paths[..], [path] if is_archive(path))
     }
 }
-/// By its name. A folder can be called "photos.zip" too.
-pub fn is_archive(path: &std::path::Path) -> bool {
-    is_archive_name(&name_of(path)) && !path.is_dir()
-}
 
 pub trait View: Widget {
     /// In the title bar.
@@ -40,6 +35,10 @@ pub trait View: Widget {
     /// In the taskbar.
     fn window_title(&self) -> String {
         self.title()
+    }
+    /// What the small window has to grow by, compared to that of a running job.
+    fn wants_more(&self) -> Size {
+        Size::default()
     }
     /// Just became the current view.
     fn shown(&self) {}

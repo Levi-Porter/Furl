@@ -14,6 +14,8 @@ name = "FurlApp"
 path = "src/main.rs"
 
 [features]
+# `Furl.sfx`, which self-extracting archives begin with, instead of the app; see extractor.rs
+extractor = []
 # `--selftest`, `--shot` and other tools for work on the app
 dev = []
 # The same on a pretended engine with made-up archives

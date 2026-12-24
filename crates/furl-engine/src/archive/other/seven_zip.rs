@@ -609,6 +609,8 @@ pub struct Opened {
     pub has_checksums: bool,
     /// Whether something is missing or makes no sense, apart from the contents of single items.
     pub is_damaged: bool,
+    /// It has a program in front of it, which unpacks it.
+    pub in_program: bool,
     /// How far the file has been read.
     pub position: Arc<AtomicU64>,
     password: String,
@@ -694,7 +696,10 @@ impl SevenZip {
         let error = |code| Error::new(code, "", path);
         let trouble = Arc::new(Trouble { stop: Mutex::new(stop.clone()), ..Default::default() });
         let mut head = vec![0; 32776];
-        Volumes::open(path)?.read_at(0, &mut head)?;
+        let file = Volumes::open(path)?.without_program()?;
+        file.read_at(0, &mut head)?;
+        let in_program = file.has_program();
+        drop(file);
         let extension = Volumes::name(path).extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let asked = Arc::new(AtomicBool::new(false));
         let mut found = None;
@@ -711,7 +716,7 @@ impl SevenZip {
                 continue;
             }
             let archive = Ref(a);
-            let stream = FileStream::make(Volumes::open(path)?, &trouble);
+            let stream = FileStream::make(Volumes::open(path)?.without_program()?, &trouble);
             let password = Password { text: password.into(), asked: asked.clone() };
             let opening = Opening::make(path, password, &trouble);
             let before = 0;
@@ -737,6 +742,7 @@ impl SevenZip {
             comment: String::new(),
             has_checksums: kind.checksums,
             is_damaged: false,
+            in_program,
             position: trouble.position.clone(),
             password: password.into(),
             trouble,

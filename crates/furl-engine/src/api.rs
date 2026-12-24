@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const EXTENSION: &str = ".furl";
+/// Of an archive that unpacks itself. Windows usually hides the last part, so that it looks like any other of Furl's, but for the icon.
+pub const SELF_EXTRACTING: &str = ".furl.exe";
+/// Of any program, which may have an archive inside as well.
+pub const PROGRAM_EXTENSION: &str = ".exe";
 
 // ---- errors
 
@@ -152,8 +156,17 @@ pub enum Format {
     TarBz2,
     TarXz,
     TarZst,
+    /// A program that unpacks itself: Furl's own kind behind `Furl.sfx`, which has to lie beside this program.
+    SelfExtracting,
     /// Can only be read: RAR, ISO, CAB, LZH ... and single files packed with gzip, xz and so on.
     Other,
+}
+
+impl Format {
+    /// Furl's own kind, by itself or behind a program.
+    pub fn is_own(self) -> bool {
+        matches!(self, Self::Furl | Self::SelfExtracting)
+    }
 }
 
 pub struct FormatInfo {
@@ -179,8 +192,15 @@ const fn format(
     FormatInfo { format, name, extension, about, passwords, hides_names, comments }
 }
 /// What `create()` can make, Furl's own format first.
-pub static CREATABLE_FORMATS: [FormatInfo; 8] = [
+pub static CREATABLE_FORMATS: [FormatInfo; 9] = [
     format(Format::Furl, "Furl", ".furl", "Small and quick, hides names behind the password", [true; 3]),
+    format(
+        Format::SelfExtracting,
+        "Self-extracting",
+        SELF_EXTRACTING,
+        "Unpacks itself, for people without Furl",
+        [true; 3],
+    ),
     format(Format::Zip, "ZIP", ".zip", "Opens everywhere without any program", [true, false, true]),
     format(Format::SevenZip, "7z", ".7z", "For people who use 7-Zip", [true, true, false]),
     format(Format::TarGz, "TAR.GZ", ".tar.gz", "Usual on Linux and macOS", [false; 3]),
@@ -196,10 +216,11 @@ pub fn find_format(format: Format) -> Option<&'static FormatInfo> {
 
 /// Extensions of all archives that can be opened, in lower case, Furl's own first. Two at once come before the
 /// single ones they end with.
-pub static ARCHIVE_EXTENSIONS: [(&str, Format); 42] = {
+pub static ARCHIVE_EXTENSIONS: [(&str, Format); 43] = {
     use Format::*;
     [
         (".furl", Furl),
+        (SELF_EXTRACTING, SelfExtracting),
         (".zip", Zip),
         (".7z", SevenZip),
         (".rar", Other),
@@ -243,19 +264,22 @@ pub static ARCHIVE_EXTENSIONS: [(&str, Format); 42] = {
         (".vsix", Zip),
     ]
 };
+/// Most programs are no archives, see `is_archive()`. But a new archive that somebody gives such a name is to be one that unpacks itself.
+static PROGRAM: (&str, Format) = (PROGRAM_EXTENSION, Format::SelfExtracting);
 /// A name that is nothing but an extension does not count: that is a hidden file.
 fn extension_of(name: &str) -> Option<&'static (&'static str, Format)> {
     let name = &name.as_bytes()[name.rfind(['/', '\\']).map_or(0, |i| i + 1)..];
     ARCHIVE_EXTENSIONS
         .iter()
+        .chain([&PROGRAM]) // comes last: it is the end of a longer one
         .find(|(end, _)| name.len() > end.len() && name[name.len() - end.len()..].eq_ignore_ascii_case(end.as_bytes()))
 }
 /// The format of a new archive with this name. Nothing if the name does not say.
 pub fn format_of(name: &Path) -> Option<Format> {
     extension_of(&name.to_string_lossy()).map(|e| e.1).filter(|f| *f != Format::Other)
 }
-/// How many characters at the end of a file name tell that it is an archive: 4 for "a.zip", 7 for "b.tar.gz", 0 if
-/// none do.
+/// How many characters at the end of a file name tell what kind of archive it may be: 4 for "a.zip" and "a.exe", 7 for
+/// "b.tar.gz", 9 for "c.furl.exe", 0 if none do.
 pub fn extension_length(name: &str) -> usize {
     extension_of(name).map_or(0, |e| e.0.len())
 }
@@ -269,9 +293,18 @@ pub fn numbered_archive(path: &Path, number: u32) -> PathBuf {
     while stem.encode_utf16().count() + end.encode_utf16().count() > 255 && stem.pop().is_some() {}
     path.with_file_name(stem + &end)
 }
-/// Whether `Archive::open()` is worth trying, judging by the name.
+/// Whether `open()` is worth trying, judging by the name. That of any other program does not say.
 pub fn is_archive_name(name: &str) -> bool {
-    extension_length(name) != 0
+    extension_of(name).is_some_and(|e| e.0 != PROGRAM_EXTENSION)
+}
+/// The same for a file that is there. This looks into programs, whether they have an archive behind them.
+pub fn is_archive(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match extension_of(&name) {
+        Some((PROGRAM_EXTENSION, _)) => crate::archive::program::unpacks_itself(path),
+        Some(_) => !path.is_dir(), // a folder can be called "photos.zip" too
+        None => false,
+    }
 }
 
 // ---- options and progress
@@ -353,6 +386,9 @@ pub struct CreateOptions {
     pub exclude: Vec<String>,
     /// Record files that cannot be opened in `Stats::skipped`.
     pub skip_unreadable: bool,
+    /// Only for self-extracting archives: path in the archive of a file that is opened when everything is unpacked, a program or
+    /// anything else. Whoever unpacks it sees that before and can say no. Empty = none.
+    pub open_after: String,
     /// When there is a file with the archive's name in the end, it stays, and the archive gets a number:
     /// `Stats::archive`. Otherwise it is replaced.
     pub keep_existing: bool,
@@ -367,6 +403,7 @@ impl Default for CreateOptions {
             comment: String::new(),
             exclude: Vec::new(),
             skip_unreadable: true,
+            open_after: String::new(),
             keep_existing: false,
         }
     }
@@ -563,6 +600,8 @@ mod tests {
             ("b.tar.gz", Some(Format::TarGz)),
             ("c.TGZ", Some(Format::TarGz)),
             ("d.rar", None),
+            ("e.Exe", Some(Format::SelfExtracting)),
+            ("f.furl.EXE", Some(Format::SelfExtracting)),
             (".zip", None),
             ("folder.zip/a", None),
             ("ü.7z", Some(Format::SevenZip)),
@@ -573,6 +612,10 @@ mod tests {
         assert_eq!(extension_length("b.gz"), 3);
         assert_eq!(extension_length("folder/.gz"), 0);
         assert!(is_archive_name("a.7z.001") && !is_archive_name("a.txt"));
+        assert!(is_archive_name("a.furl.exe") && !is_archive_name("a.exe") && !is_archive_name("furl.exe"));
+        assert_eq!((extension_length("photos.furl.exe"), extension_length("photos.exe")), (9, 4));
+        assert_eq!(numbered_archive(Path::new("C:\\x\\a.exe"), 2), Path::new("C:\\x\\a (2).exe"));
+        assert_eq!(numbered_archive(Path::new("C:\\x\\a.furl.exe"), 2), Path::new("C:\\x\\a (2).furl.exe"));
         assert_eq!(numbered_archive(Path::new("C:\\x\\a.b.tar.gz"), 3), Path::new("C:\\x\\a.b (3).tar.gz"));
         let long = numbered_archive(Path::new(&format!("{}.furl", "ä".repeat(250))), 12);
         assert_eq!(long, Path::new(&format!("{} (12).furl", "ä".repeat(245))));

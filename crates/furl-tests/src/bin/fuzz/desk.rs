@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use furl_engine::archive::io;
+use furl_engine::archive::program::archive_behind;
 use furl_engine::base::hash::hash_bytes;
 use furl_engine::*;
 use furl_tests::{Quietly, Rng, change, input, open_with};
@@ -244,11 +245,24 @@ impl Desk {
         let threads = options().threads;
         let o = CreateOptions { level: Level::Fast, threads, password: password.into(), ..Default::default() };
         note("update");
+        let program = || -> Vec<u8> {
+            let start =
+                io::File::open(&self.archive).ok().and_then(|f| archive_behind(&f).ok()?).map_or(0, |b| b.start);
+            let mut b = fs::read(&self.archive).unwrap_or_default();
+            b.truncate(start as usize);
+            // checksum and signature, which would be wrong, are taken out: here they lie in `handmade::program()`
+            for place in [216..220, 296..304] {
+                b.get_mut(place).unwrap_or_default().fill(0);
+            }
+            b
+        };
+        let before = program();
         let r = change(&self.archive, &u, &o);
         judge("update", &r);
         if r.is_err() {
             return;
         }
+        check(!good || program() == before, "the program in front of an archive has changed in an update");
         note("open after update");
         let again = open_with(&self.archive, password);
         if !check(again.is_ok(), "an archive cannot be opened after a successful update") || !good {

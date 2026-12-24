@@ -7,6 +7,7 @@ mod core;
 #[cfg(feature = "dev")]
 mod dev;
 mod engine;
+mod extractor;
 mod gfx;
 mod shell;
 mod ui;
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -42,6 +44,10 @@ use crate::update::installer::ENTRY;
 use crate::update::updates::Changed;
 
 furl_engine::checks_processor!();
+
+/// This is built as the program in front of self-extracting archives. Whatever leads to the rest of the app is cut off where it says so,
+/// and the compiler leaves out what nobody can reach.
+pub const EXTRACTOR: bool = cfg!(feature = "extractor");
 
 /// Collect until no more files have arrived for so long (seconds); Explorer can take its time with a long selection.
 const COLLECTING: f64 = 2.5;
@@ -283,12 +289,16 @@ fn run() -> i32 {
 }
 
 fn main() {
+    if EXTRACTOR {
+        // the same for libraries that are only loaded later, see resources.rs
+        _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
     if let Err(e) = unsafe { OleInitialize(None) } {
         let text = HSTRING::from(format!("Furl cannot start: {}", e.message()));
         unsafe { MessageBoxW(None, &text, w!("Furl"), MB_ICONERROR) };
         std::process::exit(1);
     }
-    let code = run();
+    let code = if EXTRACTOR { extractor::run() } else { run() };
     unsafe { OleUninitialize() };
     std::process::exit(code);
 }

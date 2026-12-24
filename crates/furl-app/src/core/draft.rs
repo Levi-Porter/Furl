@@ -35,6 +35,8 @@ pub struct Draft {
     pub protect: bool,
     pub password: String,
     pub repeated: String,
+    /// Of an archive that unpacks itself: path in there of the file that is opened then.
+    pub open_after: String,
 }
 impl Draft {
     pub fn new(settings: &Settings) -> Self {
@@ -44,6 +46,35 @@ impl Draft {
     pub fn kind(&self) -> &'static FormatInfo {
         let format = format_of(Path::new(&self.name)).unwrap_or(self.format);
         find_format(format).unwrap_or(&CREATABLE_FORMATS[0])
+    }
+    pub fn unpacks_itself(&self) -> bool {
+        self.kind().format == Format::SelfExtracting
+    }
+    /// What a file on this PC is called in the archive, if it goes there.
+    pub fn path_inside(&self, file: &Path) -> Option<String> {
+        let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let file = parts(file);
+        if file.iter().any(|part| part == "..") {
+            return None;
+        }
+        self.items.iter().find_map(|item| {
+            let (own, name) = (parts(&item.path), name_of(&item.path));
+            let there =
+                file.len() >= own.len() && own.iter().zip(&file).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+            let below = &file[own.len().min(file.len())..];
+            // a drive has no name; what is on it comes without
+            let first = Some(name).filter(|n| !n.is_empty());
+            (there && (item.folder || below.is_empty()))
+                .then(|| first.iter().chain(below).cloned().collect::<Vec<_>>().join("/"))
+        })
+    }
+    /// The other way round.
+    pub fn file_of(&self, inside: &str) -> Option<PathBuf> {
+        let inside = inside.trim().replace('\\', "/");
+        let (first, below) = inside.split_once('/').unwrap_or((&inside, ""));
+        let item = self.items.iter().find(|item| name_of(&item.path).to_lowercase() == first.to_lowercase())?;
+        let file = below.split('/').filter(|part| !part.is_empty()).fold(item.path.clone(), |at, part| at.join(part));
+        (file.is_file() && !below.split('/').any(|part| part == "..")).then_some(file)
     }
     pub fn encrypted(&self) -> bool {
         self.protect && self.kind().passwords
@@ -106,6 +137,7 @@ impl Draft {
             level: self.level,
             threads,
             password: if self.encrypted() { self.password.clone() } else { String::new() },
+            open_after: if self.unpacks_itself() { self.open_after.trim().into() } else { String::new() },
             ..Default::default()
         };
         let inputs = self.items.iter().map(|item| item.path.clone().into()).collect();
@@ -113,7 +145,7 @@ impl Draft {
         JobPlan { work, subject: name_of(archive), stripes: simplify(&stripes, MOST_STRIPES), ..Default::default() }
     }
 }
-fn documents() -> PathBuf {
+pub fn documents() -> PathBuf {
     unsafe {
         let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) else { return PathBuf::new() };
         let text = path.to_string().unwrap_or_default();
@@ -186,6 +218,36 @@ mod tests {
         d.choose(Format::TarXz);
         assert_eq!((&d.name[..], d.target()), ("mine", "D:\\out\\mine.tar.xz".into()));
         assert!(draft(&[]).target().is_absolute());
+    }
+
+    #[test]
+    fn what_is_opened_afterwards() {
+        let folder = std::env::temp_dir().join(format!("furl-opens-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("App/bin")).unwrap();
+        std::fs::write(folder.join("App/bin/Setup.exe"), "").unwrap();
+        std::fs::write(folder.join("Read me.txt"), "").unwrap();
+        let (app, note) = (folder.join("App"), folder.join("Read me.txt"));
+        let d = draft(&[(app.to_str().unwrap(), true), (note.to_str().unwrap(), false)]);
+        let setup = folder.join("App/bin/Setup.exe");
+        assert_eq!(d.path_inside(&setup).unwrap(), "App/bin/Setup.exe");
+        assert_eq!(d.path_inside(&PathBuf::from(setup.to_str().unwrap().to_uppercase())).unwrap(), "App/BIN/SETUP.EXE");
+        assert_eq!(d.path_inside(&note).unwrap(), "Read me.txt");
+        for other in ["other.txt", "", "App/../Read me.txt"] {
+            assert_eq!(d.path_inside(&folder.join(other)), None, "{other}");
+        }
+        for (inside, there) in [
+            ("App/bin/Setup.exe", true),
+            (" app\\BIN\\setup.exe ", true),
+            ("read me.txt", true),
+            ("App/bin", false),
+            ("App", false),
+            ("App/../Read me.txt", false),
+            ("bin/Setup.exe", false),
+            ("", false),
+        ] {
+            assert_eq!(d.file_of(inside).is_some(), there, "{inside}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

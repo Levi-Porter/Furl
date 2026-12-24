@@ -96,7 +96,7 @@ pub fn visible_name(name: &str) -> String {
     name.chars().map(|c| if bad(c) { char::REPLACEMENT_CHARACTER } else { c }).collect()
 }
 
-/// The name of an archive without what tells that it is one: "a.tar.gz" becomes "a". Any other name loses what follows its
+/// The name of an archive without what tells that it is one: "a.tar.gz" and "a.furl.exe" become "a". Any other name loses what follows its
 /// last dot.
 pub fn bare_name(file: &str) -> &str {
     match extension_length(file) {

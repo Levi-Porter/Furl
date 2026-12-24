@@ -220,6 +220,8 @@ struct Output {
     /// Instead of further windows.
     in_order: OnceLock<FrontToBack>,
     new: NewFile,
+    /// Where the archive begins.
+    start: u64,
 }
 #[derive(Default)]
 struct Windows {
@@ -275,7 +277,8 @@ impl Output {
         }
         s.unmapped = true;
         // what belongs before the last window that did work goes to the file directly
-        self.in_order.get_or_init(|| FrontToBack::new(if s.end == 0 { HEADER_SIZE as u64 } else { s.end * WINDOW }));
+        let first = self.start + HEADER_SIZE as u64;
+        self.in_order.get_or_init(|| FrontToBack::new(first.max(s.end * WINDOW)));
         None
     }
 }
@@ -303,6 +306,7 @@ pub struct Writer<'a> {
     /// Changes an archive that is there already.
     updates: bool,
     pub index: Index,
+    /// In the file, where the archive may have something in front of it.
     position: u64,
     stream: u64,
 }
@@ -316,9 +320,10 @@ struct Outcome {
 }
 
 impl<'a> Writer<'a> {
+    /// `front`: what comes before the archive.
     pub fn new(
         target: &Path, options: &'a CreateOptions, status: &'a Status, pool: &'a Pool, stop: &'a StopToken,
-        old: Option<&Header>,
+        old: Option<&Header>, front: &[u8],
     ) -> Res<Self> {
         let new = NewFile::new(target)?;
         let mut header = old.cloned().unwrap_or_default();
@@ -330,14 +335,16 @@ impl<'a> Writer<'a> {
             true => Some(Cipher::new(&options.password, &header.salt, header.rounds)?),
             false => None,
         };
-        let out = Output { windows: Mutex::default(), in_order: OnceLock::new(), new };
+        let start = front.len() as u64;
+        let out = Output { windows: Mutex::default(), in_order: OnceLock::new(), new, start };
+        out.put_early(0, front)?;
         let (earlier, lost, errors) = (Mutex::new(None), Mutex::new(None), Mutex::default());
         Ok(Self {
             works: Works { pool, options, status, stop, out, cipher, space: Stock::new(), earlier, lost, errors },
             header,
             updates: old.is_some(),
             index: Index::default(),
-            position: HEADER_SIZE as u64,
+            position: start + HEADER_SIZE as u64,
             stream: 0,
         })
     }
@@ -356,13 +363,13 @@ impl<'a> Writer<'a> {
                 return Err(Fault::Cancelled);
             }
             buffer.resize((size - at).min(16 << 20) as usize);
-            if from.file.read(g.at + at, &mut buffer, false)? != buffer.len() {
+            if from.file.read(from.start + g.at + at, &mut buffer, false)? != buffer.len() {
                 return Err(corrupt(from.file.path()));
             }
             self.works.out.put_early(self.position + at, &buffer)?;
             at += buffer.len() as u64;
         }
-        self.index.groups.add(Group { at: self.position, ..g.clone() });
+        self.index.groups.add(Group { at: self.position - self.works.out.start, ..g.clone() });
         self.position += size;
         self.stream = self.stream.max(g.start + g.raw_size);
         self.works.status.bytes_packed.store(self.position, Ordering::Relaxed);
@@ -494,7 +501,7 @@ impl<'a> Writer<'a> {
                 let Some((flight, group)) = flights.pop_front() else { return Ok(()) };
                 let mut group = group.get()?;
                 group.start = flight.start;
-                group.at = *position;
+                group.at = *position - works.out.start;
                 *position += stored_size(&group, encrypted);
                 works.status.bytes_packed.store(*position, Ordering::Relaxed);
                 index.groups.add(group);
@@ -597,14 +604,14 @@ impl<'a> Writer<'a> {
             cipher.seal(&packed, INDEX_CONTEXT, &mut sealed)?;
             packed = sealed;
         }
-        header.index_at = position;
+        header.index_at = position - out.start;
         header.index_size = packed.len() as u64;
         header.index_check = hash_leaf(&packed, 0);
         out.put_early(position, &packed)?;
-        out.put_early(0, &header.pack())?;
+        out.put_early(out.start, &header.pack())?;
         let total = position + packed.len() as u64;
         let fault = out.write_fault();
-        let Output { windows, in_order, new } = out;
+        let Output { windows, in_order, new, .. } = out;
         drop(windows);
         if in_order.get().is_some_and(|x| !x.settle()) {
             return Err(fault);

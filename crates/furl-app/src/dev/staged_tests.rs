@@ -10,6 +10,7 @@ use super::pretend_updates::PretendUpdates;
 use super::selftest::Report;
 use super::stage::{Setup, Stage};
 use crate::base::geom::*;
+use crate::core::app::Wishes;
 use crate::core::settings::Settings;
 use crate::shell::explorer::pretend::Pretend;
 use crate::shell::explorer::{self, RegistryStore, RegistryValue};
@@ -24,10 +25,12 @@ use crate::views::create_view::CreateView;
 use crate::views::home_view::HomeView;
 use crate::views::job_view::JobView;
 use crate::views::opening_view::OpeningView;
+use crate::views::unfurl_view::UnfurlView;
 
-pub const ALL: [(&str, fn(&Report)); 7] = [
+pub const ALL: [(&str, fn(&Report)); 8] = [
     ("command-line", command_line),
     ("small-window", small_window),
+    ("self-extracting", self_extracting),
     ("formats", formats),
     ("other-archives", other_archives),
     ("explorer", explorer_switches),
@@ -396,6 +399,209 @@ fn small_window(r: &Report) {
 }
 
 /// Choosing what kind of archive to create.
+/// Archives that unpack themselves: the window that they show, how they are made, and what the app does with them.
+fn self_extracting(r: &Report) {
+    r.section("Self-extracting archives");
+    let folder = std::env::temp_dir().join(format!("furl-selftest-self-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let start = |name: &str, wishes: Wishes| {
+        let s = stage();
+        s.app.unpack_itself(&folder.join(name), wishes);
+        s.wait_for(|| s.app.view_as::<UnfurlView>().is_some() || s.app.ui.modal() || s.app.working());
+        s.resize(s.app.small_size());
+        s.advance(0.1);
+        s
+    };
+    let page = |s: &Stage| s.app.view_as::<UnfurlView>();
+    {
+        let s = start("quick clean.furl.exe", Wishes::default());
+        let label = page(&s).unwrap().label();
+        r.check(
+            label.starts_with("quick clean. ") && label.contains(" files, ") && label.contains("Nightly build"),
+            "it says what is in it, with the comment",
+        );
+        let suggested = folder.join("quick clean");
+        r.check(text_of(&s, "folder") == suggested.display().to_string(), "and suggests a folder beside itself");
+        r.check(has_focus(&s, "unfurl") && !shows(&s, "open-after"), "Enter is enough");
+        let size = s.app.small_size();
+        r.check(size.w < 500.0 && size.h > 260.0 && size.h < 400.0, "in a small window");
+        r.check(!shows(&s, "settings") && !shows(&s, "back") && s.app.settings.borrow().recent.is_empty(), "alone");
+        s.key(key::ENTER);
+        r.check(finished(&s).starts_with("Unfurled in"), "it unpacks");
+        r.check(s.app.last_work.borrow().destination == suggested && s.app.went_well(), "into that folder");
+        r.check(s.app.small_size() == size, "the window does not jump");
+        s.advance(60.0);
+        r.check(!s.host.closed.get() && shows(&s, "show"), "and stays, for whoever wants to know where it is");
+        s.click("done");
+        r.check(s.host.closed.get() && s.app.settings.borrow().recent.is_empty(), "until it is closed");
+    }
+    {
+        let s = start("clean.exe", Wishes::default());
+        s.find("folder").unwrap().as_a::<TextField>().unwrap().set_text("somewhere");
+        s.click("unfurl");
+        r.check(!s.app.working() && has_focus(&s, "folder"), "a folder that is none is pointed at");
+        s.click("browse");
+        r.check(
+            s.host.asked_for_folder.get() == 1 && text_of(&s, "folder") == "D:\\Backups",
+            "another one can be chosen",
+        );
+        s.click("unfurl");
+        s.advance(0.3);
+        r.check(s.app.working() && s.app.last_work.borrow().destination == Path::new("D:\\Backups"), "and is used");
+        s.click("cancel");
+        s.wait_for(|| page(&s).is_some());
+        r.check(page(&s).is_some() && !s.host.closed.get(), "after cancelling one can choose again");
+        r.check(text_of(&s, "folder") == "D:\\Backups", "from where one was");
+        s.click("cancel");
+        r.check(s.host.closed.get() && !s.app.went_well(), "or give up");
+    }
+    {
+        let s = start("quick clean torn.furl.exe", Wishes::default());
+        s.click("unfurl");
+        let headline = finished(&s);
+        r.check(headline == "Not everything was extracted" && !s.app.went_well(), "damage is told");
+        s.click("back");
+        r.check(page(&s).is_some(), "with a way back");
+    }
+    {
+        let wishes = Wishes { folder: Some("D:\\x".into()), at_once: true, ..Default::default() };
+        let s = start("quick.furl.exe", wishes);
+        s.advance(0.1);
+        r.check(s.app.working() && s.app.last_work.borrow().destination == Path::new("D:\\x"), "-y begins at once");
+        s.wait_for(|| job_view(&s).is_some_and(|v| v.finished()) || s.app.ui.modal());
+        r.check(!s.app.ui.modal(), "asks nothing");
+        // three files are said to be left out
+        r.check(!s.app.went_well() && !s.host.closed.get(), "but does not hide what was left out");
+        let wishes = Wishes { at_once: true, ..Default::default() };
+        let s = start("quick clean.furl.exe", wishes);
+        finished(&s);
+        s.advance(0.5);
+        r.check(s.host.closed.get() && s.app.went_well(), "and goes when all is done");
+    }
+    {
+        let s = start("locked.furl.exe", Wishes::default());
+        r.check(s.app.ui.modal() && page(&s).is_none(), "a password comes first");
+        let field = |s: &Stage| s.app.ui.focused().unwrap();
+        field(&s).as_a::<TextField>().unwrap().set_text("furl");
+        s.click("ok");
+        s.wait_for(|| page(&s).is_some());
+        r.check(page(&s).is_some(), "then it goes on");
+        let s = start("locked.furl.exe", Wishes { password: "furl".into(), ..Default::default() });
+        r.check(page(&s).is_some() && !s.app.ui.modal(), "unless it stands on the command line");
+        let s = start("locked.furl.exe", Wishes::default());
+        s.key(key::ESCAPE);
+        r.check(s.host.closed.get(), "without one there is nothing to do");
+    }
+    {
+        // what is opened afterwards
+        let to = folder.join("to");
+        let file = to.join("bin/harbour.exe");
+        let run = |tick: bool, prepare: &dyn Fn(u64, u64)| {
+            let s = start("quick clean opens.furl.exe", Wishes { folder: Some(to.clone()), ..Default::default() });
+            let shown = shows(&s, "open-after") && is_on(&s, "open-after");
+            let label = s.find("open-after").unwrap().label();
+            let model = s.app.model().unwrap();
+            let entry = model.archive().unwrap().entries().iter().find(|e| e.path == "bin/harbour.exe").unwrap();
+            prepare(entry.size, entry.modified);
+            if !tick {
+                s.click("open-after");
+            }
+            s.click("unfurl");
+            finished(&s);
+            s.advance(0.1);
+            (shown && label == "Open harbour.exe afterwards", s.host.opened.borrow().clone(), s.host.closed.get())
+        };
+        let unpacked = |size: u64, modified: u64| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&file).unwrap();
+            f.set_len(size).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + filetime(modified)).unwrap();
+        };
+        r.check(run(true, &unpacked) == (true, file.clone(), true), "it is shown, opened, and the window goes");
+        r.check(run(false, &unpacked) == (true, PathBuf::new(), false), "but not if somebody does not want that");
+        let another = |size: u64, modified: u64| unpacked(size, modified - 20_000_000);
+        r.check(run(true, &another) == (true, PathBuf::new(), false), "nor something else that was there before");
+    }
+    {
+        // making them
+        let project = folder.join("Project");
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        std::fs::write(project.join("bin/setup.exe"), "x").unwrap();
+        let s = stage();
+        s.app.show_create(vec![project.clone()]);
+        s.app.draft_or_new().borrow_mut().folder = folder.clone();
+        s.advance(0.2);
+        r.check(!shows(&s, "open-after") && !shows(&s, "find"), "other kinds have nothing to open");
+        s.focus("format");
+        s.key(key::ENTER);
+        s.advance(0.2);
+        r.check(menu_items(&s).iter().any(|i| i.name.starts_with("Self-extracting")), "the menu has the kind");
+        create_view(&s).form().choose(Format::SelfExtracting);
+        s.app.ui.close_menus();
+        s.advance(0.3);
+        let draft = s.app.draft_or_new();
+        r.check(
+            text_of(&s, "format") == ".furl.exe" && draft.borrow().target() == folder.join("Project.furl.exe"),
+            "its name ends in .furl.exe",
+        );
+        r.check(shows(&s, "open-after") && shows(&s, "find") && enabled(&s, "protect"), "and there is more to choose");
+        s.host.picks.set(true);
+        *s.host.pick.borrow_mut() = "..\\other.exe".into();
+        s.click("find");
+        r.check(text_of(&s, "open-after").is_empty(), "nothing that is not in there");
+        *s.host.pick.borrow_mut() = "bin\\setup.exe".into();
+        s.click("find");
+        r.check(text_of(&s, "open-after") == "Project/bin/setup.exe", "a file of it is found");
+        s.find("open-after").unwrap().as_a::<TextField>().unwrap().set_text("nothing.exe");
+        draft.borrow_mut().open_after = "nothing.exe".into();
+        create_view(&s).create();
+        r.check(!s.app.working() && has_focus(&s, "open-after"), "a typed one has to be there");
+        s.find("name").unwrap().as_a::<TextField>().unwrap().set_text("Setup 2.exe");
+        draft.borrow_mut().name = "Setup 2.exe".into();
+        r.check(
+            draft.borrow().target() == folder.join("Setup 2.exe") && draft.borrow().unpacks_itself(),
+            "a whole name that somebody types stays as it is",
+        );
+        draft.borrow_mut().open_after = "project\\BIN\\setup.exe".into();
+        create_view(&s).create();
+        s.advance(0.1);
+        let work = s.app.last_work.borrow().clone();
+        r.check(
+            s.app.working()
+                && work.options.format == Some(Format::SelfExtracting)
+                && work.options.open_after == "project\\BIN\\setup.exe",
+            "and it goes to the engine",
+        );
+        s.app.cancel_job();
+        s.wait_for(|| !s.app.working());
+    }
+    {
+        // and what the app does with them
+        let s = stage();
+        s.app.show_home();
+        for name in ["Harbour.furl.exe", "Harbour.exe"] {
+            s.app.show_home();
+            s.app.drop_files(vec![Path::new("D:\\Backups").join(name)]);
+            s.wait_for(|| s.app.model().is_some());
+            let format = s.app.model().map(|m| m.info().format);
+            r.check(
+                format == Some(Format::SelfExtracting),
+                format!("{name} opens like any archive when it is dropped"),
+            );
+        }
+        s.app.show_home();
+        s.app.drop_files(vec!["D:\\Backups\\program.exe".into()]);
+        s.advance(0.3);
+        r.check(s.app.view_as::<CreateView>().is_some(), "any other program goes into a new one");
+    }
+    _ = std::fs::remove_dir_all(&folder);
+}
+/// Since 1970.
+fn filetime(t: u64) -> std::time::Duration {
+    const BETWEEN: u64 = 116_444_736_000_000_000;
+    std::time::Duration::from_nanos((t - BETWEEN) * 100)
+}
+
 fn formats(r: &Report) {
     r.section("Kinds of new archives");
     let temp = std::env::temp_dir();
@@ -445,6 +651,7 @@ fn formats(r: &Report) {
     );
     s.key(key::ESCAPE);
     r.check(!s.app.ui.modal() && kind() == Format::Furl && has_focus(&s, "format"), "Escape changes nothing");
+    s.key(key::DOWN);
     s.key(key::DOWN);
     s.key(key::DOWN);
     s.key(key::ENTER);

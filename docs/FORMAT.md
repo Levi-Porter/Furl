@@ -56,6 +56,18 @@ their own with AES-256-GCM: 12 random bytes of nonce, ciphertext, 16 bytes of ta
 through PBKDF2-HMAC-SHA512 with the salt and the number of rounds from the header, 210,000 by default. The position of a
 block in the archive is authenticated as well, so blocks cannot be swapped.
 
+**Archives that unpack themselves** (`archive/program.rs`, usually called "name.furl.exe") are a program with an archive behind it:
+
+| | |
+|---|---|
+| program | `Furl.sfx` as it lies beside Furl's own programs. What Windows loads of it ends with its last section |
+| settings | only if there are any: `46 55 52 4C 53 45 54 1A`, their size (4 bytes), then lines of UTF-8 text, `name=value`. `open`: path in the archive of a file that is suggested to be opened when all is unpacked. A reader passes over names that it does not know |
+| archive | like any other. All positions in it count from its own signature, so it is still one when what lies before it is cut off |
+
+A reader looks for the signature within a megabyte behind the last section, whatever the file is called. 7z and RAR archives behind a
+program are found in the same way, ZIP archives from their end. Bytes behind the archive, such as a signature of the whole
+file, do not matter. Such a signature is taken out of the program's header when the archive is changed, because it would be wrong.
+
 ## Index
 
 `archive/index.rs`

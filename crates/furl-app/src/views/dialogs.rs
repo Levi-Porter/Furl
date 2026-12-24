@@ -10,7 +10,9 @@ use crate::base::geom::*;
 use crate::base::kinds::kind_of;
 use crate::core::archive_model::ArchiveModel;
 use crate::core::job::JobQuestion;
+use crate::core::names::visible_name;
 use crate::core::scan::name_of;
+use crate::engine;
 use crate::gfx::canvas::Canvas;
 use crate::gfx::icons::Icon;
 use crate::gfx::text::Type;
@@ -189,7 +191,7 @@ struct InfoBody {
 impl InfoBody {
     fn new(model: &ArchiveModel, path: &Path) -> Rc<Self> {
         let info = model.info();
-        let own = info.format == Format::Furl;
+        let own = info.format.is_own();
         let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
         let mut facts = vec![("Location", folder)];
         if info.created != 0 {
@@ -210,9 +212,13 @@ impl InfoBody {
             let level = ["None, only packaged", "Fast", "Balanced", "Maximum"][info.level as usize];
             facts.push(("Level", level.into()));
         }
+        let opens = engine::settings_of(path).open;
+        if !opens.is_empty() {
+            facts.push(("Opens then", visible_name(&opens)));
+        }
         let protection = match info.format {
             _ if !info.encrypted => "None",
-            Format::Furl => "Password, file names included",
+            Format::Furl | Format::SelfExtracting => "Password, file names included",
             Format::Zip => "Password, but not for file names",
             _ => "Password",
         };

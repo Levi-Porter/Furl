@@ -25,7 +25,13 @@ pub use write::{Task, Written, write};
 pub use zip::crc32;
 
 use crate::Error;
+use crate::archive::io::File;
 use crate::base::Res;
+
+/// Whether a file that begins as something else ends as a ZIP archive with something in it.
+pub fn has_zip_behind(file: &File) -> bool {
+    zip::ZipDirectory::read(file).is_some_and(|d| d.in_front && !d.entries.is_empty())
+}
 
 /// Where contents go, item after item, in a single thread.
 pub trait Receiver: Send {

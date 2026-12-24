@@ -59,7 +59,8 @@ pub fn open(
     info.format_name = opened.format_name.into();
     info.has_checksums = opened.has_checksums;
     info.comment = core::mem::take(&mut opened.comment);
-    info.can_change = info.format == Format::SevenZip && !links && !Volumes::is_in_parts(path);
+    let alone = !opened.in_program && !Volumes::is_in_parts(path); // or the rest would get lost
+    info.can_change = info.format == Format::SevenZip && !links && alone;
     let mut damage = None;
     if opened.is_damaged {
         damage = Some(Error::new(Errc::Corrupt, "", path));

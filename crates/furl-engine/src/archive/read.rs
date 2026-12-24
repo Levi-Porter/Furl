@@ -36,6 +36,10 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Own>>
         comment: c.index.comment.clone(),
         ..Default::default()
     };
+    if c.start != 0 {
+        info.format = Format::SelfExtracting;
+        info.format_name = "Furl, self-extracting".into();
+    }
     let mut starts = HashSet::new();
     let mut is_new = |start: u64| {
         starts.make_room();

@@ -19,7 +19,7 @@ const TRANSFORMS: [u8; 5] = [REVERSED, WORDS, REPEATS, CODE, NARROW];
 pub struct Vandal<'a> {
     base: &'a Base,
     pub model: Model,
-    rng: &'a mut Rng,
+    pub rng: &'a mut Rng,
 }
 fn place(g: usize, b: usize) -> String {
     format!("block {g}.{b}")

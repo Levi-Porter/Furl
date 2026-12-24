@@ -10,6 +10,7 @@ use super::contents::thread_count;
 use super::index::{Item, group_at, path_is_plain};
 use super::io::{self, File, Found};
 use super::other;
+use super::program;
 use super::progress::{Status, reporting};
 use super::writer::Writer;
 use crate::base::heap::{self, RoomyTable};
@@ -172,8 +173,9 @@ fn leave_out_names(found: &mut Vec<Found>, skipped: &mut Vec<Skipped>) {
 /// Whether an existing archive is one of Furl's own.
 fn is_own(path: &Path) -> Res<bool> {
     let mut head = [0; SIGNATURE.len()];
-    let n = File::open(path)?.read_at(0, &mut head)?;
-    Ok(head[..n] == SIGNATURE)
+    let file = File::open(path)?;
+    let n = file.read_at(0, &mut head)?;
+    Ok(head[..n] == SIGNATURE || program::archive_behind(&file)?.is_some_and(|b| b.own))
 }
 
 /// What a new archive becomes; `Format::Other` if its name promises something that nobody here can make.
@@ -235,7 +237,7 @@ impl Work<'_> {
         let own_name = leaf(target);
         found.retain(|f| f.folder || leaf(&f.source) != own_name || !io::same_file(&f.source, target));
         status.phase(Phase::Compressing);
-        let own = if request.is_some() { is_own(target)? } else { kind == Format::Furl };
+        let own = if request.is_some() { is_own(target)? } else { kind.is_own() };
         if !own {
             return self.write_other(found, &pool, stats, kind);
         }
@@ -256,7 +258,21 @@ impl Work<'_> {
         if request.is_some() {
             replacing = leave_out_unreadable(&mut found, &used, &pool, &mut stats.skipped)?;
         }
-        let mut w = Writer::new(target, options, status, &pool, stop, old.as_ref().map(|c| &c.header))?;
+        let front = match &old {
+            Some(old) if old.start != 0 => program::old_front(&old.file, old.start)?,
+            None if kind == Format::SelfExtracting => {
+                let open = options.open_after.replace('\\', "/");
+                let there = found.iter().find(|f| !f.folder && io::lower(&f.name) == io::lower(&open));
+                if there.is_none() && !open.is_empty() {
+                    let detail = format!("\"{open}\" is not among the files, so it cannot be opened afterwards.");
+                    return Err(Error::new(Errc::InvalidArgument, detail, target).into());
+                }
+                program::new_front(&program::Settings { open: there.map_or(String::new(), |f| f.name.clone()) })?
+            }
+            _ => Vec::new(),
+        };
+        let mut w = Writer::new(target, options, status, &pool, stop, old.as_ref().map(|c| &c.header), &front)?;
+        drop(front);
         w.index.level = options.level;
         w.index.created = io::now();
         w.index.comment = options.comment.clone();

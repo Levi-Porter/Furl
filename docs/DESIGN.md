@@ -134,6 +134,9 @@ The name is suggested from what goes in, the folder is where that lies. A missin
 existing archive to be kept, replaced or left alone; the number for a second one goes before all of the extension
 ("a (2).tar.gz").
 
+For `Self-extracting` (`.furl.exe`) there is one line more below the levels: **Open afterwards**, a file among those that go in, typed or found with
+Browse. It is empty at first ("Nothing"). A file that does not go into the archive is not taken, and the reason is told.
+
 ### Archive
 Header: roll, name, one line of facts ("4,498 files, 105.6 MB, packed to 14.2 MB, 87% smaller"), and the
 composition bar with a legend on hover. For archives of other kinds the facts begin with the kind ("RAR 5: 4,498
@@ -202,6 +205,28 @@ the details of the error.
 
 "Furl into an archive..." asks for more, so it opens New archive in a window of the usual size. When all went well that one closes by itself in
 the same way. After an error, or when somebody cancels, the form is back with everything in it.
+
+### A self-extracting archive
+It is called "Harbour.furl.exe". Windows hides ".exe" unless somebody has changed that, so people see "Harbour.furl" with the roll of Furl's own icon
+instead of the white page of an archive. A whole name that somebody types ("Setup.exe") stays as it is. Explorer goes by ".exe" alone, so there is no
+association, and nothing for them in the right-click menu; the app opens them when they are dropped on it.
+
+What somebody sees who has got one and does not have Furl. The same small window, with a page of its own at first: the roll of the archive, its
+name, "2,615 files, 227 MB" and the comment, then **Unfurl to** with Browse, and `Unfurl` and `Cancel`. It suggests the folder in which the
+archive lies, and in there one with the archive's name if several things come out. Where nobody can write, like on a DVD, it is
+the documents folder. Enter is enough.
+
+If whoever made it wants a file to be opened then, a tick says so: "Open setup.exe afterwards". It can be taken away. Only what has just been
+unpacked is opened, never something of that name that was there before and has been kept. After that the window goes.
+
+Running and finished it looks like any small window, but it does not close by itself: the first question is where things are now, so `Show in folder`
+is the main button. The window keeps its height and does not jump. After cancelling, or when something went wrong, one can go back and
+choose another folder. A password is asked for before anything else.
+
+The archive has no say in anything else, above all it cannot do without the window. That is up to whoever starts it: `-y` asks nothing and closes at
+the end, `-s` shows nothing and ends with 0 if all went well (3: the password, 1: anything else), `-o` and `-p` give folder and password. They can be
+written as for those of 7-Zip and WinRAR. It writes nothing to the registry, keeps no settings, and takes no libraries from the folder
+it lies in, where anybody may have put something.
 
 ### Settings (sheet)
 Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use

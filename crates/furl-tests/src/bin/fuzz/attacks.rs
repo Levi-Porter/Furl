@@ -10,6 +10,7 @@ use furl_engine::archive::container::Header;
 use furl_engine::archive::group::PATIENCE;
 use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Repeat, WORDS};
 use furl_engine::archive::io::{self, Mapping};
+use furl_engine::archive::program::settings_of;
 use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::bytes::ByteWriter;
 use furl_engine::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
@@ -18,7 +19,7 @@ use furl_engine::base::{SLACK, memory};
 use furl_engine::codec::lz::Sequence;
 use furl_engine::codec::{bwt, lz};
 use furl_engine::*;
-use furl_tests::handmade::{Member, entry, gzip, member, seven_zip, tar, zip};
+use furl_tests::handmade::{Member, entry, gzip, member, program, seven_zip, tar, zip};
 use furl_tests::{Content, Kind, Quietly, Rng, SmallGroups, change, hard_content, input, make, open_with};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -28,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
 
-use crate::damage::below;
+use crate::damage::{below, odd_number};
 use crate::desk::{Desk, Expected, Inputs, Unmapped, code, plain};
 use crate::faults::{self, Fault};
 use crate::model::{
@@ -600,6 +601,54 @@ fn web_mark(desk: &Desk, _: &mut Rng) {
     check(change(&desk.archive, &u, &CreateOptions::default()).is_ok(), "update fails");
     check(is_marked(&desk.archive), "the archive has lost its mark in an update");
     fs::remove_file(&desk.archive).unwrap();
+}
+
+/// Archives that unpack themselves lie behind a program. Its header says how long it is, and there may be settings in between.
+fn broken_programs(desk: &Desk, rng: &mut Rng) {
+    let archive = write(&mut one_file(3000), &mut honestly);
+    let before = story();
+    for i in 0..if options().quick { 60 } else { 600 } {
+        begin_story(&format!("{before}; program {i}"));
+        let mut all = program(0x1000 + rng.below(3000), "");
+        // header at, machine, sections, size of the optional header, its kind, signature, of the section: size, begin
+        const FIELDS: [(usize, usize); 9] =
+            [(60, 4), (132, 2), (134, 2), (148, 2), (152, 2), (296, 4), (300, 4), (408, 4), (412, 4)];
+        let changes = if i == 0 { 0 } else { rng.below(4) };
+        for _ in 0..changes {
+            let (at, n) = *rng.pick(&FIELDS);
+            let mut old = [0; 8];
+            old[..n].copy_from_slice(&all[at..at + n]);
+            let new = odd_number(u64::from_le_bytes(old), rng);
+            all[at..at + n].copy_from_slice(&new.to_le_bytes()[..n]);
+            note(format!("{new} at {at}"));
+        }
+        let mut honest = changes == 0;
+        if rng.one_in(2) {
+            let text = "open=file\nnew=1\n";
+            let mut size = text.len() as u32;
+            if rng.one_in(2) {
+                size = odd_number(size.into(), rng) as u32;
+            }
+            note(format!("settings of {size} bytes"));
+            all.extend_from_slice(b"FURLSET\x1a");
+            all.extend_from_slice(&size.to_le_bytes());
+            all.extend_from_slice(text.as_bytes());
+        }
+        all.extend_from_slice(&archive);
+        if rng.one_in(6) {
+            all.truncate(rng.below(all.len()));
+            note(format!("cut off at {}", all.len()));
+            honest = false;
+        }
+        desk.try_everything(&all, "", rng, if honest { GOOD_IN_ALL_WAYS } else { ANYTHING });
+        let file = desk.more.join("a.exe");
+        save_file(&file, &all);
+        note("settings");
+        let open = settings_of(&file).open;
+        check(open.is_empty() || open == "file", format!("something else is to be opened: {open:?}"));
+        check(is_archive(&file) || !honest, "a program with an archive is not known as one");
+        fs::remove_file(&file).unwrap();
+    }
 }
 
 // ---- files that make trouble when they are packed
@@ -1388,7 +1437,7 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 50] = [
+const ATTACKS: [(&str, How, bool); 51] = [
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1439,6 +1488,7 @@ const ATTACKS: [(&str, How, bool); 50] = [
     ("a copy within a group of one from another", A(from_what_was_copied), false),
     ("a copy from before everything", A(|| from_elsewhere(u64::MAX, 100, &[], REFUSED)), false),
     ("everybody wants something of everybody", A(everybody_wants_something), false),
+    ("a broken program in front", H(broken_programs), false),
 ];
 
 pub fn run() {

@@ -1164,3 +1164,39 @@ fn strangers() {
         }
     }
 }
+
+/// What 7-Zip and WinRAR make that unpacks itself: a program, perhaps something for it to know, and an archive.
+#[test]
+fn behind_a_program() {
+    let s = Scratch::new("behind");
+    let want = files([("a.txt", "Hello"), ("b/c.txt", "World")]);
+    let members: Vec<Member> = want.iter().map(|(name, data)| member(name, data)).collect();
+    let stored: Vec<(&str, &[u8])> = want.iter().map(|(name, data)| (&name[..], &data[..])).collect();
+    let program = handmade::program(0x16000, "any program");
+    let plain = s.join("plain.exe");
+    save(&plain, &program);
+    fails(open_with(&plain, ""), Errc::NotAnArchive, "no archive in there");
+    assert!(!is_archive(&plain) && !is_archive(&s.join("nowhere.exe")));
+    for (name, between, archive) in [
+        ("7z", "", handmade::seven_zip(&members)),
+        ("7z with settings", ";!@Install@!UTF-8!\nTitle=\"x\"\n;!@InstallEnd@!", handmade::seven_zip(&members)),
+        ("RAR", "", handmade::rar(&stored)),
+        ("ZIP", "", handmade::zip(&members)),
+    ] {
+        let file = s.join(format!("{name}.exe"));
+        let all = [&program[..], between.as_bytes(), &archive].concat();
+        save(&file, &all);
+        assert!(is_archive(&file), "{name}");
+        let a = good(open_with(&file, ""), name);
+        assert!(!a.info().can_change, "{name}");
+        good(a.check(), name);
+        let to = s.fresh();
+        good(a.extract_all(&to), name);
+        same_files(&files_in(&to), &want, name);
+        drop(a);
+        // changed it would be no program any more
+        let request = UpdateRequest { add: vec![input(&plain, "new.exe")], ..Default::default() };
+        fails(change(&file, &request, &Default::default()), Errc::Unsupported, name);
+        assert!(load(&file) == all, "{name} stays as it was");
+    }
+}

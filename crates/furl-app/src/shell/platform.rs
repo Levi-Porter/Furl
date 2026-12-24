@@ -58,8 +58,8 @@ pub fn pick_folders(owner: HWND) -> Vec<PathBuf> {
     let options = FOS_ALLOWMULTISELECT | FOS_PICKFOLDERS;
     Picker::new("Add folders", Some(w!("Add")), options).and_then(|p| p.run(owner)).unwrap_or_default()
 }
-pub fn pick_folder(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
-    let picker = Picker::new(title, Some(w!("Select folder")), FOS_PICKFOLDERS).ok()?;
+fn pick_one(owner: HWND, picker: Result<Picker>, start: &Path) -> Option<PathBuf> {
+    let picker = picker.ok()?;
     unsafe {
         let start: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(start), None);
         if let Ok(start) = start {
@@ -67,6 +67,12 @@ pub fn pick_folder(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
         }
     }
     picker.run(owner).ok()?.pop()
+}
+pub fn pick_folder(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
+    pick_one(owner, Picker::new(title, Some(w!("Select folder")), FOS_PICKFOLDERS), start)
+}
+pub fn pick_file(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
+    pick_one(owner, Picker::new(title, Some(w!("Select")), FOS_FILEMUSTEXIST), start)
 }
 /// What the picker for archives shows at first: "*.furl;*.zip;..."
 pub fn archive_patterns() -> String {
@@ -81,6 +87,7 @@ pub fn pick_archive(owner: HWND) -> Option<PathBuf> {
     let patterns = HSTRING::from(archive_patterns());
     let kinds = [
         COMDLG_FILTERSPEC { pszName: w!("Archives"), pszSpec: PCWSTR(patterns.as_ptr()) },
+        COMDLG_FILTERSPEC { pszName: w!("Self-extracting archives"), pszSpec: w!("*.exe") },
         COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
     ];
     _ = unsafe { picker.0.SetFileTypes(&kinds) };
@@ -267,7 +274,7 @@ mod tests {
     #[test]
     fn what_the_picker_shows() {
         let patterns = HSTRING::from(archive_patterns());
-        assert!(archive_patterns().starts_with("*.furl;*.zip;"));
+        assert!(archive_patterns().starts_with("*.furl;*.furl.exe;*.zip;"));
         let shown = |name: &str| unsafe { PathMatchSpecW(&HSTRING::from(name), &patterns) }.as_bool();
         assert!(!shown("x.txt") && !shown("zip"));
         for (extension, _) in ARCHIVE_EXTENSIONS {

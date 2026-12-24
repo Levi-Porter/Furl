@@ -15,6 +15,7 @@ use super::stage::{Setup, Stage};
 use crate::base::format;
 use crate::base::geom::*;
 use crate::base::kinds::Kind;
+use crate::core::app::Wishes;
 use crate::core::archive_model::simplify;
 use crate::core::job::{JobKind, JobPlan, JobQuestion, Work};
 use crate::core::scan::ScanTotals;
@@ -39,6 +40,7 @@ use crate::views::archive_view::ArchiveView;
 use crate::views::create_view::CreateView;
 use crate::views::dialogs::{confirm, conflict_dialog, password_dialog};
 use crate::views::job_view::JobView;
+use crate::views::unfurl_view::UnfurlView;
 
 const DAY: u64 = 864_000_000_000;
 
@@ -257,6 +259,12 @@ fn drag_in(s: &Stage, names: &[&str]) {
 fn small(s: &Stage) {
     s.app.be_small();
     s.resize(s.app.small_size());
+}
+fn unpacking(s: &Stage, name: &str) {
+    s.app.unpack_itself(&std::env::temp_dir().join(name), Wishes::default());
+    s.wait_for(|| s.app.view_as::<UnfurlView>().is_some() || s.app.ui.modal());
+    s.resize(s.app.small_size());
+    s.advance(0.6);
 }
 fn small_command(s: &Stage, verb: &str, path: &str) {
     s.app.run_command_line(&[verb.into(), path.into()]);
@@ -949,6 +957,35 @@ const SCENES: &[(&str, Scene)] = &[
         stats.as_mut().unwrap().archive = "D:\\Projects\\Harbour (2).furl".into();
         play(s, JobKind::Create, 1.0).done(&stats);
         s.advance(0.7);
+    }),
+    // archives that unpack themselves
+    ("self", |s| unpacking(s, "Harbour.furl.exe")),
+    ("self-opens", |s| unpacking(s, "Harbour opens.furl.exe")),
+    ("self-running", |s| {
+        unpacking(s, "Harbour.furl.exe");
+        s.click("unfurl");
+        s.advance(0.1);
+        s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.headline() > "3".into()));
+        s.advance(0.1);
+    }),
+    ("self-done", |s| {
+        unpacking(s, "quick clean.furl.exe");
+        s.click("unfurl");
+        s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.finished()));
+        s.advance(1.0);
+    }),
+    ("self-failed", |s| {
+        unpacking(s, "quick clean torn.furl.exe");
+        s.click("unfurl");
+        s.wait_for(|| s.app.view_as::<JobView>().is_some_and(|v| v.finished()));
+        s.resize(s.app.small_size());
+        s.advance(1.0);
+    }),
+    ("self-password", |s| unpacking(s, "locked.furl.exe")),
+    ("create-self", |s| {
+        fill_create(s);
+        s.app.view_as::<CreateView>().unwrap().form().choose(Format::SelfExtracting);
+        s.advance(0.6);
     }),
     ("small-password", |s| {
         small_command(s, "--extract-here", "D:\\Backups\\locked.furl");

@@ -82,6 +82,7 @@ function Set-Path($copy, $text) {
 }
 # What the tests are about, one line each.
 $script:bad = 0
+$begun = Get-Date
 function Check([string]$what, [bool]$good, $seen) {
     if (!$good) { $script:bad++ }
     '  {0}  {1}{2}' -f $(if ($good) { 'ok    ' } else { 'WRONG ' }), $what, $(if (!$good -and $null -ne $seen) { ": $seen" })
@@ -169,7 +170,7 @@ $tests = [ordered]@{
     'new, then updates' = {
         Set-Path $new 'C:\Tools'
         Install
-        $all = 'FurlApp.exe', 'furl.exe', '7z.dll', 'License.txt', '7-Zip License.txt' | ForEach-Object { "$($new.App)\$_" }
+        $all = 'FurlApp.exe', 'furl.exe', 'Furl.sfx', '7z.dll', 'License.txt', '7-Zip License.txt' | ForEach-Object { "$($new.App)\$_" }
         Check 'everything is in Program Files and in the start menu' (!($all + $menu | Where-Object { !(Test-Path $_) }))
         Check 'Windows knows where' ((Get-ItemProperty $new.Entry).InstallLocation.TrimEnd('\') -eq $new.App)
         Check 'Explorer has everything' ((Read-State) -eq 14) (Read-State)
@@ -254,6 +255,9 @@ try {
     Uninstall $old
     Uninstall $new
     foreach ($copy in $new, $old) { $copy.Root.DeleteSubKeyTree('Software\FurlTest', $false) }
+    # An uninstaller works from a copy of itself that it cannot take away. The next one would do that, but looks in another folder.
+    Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'is-*-uninstall.tmp' |
+        Where-Object { $_.CreationTime -ge $begun -and (Test-Path "$($_.FullName)\_unins-done.tmp") } | Remove-Item -Recurse -Force
     if ($script:bad) { "$($script:bad) WRONG, see $work\setup.log" } else { Remove-Item $work -Recurse; 'all right' }
 }
 if ($script:bad) { exit 1 }

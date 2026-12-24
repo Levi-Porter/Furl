@@ -36,6 +36,10 @@ pub struct StageHost {
     pub shared_registry: Cell<bool>,
     /// Whether somebody chooses something in the dialogs for files, and has something in the clipboard.
     pub picks: Cell<bool>,
+    /// What is chosen when it is about a single file, from the folder where the dialog begins.
+    pub pick: RefCell<String>,
+    /// The last file that Windows was to open.
+    pub opened: RefCell<PathBuf>,
     /// What goes on in the window while Windows runs a loop of its own: for such a dialog, or (true) while something is
     /// being dragged.
     pub meanwhile: RefCell<Option<Rc<dyn Fn(bool)>>>,
@@ -55,6 +59,8 @@ impl Default for StageHost {
             registry: RefCell::default(),
             shared_registry: Cell::default(),
             picks: Cell::default(),
+            pick: RefCell::default(),
+            opened: RefCell::default(),
             meanwhile: RefCell::default(),
             posted: Arc::default(),
         }
@@ -103,6 +109,14 @@ impl Host for StageHost {
         self.go_on(false);
         self.asked_for_folder.set(self.asked_for_folder.get() + 1);
         Some("D:\\Backups".into())
+    }
+    fn pick_file(&self, _: &str, start: &Path) -> Option<PathBuf> {
+        self.go_on(false);
+        self.picks.get().then(|| start.join(&*self.pick.borrow()))
+    }
+    fn open_file(&self, file: &Path) -> bool {
+        *self.opened.borrow_mut() = file.into();
+        true
     }
     fn pick_files(&self) -> Vec<PathBuf> {
         self.picked(&["S:\\x\\Größe.txt", "S:\\x\\b.zip"])

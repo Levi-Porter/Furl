@@ -8,6 +8,7 @@ use super::zip::ZipDirectory;
 use super::{Originals, Receiver, borrowed, windows, zip_archive};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::io::File;
+use crate::archive::program::archive_behind;
 use crate::base::{Fault, Res};
 use crate::{Errc, StopToken};
 
@@ -76,7 +77,8 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Other
     let file = File::open(path)?;
     let seven = SevenZip::get();
     let mut head = [0; 6];
-    file.read_at(0, &mut head)?;
+    // programs that unpack themselves are what lies in them
+    file.read_at(archive_behind(&file)?.map_or(0, |b| b.start), &mut head)?;
     let mut rare = false;
     let mut no_directory = !Volumes::is_in_parts(path); // several parts can do without
     if let Some(directory) = ZipDirectory::read(&file) {

@@ -63,6 +63,70 @@ fn exit_codes() {
     assert_eq!(run(&["a", "a.furl", "missing.txt"]).0, 1);
 }
 
+/// The real `Furl.sfx`, if it lies beside the program: `build.ps1` and the tests on GitHub put it there.
+#[test]
+fn archives_that_unpack_themselves() {
+    let module = Path::new(env!("CARGO_BIN_EXE_furl")).with_file_name("Furl.sfx");
+    if !module.exists() {
+        return println!("There is no {}", module.display());
+    }
+    let s = Scratch::new("cli-self");
+    save(s.join("in/one.txt"), "one");
+    save(s.join("in/deep/zwei Käfer 🐞.txt"), "two");
+    save(s.join("more.txt"), "more");
+    let run = |args: &[&str]| furl(s.path(), args);
+    let start = |name: &str, args: &[&str]| {
+        let mut program = Command::new(s.join(name)).args(args).current_dir(s.path()).spawn().unwrap();
+        for _ in 0..1200 {
+            if let Some(done) = program.try_wait().unwrap() {
+                return done.code().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        _ = program.kill(); // perhaps it shows a message, which nobody will close
+        panic!("{name} {args:?} does not come to an end");
+    };
+    assert_eq!(run(&["a", "a.furl.exe", "in", "more.txt", "-c", "Hello"]).0, 0);
+    assert_eq!(run(&["a", "-sfx", "b.furl", "in", "--open", "in\\ONE.txt", "-p", "secret"]).0, 0);
+    assert!(s.join("b.furl.exe").exists() && !s.join("b.furl").exists());
+    // a whole name that somebody has typed stays, others get the usual end
+    assert_eq!(run(&["a", "-sfx", "c", "in", "-q"]).0 + run(&["a", "-sfx", "My setup.EXE", "in", "-q"]).0, 0);
+    assert!(s.join("c.furl.exe").exists() && s.join("My setup.EXE").exists());
+    assert_eq!(start("My setup.EXE", &["-s", "-o", "mine"]), 0);
+    let about = run(&["i", "a.furl.exe"]).1;
+    assert!(about.contains("Furl, self-extracting") && about.contains("Hello"), "{about}");
+    let about = run(&["i", "b.furl.exe", "-p", "secret"]).1;
+    assert!(about.contains("in/one.txt when it has unpacked itself"), "{about}");
+    assert_eq!(run(&["t", "a.furl.exe"]).0, 0);
+
+    // several things get a folder of their own, a single one brings its own along
+    assert_eq!(start("a.furl.exe", &["-s"]), 0);
+    let names = |folder: &str| files_in(&s.join(folder)).into_keys().collect::<Vec<_>>();
+    assert_eq!(names("a"), ["in/deep/zwei Käfer 🐞.txt", "in/one.txt", "more.txt"]);
+    assert_eq!(start("a.furl.exe", &["/s", "-omore.txt\\below"]), 1, "where no folder can be");
+    assert_eq!(start("a.furl.exe", &["-odd", "-s", "-what"]), 2, "a switch that does not exist");
+    assert_eq!(start("b.furl.exe", &["-s", "-o", "to"]), 3, "no password");
+    assert_eq!(start("b.furl.exe", &["-s", "-o", "to", "-pwrong"]), 3, "a wrong one");
+    assert!(!s.join("to").exists());
+    assert_eq!(start("b.furl.exe", &["-s", "-d", "to here", "-p", "secret"]), 0);
+    assert_eq!(names("to here"), ["in/deep/zwei Käfer 🐞.txt", "in/one.txt"]);
+
+    // it is still a program when something has changed, and does not pass over damage
+    assert_eq!(run(&["d", "a.furl.exe", "in/one.txt"]).0, 0);
+    assert_eq!(start("a.furl.exe", &["-s", "-o", "again"]), 0);
+    assert_eq!(names("again"), ["in/deep/zwei Käfer 🐞.txt", "more.txt"]);
+    let mut bytes = furl_tests::load(s.join("a.furl.exe"));
+    let at = std::fs::metadata(&module).unwrap().len() as usize + 70;
+    bytes[at] ^= 1;
+    save(s.join("bad.furl.exe"), bytes);
+    assert_eq!(start("bad.furl.exe", &["-s", "-o", "bad"]), 1);
+    // what is no archive that unpacks itself does not become one
+    std::fs::copy(&module, s.join("plain.exe")).unwrap();
+    assert_eq!(run(&["a", "plain.exe", "more.txt"]).0, 1);
+    assert_eq!(furl_tests::load(s.join("plain.exe")), furl_tests::load(&module));
+    assert_eq!(run(&["a", "x.furl", "in", "--open", "in/one.txt"]).0, 2);
+}
+
 /// Old programs wrote names in the letters of the command line, and passwords in those of Windows. Neither the manifest nor
 /// anything else in the program may change what these are.
 #[test]

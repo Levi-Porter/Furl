@@ -135,6 +135,20 @@ is not the methods that were behind, but how far they saw. All sizes are of this
 - **Comparing.** Equal fingerprints of 128 bits are equal contents, so only what lies around a repeat has to be compared. In a mapped file, where every
   page that is looked at has a price, this and the small steps save a fifth of the time in the system.
 
+## The program in front of self-extracting archives
+
+`Furl.sfx` is Furl's own small window with the decoders. Every such archive has it inside, so its size counts: 7-Zip's has 214 KB, WinRAR's 481 KB.
+
+- The decoders alone, with what every Rust program has: 1,049 KB optimised for speed, 992 at level 2, 806 for size (`s`). For size they unpack up to 6 %
+  slower, because the hot loops are written out anyway. The rest is as small as possible (`z`): 66 KB less than with `s`.
+- All of the app in there: 4.1 MB. With every way to unneeded pages cut off where it branches: 2.0 MB, and 1.6 without settings on the disk,
+  Explorer, dragging and the pages behind an open archive. Of these, 195 KB tell how to unwind the stack, 106 are what the models for programs
+  begin with.
+- A plain dialog of Windows would save about half a megabyte, but does not know dark mode, large screens or the roll.
+- To pack the program itself, as some do, was not even tried: virus scanners take that for what malware does.
+- Windows' `d3d11.dll` takes `dxgi.dll` from the folder of the program if there is one, whatever the linker has been told (`/DEPENDENTLOADFLAG`). So the
+  graphics libraries are only loaded after the program has forbidden that. Tried with fakes of all 4,047 libraries of System32 beside it.
+
 ## Speed
 
 - Stereo sound packed with either channel first: 0.3 % between them for single files, up to 30 % for a megabyte of a tar file. The filter that predicts

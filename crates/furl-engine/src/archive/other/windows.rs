@@ -182,7 +182,8 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
         a.damage = corrupt();
     }
     info.damaged = a.damage.is_some();
-    if info.damaged || Volumes::is_in_parts(path) {
+    // or what else there is would get lost
+    if info.damaged || Volumes::is_in_parts(path) || Volumes::single(path)?.without_program()?.has_program() {
         info.can_change = false;
     }
     a.catalog.finish();

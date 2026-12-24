@@ -29,7 +29,15 @@ jobs:
       # The dev profile is too slow for the codecs. The usual folder for temporary files has a short name there (RUNNER~1), and
       # tests compare paths.
       - name: Tests
-        run: cargo test --locked --profile quick
+        shell: pwsh
+        run: |
+          # what self-extracting archives begin with, for the test of the command line tool that starts one
+          cargo build --locked --profile quick -p furl-app --features extractor --target-dir target/extractor
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force target/quick | Out-Null
+          Copy-Item target/extractor/quick/FurlApp.exe target/quick/Furl.sfx
+          cargo test --locked --profile quick
+          if ($LASTEXITCODE) { exit 1 }
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -49,4 +57,6 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
           cargo clippy --locked --workspace --all-targets --features furl-app/mock,furl-tests/fuzz -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked -p furl-app --all-targets --features extractor -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
