@@ -173,6 +173,9 @@ than 5 s, and its title carries the percentage. Cancel says "Cancelling..." and 
 before, filled in as it was, with the message "Cancelled. No archive was left behind." Escape asks first once a job has run for
 more than 5 s.
 
+A new archive only replaces a file when somebody has said so. If another one with its name has appeared in the meantime, that one stays and the
+new archive gets a number; the result says which.
+
 From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, "What
 could be read is in Harbour, but something may be missing", and `Show in folder`. Files dragged out come as far as they
 could be read, with a short message about the rest. A single damaged file is not opened; a message says why.
@@ -194,9 +197,11 @@ coming in, "Looking inside..." or "Looking at the files...".
 Finished: the same headline and summary as in the job view, `Show in folder` and `Done`. Then the window closes by itself, after a
 second unless the settings say otherwise ("Small window closes after": 0 s, 1 s, 3 s, 5 s, Never; 0 is a quarter of a second, so that the
 end can be seen). A thin line along the lower edge shows how much time is left. Moving the pointer over the window stops
-that. If files were skipped or something went wrong it stays open.
+that, and so does going around with Tab. If files were skipped or something went wrong it stays open, and grows to show which files and why, or
+the details of the error.
 
-"Furl into an archive..." asks for more, so it opens New archive in a window of the usual size. That one closes by itself in the same way.
+"Furl into an archive..." asks for more, so it opens New archive in a window of the usual size. When all went well that one closes by itself in
+the same way. After an error, or when somebody cancels, the form is back with everything in it.
 
 ### Settings (sheet)
 Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use
@@ -206,7 +211,7 @@ kinds, and when the small window closes. Changes apply at once.
 The Explorer entries are "Furl here" and "Furl into an archive..." on files and folders, "Unfurl here", "Unfurl to..." and "Test archive"
 on `.furl` files. "Furl here" asks nothing: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
 level is that from the settings, its kind the one chosen last. Several selected files become one archive, although Explorer starts Furl once
-for each. Switching off removes exactly what was written.
+for each: the first one waits a moment for more. Switching off removes exactly what was written.
 
 In a copy that came with the installer the switches count for everybody who uses the PC. Their tooltip says so, and Windows asks for permission. If
 that is refused the switch goes back, with the message "Windows did not allow that change." In any other copy they count for this user only,
