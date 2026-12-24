@@ -102,6 +102,8 @@ pub struct Options {
     /// Tests: even when transparency effects are off.
     pub force_mica: bool,
     pub settings: Option<PathBuf>,
+    /// Another key of the registry than "Software", for trying things out.
+    pub below: Option<String>,
     /// Without it nobody looks for new versions: tests stay off the network.
     pub updates: Option<MakeUpdates>,
 }
@@ -320,9 +322,13 @@ impl Window {
             f(&listener);
         }
     }
+    fn software(&self, of_everybody: bool) -> Software {
+        let all = if of_everybody { Software::of_everybody() } else { Software::of_user() };
+        all.below(self.options.below.as_deref())
+    }
     /// Versions up to 1.1 have written to the registry in another way, and only for the user.
     fn renew_explorer(&self, settings: &mut Settings) {
-        let mut store = Software::of_user();
+        let mut store = self.software(false);
         let wish = explorer::take_over(&mut store, &mut settings.old_records);
         // For everybody the installer has done that.
         if !is_installed_copy() {
@@ -1316,17 +1322,17 @@ impl Host for Window {
         if self.options.test {
             return ExplorerWish::default();
         }
-        let store = if self.explorer_is_shared() { Software::of_everybody() } else { Software::of_user() };
-        explorer::state(&store, &platform::own_path())
+        explorer::state(&self.software(self.explorer_is_shared()), &platform::own_path())
     }
     fn set_explorer(&self, wish: ExplorerWish) -> bool {
         if self.options.test {
             return false;
         }
         if self.explorer_is_shared() {
-            return platform::run_as_administrator(self.hwnd.get(), &format!("--register \"{}\"", wish.text()));
+            let below = self.options.below.as_ref().map_or(String::new(), |key| format!(" --below \"{key}\""));
+            return platform::run_as_administrator(self.hwnd.get(), &format!("--register \"{}\"{below}", wish.text()));
         }
-        let done = explorer::apply(&mut Software::of_user(), wish, &platform::own_path());
+        let done = explorer::apply(&mut self.software(false), wish, &platform::own_path());
         explorer::notify();
         done
     }

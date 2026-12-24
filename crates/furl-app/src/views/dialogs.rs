@@ -352,6 +352,8 @@ pub struct Details {
     copy: Rc<Button>,
     open: Cell<bool>,
     centred: Cell<bool>,
+    /// It is opened or closed.
+    pub on_size: Handler,
 }
 impl Details {
     pub fn new(text: String) -> Rc<Self> {
@@ -362,6 +364,7 @@ impl Details {
             copy: Button::new("Copy", Icon::Copy, Look::Ghost),
             open: Cell::default(),
             centred: Cell::default(),
+            on_size: Handler::default(),
         });
         let me = Rc::downgrade(&details);
         details.add(details.toggle.clone()).set_tag("toggle-details");
@@ -378,6 +381,7 @@ impl Details {
         self.toggle.set_icon(if on { Icon::ChevronUp } else { Icon::ChevronDown });
         self.copy.show(on);
         self.relayout();
+        self.on_size.call();
     }
     /// The closed link in the middle instead of on the left.
     pub fn set_centred(&self) {

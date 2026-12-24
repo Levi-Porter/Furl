@@ -102,7 +102,7 @@ pub fn photo(arguments: &[String]) -> i32 {
     let mut rest = arguments.iter().filter(|a| *a != "--mica").cloned();
     let Some(out) = rest.next() else { return 2 };
     let Some(window) = Window::create(Options { test: true, force_mica: mica, ..Default::default() }) else { return 1 };
-    window.app().run_command_line(&rest.collect::<Vec<_>>());
+    window.app().run_command_line(&rest.map(Into::into).collect::<Vec<_>>());
     window.show(SW_SHOWNOACTIVATE);
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1500) {

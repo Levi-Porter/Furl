@@ -15,7 +15,9 @@ mod update;
 mod views;
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -58,7 +60,7 @@ enum Collected {
     Alone,
 }
 impl Collector {
-    fn of(verb: &str, paths: &[String]) -> Collected {
+    fn of(verb: &str, paths: &[OsString]) -> Collected {
         let (mutex, mark) = match verb {
             "--create-here" => (w!("Local\\FurlCollectsFilesHere"), w!("FurlCollectingHere")),
             _ => (w!("Local\\FurlCollectsFiles"), w!("FurlCollecting")),
@@ -80,9 +82,10 @@ impl Collector {
         }
         Collected::Alone
     }
-    fn send(mark: PCWSTR, paths: &[String]) -> bool {
-        let full = |p: &String| std::path::absolute(p).map_or_else(|_| p.clone(), |p| p.display().to_string());
-        let text: Vec<u16> = paths.iter().map(|p| full(p) + "\n").collect::<String>().encode_utf16().collect();
+    fn send(mark: PCWSTR, paths: &[OsString]) -> bool {
+        let full = |p: &OsString| std::path::absolute(p).map_or_else(|_| p.clone(), PathBuf::into_os_string);
+        let line = |p: &OsString| full(p).encode_wide().chain([u16::from(b'\n')]).collect::<Vec<_>>();
+        let text: Vec<u16> = paths.iter().flat_map(line).collect();
         let data = COPYDATASTRUCT { dwData: 1, cbData: text.len() as u32 * 2, lpData: text.as_ptr() as _ };
         let mut after = None;
         unsafe {
@@ -138,7 +141,7 @@ fn collect(window: &Rc<Window>, collector: Collector, gathers: bool) {
 }
 
 /// Takes "--name value" out of the arguments.
-fn take(arguments: &mut Vec<String>, name: &str) -> Option<String> {
+fn take(arguments: &mut Vec<OsString>, name: &str) -> Option<OsString> {
     let i = arguments.iter().position(|a| a == name).filter(|i| i + 1 < arguments.len())?;
     arguments.remove(i);
     Some(arguments.remove(i))
@@ -188,8 +191,9 @@ fn close_others(exe: &Path) {
 }
 /// What the installer wants, and the switches in the settings of an installed copy: always for everybody. `below`: another
 /// place in the registry, for its test. Nothing if it is about something else.
-fn for_everybody(verb: &str, more: &[String], settings: Option<&Path>, below: Option<&str>) -> Option<i32> {
-    let wish = more.first().map_or("", String::as_str);
+fn for_everybody(verb: &str, more: &[OsString], settings: Option<&Path>, below: Option<&str>) -> Option<i32> {
+    let more: Vec<&str> = more.iter().filter_map(|a| a.to_str()).collect();
+    let wish = more.first().copied().unwrap_or("");
     let mut store = Software::of_everybody().below(below);
     Some(match verb {
         "--register" => {
@@ -203,7 +207,7 @@ fn for_everybody(verb: &str, more: &[String], settings: Option<&Path>, below: Op
         "--state" => old_copy::as_number(explorer::state_of_any_version(&store, &own_path())),
         "--leave-old-copy" => {
             // the test has a copy of another name
-            let (entry, name) = if let [entry, name] = more { (&entry[..], &name[..]) } else { (ENTRY, "Furl") };
+            let (entry, name) = if let [entry, name] = more[..] { (entry, name) } else { (ENTRY, "Furl") };
             let environment = below.map_or("Environment".into(), |key| format!("{key}\\Environment"));
             old_copy::leave_for_installer(entry, name, &Settings::load(settings), &environment)
         }
@@ -225,16 +229,19 @@ fn make_updates(changed: Changed) -> Rc<dyn Updates> {
 }
 
 fn run() -> i32 {
-    let mut arguments: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let text = |a: &OsString| a.to_string_lossy().into_owned();
     #[cfg(feature = "dev")]
-    if let Some(code) = arguments.first().cloned().and_then(|verb| dev::run(&verb, &arguments[1..])) {
+    if let Some(verb) = arguments.first().map(text)
+        && let Some(code) = dev::run(&verb, &arguments[1..].iter().map(text).collect::<Vec<_>>())
+    {
         return code;
     }
     // for trying things out without touching the real ones
     let settings = take(&mut arguments, "--settings").map(PathBuf::from).or_else(Settings::default_file);
     let warp = arguments.iter().position(|a| a == "--warp").map(|i| arguments.remove(i));
-    let below = take(&mut arguments, "--below");
-    let verb = arguments.first().cloned().unwrap_or_default();
+    let below = take(&mut arguments, "--below").as_ref().map(text);
+    let verb = arguments.first().map(text).unwrap_or_default();
     let more = arguments.get(1..).unwrap_or_default();
     if let Some(code) = for_everybody(&verb, more, settings.as_deref(), below.as_deref()) {
         return code;
@@ -251,7 +258,8 @@ fn run() -> i32 {
     }
     // Jobs keep every core busy on purpose; the window must stay smooth meanwhile. It uses next to nothing itself.
     _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    let options = Options { software: warp.is_some(), settings, updates: Some(make_updates), ..Default::default() };
+    let options =
+        Options { software: warp.is_some(), settings, below, updates: Some(make_updates), ..Default::default() };
     let Some(window) = Window::create(options) else {
         let text = w!("Furl could not open its window. Restart Windows and try again.");
         unsafe { MessageBoxW(None, text, w!("Furl"), MB_ICONERROR) };

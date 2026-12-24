@@ -194,6 +194,21 @@ pub struct JobView {
 impl JobView {
     /// What the small window has below its title bar.
     pub const SMALL: Size = size(460.0, 168.0);
+    /// What the small window grows by to show what was left out, or the details of an error.
+    pub fn wants_more(&self) -> Size {
+        const MOST: usize = 6;
+        const WIDER: f32 = 120.0;
+        if !self.small || self.running() {
+            return Size::default();
+        }
+        if let Some(details) = &*self.details.borrow() {
+            return size(0.0, details.measure(Self::SMALL.w - 40.0).h + 8.0);
+        }
+        match self.skipped.count().min(MOST) {
+            0 => Size::default(),
+            rows => size(WIDER, rows as f32 * 32.0 + 8.0 + 14.0),
+        }
+    }
 
     pub fn new(app: &Weak<App>, plan: &JobPlan, small: bool) -> Rc<Self> {
         let w = &plan.work;
@@ -393,6 +408,7 @@ impl JobView {
         let first = self.buttons.borrow()[0].clone();
         self.ui().focus(Some(&(first as Rc<dyn Widget>)), false);
         self.relayout();
+        self.ui().on_structure.call(); // the small window may need another size now
     }
     fn folder(&self) -> String {
         let name = name_of(&self.destination);
@@ -421,12 +437,14 @@ impl JobView {
         let mut t = self.texts.borrow_mut();
         (t.headline, t.spoken, t.summary) = (headline.into(), headline.into(), summary);
         drop(t);
-        if !self.small {
-            let details = self.add(Details::new(error_details(e)));
-            details.set_tag("details");
+        let details = self.add(Details::new(error_details(e)));
+        details.set_tag("details");
+        if self.small {
+            details.on_size.set(when(&self.me, |view: &Self| view.ui().on_structure.call()));
+        } else {
             details.set_centred();
-            *self.details.borrow_mut() = Some(details);
         }
+        *self.details.borrow_mut() = Some(details);
     }
     fn succeed(&self, s: &Stats) {
         let (files, time) = (format::plural(s.files.into(), "file", "files"), format::seconds(s.seconds));
@@ -501,7 +519,8 @@ impl JobView {
             seconds,
             self.id(),
             when(&self.me, |view: &Self| {
-                if !view.held.get() {
+                // the mouse stops it at once; whoever goes around with the keyboard needs the window as well
+                if !view.held.get() && !view.ui().focus_visible() {
                     view.leave();
                 }
             }),
@@ -521,6 +540,14 @@ impl JobView {
         r.cut_bottom(16.0, 0.0);
         let mut row = r.cut_bottom(32.0, 0.0);
         let mut p = Places::default();
+        let mut more = r.cut_bottom(self.wants_more().h, 0.0);
+        more.cut_bottom(if more.h > 0.0 { 14.0 } else { 0.0 }, 0.0);
+        if let Some(details) = &*self.details.borrow() {
+            details.place(rect(more.x, more.y, more.w, details.measure(more.w).h));
+        } else if more.h > 0.0 {
+            p.skipped_card = more;
+            self.skipped.place(more.inset_by(0.0, 4.0));
+        }
         let mut upper = r;
         p.stage = upper.cut_left(SMALL_ROLL + 30.0, 14.0).middle(SMALL_ROLL + 30.0, SMALL_ROLL);
         let running = self.running();
@@ -726,7 +753,11 @@ impl JobView {
             let mut line = p.subject;
             c.icon(line.cut_left(18.0, 8.0), icon, c[ink]);
             c.text(line, &self.headline(), Type::BodyStrong.tabular(), c[Tok::Text1]);
-            c.text_top(p.summary, &self.small_summary(), Type::Row.wrapped().tabular(), c[Tok::Text2]);
+            c.text_top(p.summary, &self.whole_summary(), Type::Row.wrapped().tabular(), c[Tok::Text2]);
+            if p.skipped_card.h > 0.0 {
+                c.fill(p.skipped_card, c[Tok::Surface1], 10.0);
+                c.stroke(p.skipped_card, c[Tok::Line], 10.0);
+            }
             let closing = c.follow(&self.closing);
             if closing > 0.0 {
                 let r = self.rect();
@@ -735,7 +766,7 @@ impl JobView {
         }
         self.paint_children(c);
     }
-    fn small_summary(&self) -> String {
+    fn whole_summary(&self) -> String {
         match self.skipped.count() as u64 {
             0 => self.summary(),
             n => format!("{}. {} skipped.", self.summary(), format::plural(n, "file was", "files were")),
@@ -862,8 +893,12 @@ impl Widget for JobView {
         Role::Progress
     }
     fn label(&self) -> String {
-        let t = self.texts.borrow();
-        if self.running() { format!("{} {}", t.spoken, self.subject) } else { format!("{}. {}", t.spoken, t.summary) }
+        let spoken = self.texts.borrow().spoken.clone();
+        if self.running() {
+            format!("{spoken} {}", self.subject)
+        } else {
+            format!("{spoken}. {}", self.whole_summary())
+        }
     }
     fn value(&self) -> String {
         self.headline()

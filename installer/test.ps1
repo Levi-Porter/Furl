@@ -36,6 +36,21 @@ function Start-Setup([string]$file, [string[]]$more = @()) {
 }
 function Install([string[]]$more = @()) { Start-Setup "$work\Furl-Setup.exe" $more }
 function Install-Old([string[]]$more = @()) { Start-Setup "$work\Furl-Setup-Old.exe" $more }
+# As the app does it when it updates itself.
+function Update {
+    $p = Start-Process "$work\Furl-Setup.exe" -ArgumentList '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', "/LOG=`"$work\setup.log`"" -PassThru
+    $p.WaitForExit()
+    if ($p.ExitCode) { throw "The update ended with $($p.ExitCode)" }
+}
+# The window of a copy that somebody else has started, or nothing.
+function Find-App($copy) {
+    $script:found = $null
+    [void](Wait-Until 20 {
+        $script:found = Get-Process FurlApp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$($copy.App)\*" -and $_.MainWindowHandle -ne 0 }
+        $script:found
+    })
+    $script:found
+}
 function Uninstall($copy) {
     if (!(Test-Path "$($copy.App)\unins000.exe")) { return }
     Start-Setup "$($copy.App)\unins000.exe"
@@ -137,9 +152,10 @@ $tests = [ordered]@{
         Install '/TASKS="menu,desktopicon"'
         Check 'the boxes count when they are there' ((Read-State) -eq 4 -and (Test-Path $desktop)) (Read-State)
         $app = Start-App $new
-        Install '/CLOSEAPPLICATIONS'
+        Update
         Check 'an update closes the app' $app.HasExited
-        $app = Start-App $new
+        $app = Find-App $new
+        Check 'and opens it again' ($null -ne $app)
         Uninstall $new
         Check 'the uninstaller does, too' $app.HasExited
         Test-Gone $new
@@ -150,8 +166,9 @@ $tests = [ordered]@{
         Install-Old '/TASKS="path,desktopicon"'
         Write-OldMenu
         $app = Start-App $old
-        Install
+        Update
         Check 'the old one has closed itself' $app.HasExited
+        Check 'and the new one is open' ($null -ne (Find-App $new))
         $left = @($old.App, $old.Entry, $oldDesktop, "$($old.Registry)\Classes\*" | Where-Object { Test-Path -LiteralPath $_ })
         Check 'and is gone with all it had' (!$left) ($left -join ', ')
         Check 'PATH has moved' ((Read-Path $old) -in 'C:\Mine', 'C:\Mine;' -and (Read-Path $new) -eq "C:\Tools;$($new.App)") "$(Read-Path $old) $(Read-Path $new)"

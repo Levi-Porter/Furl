@@ -2,7 +2,17 @@
 //! thread that has made it.
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread::ThreadId;
+
+use windows::Win32::Foundation::E_UNEXPECTED;
+use windows::core::Result;
+
+/// For functions that Windows calls. A mistake inside cannot unwind through its code, so that would be the end of the
+/// program; this way it is an ordinary error for whoever has called, and a line in the crash log.
+pub fn guarded<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
+}
 
 /// Belongs to the thread that made it. Any other one that tries to look at it panics.
 pub struct Here<T> {

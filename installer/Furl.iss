@@ -25,12 +25,15 @@
   ; where Windows lists the old copy, and the name of its folder
   #define OldCopy " ""Software\Microsoft\Windows\CurrentVersion\Uninstall\" + Id + "_is1"" """ + AppName + """"
   #define More " --below Software\FurlTest --settings """ + Test + "\settings.json"""
+  ; what the others write into those is not for the app that is started after an update
+  #define ForApp " --below Software\FurlTest --settings """ + Test + "\app.json"""
 #else
   #define AppName "Furl"
   #define Id "{E6A8C772-4A80-4EC4-AA5F-BCE8049E0667}"
   #define EnvironmentKey "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
   #define OldCopy ""
   #define More ""
+  #define ForApp ""
 #endif
 
 [Setup]
@@ -99,8 +102,6 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#ExeNa
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "ms-settings:defaultapps?registeredAppMachine={#AppName}"; Description: "Choose which archives always open with Furl (settings of Windows)"; Flags: shellexec nowait postinstall skipifsilent unchecked runasoriginaluser; Tasks: open
-; after an update
-Filename: "{app}\{#ExeName}"; Parameters: "--updated"; Flags: nowait skipifnotsilent runasoriginaluser; Check: WasThere
 #endif
 
 [UninstallRun]
@@ -141,6 +142,12 @@ end;
 function WasThere: Boolean;
 begin
   Result := (Before <> '') or (Old <> 0);
+end;
+
+// Whether the app has started this to update itself (crates\furl-app\src\update\installer.rs).
+function IsUpdate: Boolean;
+begin
+  Result := WizardSilent and WasThere and (Pos('/VERYSILENT', Uppercase(GetCmdTail)) = 0);
 end;
 
 // Whether somebody has said what he wants. An update does not ask, so it leaves everything as it is.
@@ -281,6 +288,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   App, Wanted: String;
+  Code: Integer;
 begin
   if CurStep <> ssPostInstall then
     exit;
@@ -303,6 +311,14 @@ begin
     SetDesktopIcon(Old and OnDesktop <> 0);
   end;
   Ask(App, '--register "' + Wanted + '"', False);
+  // It opens again. An entry of [Run] would be too early: Setup looks at those before it comes here, and only here it
+  // turns out whether there was an old copy.
+  if IsUpdate then
+    try
+      ExecAsOriginalUser(App, '--updated{#ForApp}', '', SW_SHOWNORMAL, ewNoWait, Code);
+    except
+      Log('The app did not open again: ' + GetExceptionMessage);
+    end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

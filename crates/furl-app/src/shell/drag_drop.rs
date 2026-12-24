@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::*;
 use windows::core::*;
 use windows_core::implement;
 
-use crate::base::here::Here;
+use crate::base::here::{Here, guarded};
 use crate::gfx::device::Image;
 use crate::ui::host::DragOut;
 
@@ -112,43 +112,51 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(
         &self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let files = dropped_files(data.as_ref());
-        self.0.wanted.set(!files.is_empty() && (self.0.calls.enter)(files));
-        let effect = self.0.effect(effect);
-        if let Some(helper) = &self.0.helper {
-            _ = unsafe { helper.DragEnter(self.0.window, data.as_ref(), &pixel(at), effect) };
-        }
-        Ok(())
+        guarded(|| {
+            let files = dropped_files(data.as_ref());
+            self.0.wanted.set(!files.is_empty() && (self.0.calls.enter)(files));
+            let effect = self.0.effect(effect);
+            if let Some(helper) = &self.0.helper {
+                _ = unsafe { helper.DragEnter(self.0.window, data.as_ref(), &pixel(at), effect) };
+            }
+            Ok(())
+        })
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let effect = self.0.effect(effect);
-        if let Some(helper) = &self.0.helper {
-            _ = unsafe { helper.DragOver(&pixel(at), effect) };
-        }
-        if self.0.wanted.get() {
-            (self.0.calls.over)(pixel(at));
-        }
-        Ok(())
+        guarded(|| {
+            let effect = self.0.effect(effect);
+            if let Some(helper) = &self.0.helper {
+                _ = unsafe { helper.DragOver(&pixel(at), effect) };
+            }
+            if self.0.wanted.get() {
+                (self.0.calls.over)(pixel(at));
+            }
+            Ok(())
+        })
     }
     fn DragLeave(&self) -> Result<()> {
-        if let Some(helper) = &self.0.helper {
-            _ = unsafe { helper.DragLeave() };
-        }
-        self.0.wanted.set(false);
-        (self.0.calls.leave)();
-        Ok(())
+        guarded(|| {
+            if let Some(helper) = &self.0.helper {
+                _ = unsafe { helper.DragLeave() };
+            }
+            self.0.wanted.set(false);
+            (self.0.calls.leave)();
+            Ok(())
+        })
     }
     fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let effect = self.0.effect(effect);
-        if let Some(helper) = &self.0.helper {
-            _ = unsafe { helper.Drop(data.as_ref(), &pixel(at), effect) };
-        }
-        if self.0.wanted.replace(false) {
-            (self.0.calls.drop)(dropped_files(data.as_ref()));
-        } else {
-            (self.0.calls.leave)();
-        }
-        Ok(())
+        guarded(|| {
+            let effect = self.0.effect(effect);
+            if let Some(helper) = &self.0.helper {
+                _ = unsafe { helper.Drop(data.as_ref(), &pixel(at), effect) };
+            }
+            if self.0.wanted.replace(false) {
+                (self.0.calls.drop)(dropped_files(data.as_ref()));
+            } else {
+                (self.0.calls.leave)();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -233,16 +241,18 @@ impl Dragged {
 }
 impl IDataObject_Impl for DragData_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
-        let format = unsafe { &*format };
-        if format.tymed & HGLOBAL_KIND != 0 {
-            if format.cfFormat == FILES.cfFormat {
-                return self.0.files();
+        guarded(|| {
+            let format = unsafe { &*format };
+            if format.tymed & HGLOBAL_KIND != 0 {
+                if format.cfFormat == FILES.cfFormat {
+                    return self.0.files();
+                }
+                if format.cfFormat == preferred_effect() {
+                    return memory_with(&DROPEFFECT_COPY.0.to_le_bytes());
+                }
             }
-            if format.cfFormat == preferred_effect() {
-                return memory_with(&DROPEFFECT_COPY.0.to_le_bytes());
-            }
-        }
-        self.0.extra(format).unwrap_or_else(|| failure(DV_E_FORMATETC))
+            self.0.extra(format).unwrap_or_else(|| failure(DV_E_FORMATETC))
+        })
     }
     fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> {
         failure(DV_E_FORMATETC)
@@ -259,17 +269,19 @@ impl IDataObject_Impl for DragData_Impl {
         E_NOTIMPL
     }
     fn SetData(&self, format: *const FORMATETC, medium: *const STGMEDIUM, release: BOOL) -> Result<()> {
-        if !release.as_bool() {
-            return failure(E_NOTIMPL); // the shell always hands its media over
-        }
-        let extra = unsafe { Extra { format: *format, medium: medium.read() } };
-        let mut extras = self.0.extras.borrow_mut();
-        let before = extras.iter().position(|e| e.format.cfFormat == extra.format.cfFormat);
-        let old = before.map(|i| extras.swap_remove(i));
-        extras.push(extra);
-        drop(extras);
-        drop(old);
-        Ok(())
+        guarded(|| {
+            if !release.as_bool() {
+                return failure(E_NOTIMPL); // the shell always hands its media over
+            }
+            let extra = unsafe { Extra { format: *format, medium: medium.read() } };
+            let mut extras = self.0.extras.borrow_mut();
+            let before = extras.iter().position(|e| e.format.cfFormat == extra.format.cfFormat);
+            let old = before.map(|i| extras.swap_remove(i));
+            extras.push(extra);
+            drop(extras);
+            drop(old);
+            Ok(())
+        })
     }
     fn EnumFormatEtc(&self, direction: u32) -> Result<IEnumFORMATETC> {
         if direction != DATADIR_GET.0 as u32 {
@@ -303,15 +315,17 @@ impl IDataObjectAsyncCapability_Impl for DragData_Impl {
         Ok(self.0.busy.get().into())
     }
     fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> Result<()> {
-        self.0.busy.set(false);
-        // The target has its copies now. (Without this call nobody says when they are done; such leftovers are cleared by a
-        // later run.)
-        let folder = self.0.folder.borrow().clone();
-        if let Some(folder) = folder {
-            let clear = move || _ = std::fs::remove_dir_all(folder);
-            _ = std::thread::Builder::new().name("furl clears up".into()).spawn(clear);
-        }
-        Ok(())
+        guarded(|| {
+            self.0.busy.set(false);
+            // The target has its copies now. (Without this call nobody says when they are done; such leftovers are cleared by a
+            // later run.)
+            let folder = self.0.folder.borrow().clone();
+            if let Some(folder) = folder {
+                let clear = move || _ = std::fs::remove_dir_all(folder);
+                _ = std::thread::Builder::new().name("furl clears up".into()).spawn(clear);
+            }
+            Ok(())
+        })
     }
 }
 

@@ -1,7 +1,9 @@
 //! The app itself: which view is showing, what is open, what is running. Knows nothing about windows or messages; those live
 //! behind `Host`.
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -1134,15 +1136,17 @@ impl App {
 
     // ---- command line
 
-    pub fn run_command_line(&self, arguments: &[String]) {
-        let verb = arguments.first().filter(|a| a.starts_with("--")).map_or("", |a| a.as_str());
+    /// Names of files can hold what is no valid Unicode.
+    pub fn run_command_line(&self, arguments: &[OsString]) {
+        let verb = arguments.first().and_then(|a| a.to_str()).filter(|a| a.starts_with("--")).unwrap_or("");
         if verb == "--updated" {
             self.show_home();
             return self.ui.toast(format!("Furl has been updated to {}.", Version::current()), Icon::Check);
         }
         let paths = arguments.iter().skip(usize::from(!verb.is_empty()));
         // Explorer passes a bare drive as D:" because of the closing quote after the backslash.
-        let paths = paths.map(|a| a.replace('"', "")).filter(|a| !a.is_empty());
+        let plain = |a: &OsString| a.encode_wide().filter(|&c| c != u16::from(b'"')).collect::<Vec<u16>>();
+        let paths = paths.map(|a| OsString::from_wide(&plain(a))).filter(|a| !a.is_empty());
         let paths: Vec<PathBuf> = paths.map(|a| std::path::absolute(&a).unwrap_or(a.into())).collect();
         if paths.is_empty() {
             return self.show_home();
@@ -1177,7 +1181,8 @@ impl App {
     }
     /// How large the small window has to be for what is in it, title bar included.
     pub fn small_size(&self) -> Size {
-        let base = size(JobView::SMALL.w, JobView::SMALL.h + TitleBar::HEIGHT);
+        let more = self.view_as::<JobView>().map_or(Size::default(), |v| v.wants_more());
+        let base = size(JobView::SMALL.w + more.w, JobView::SMALL.h + TitleBar::HEIGHT + more.h);
         let top = self.ui.top().map(|o| o as Rc<dyn Widget>);
         let dialog = top.as_ref().and_then(|w| w.as_a::<Dialog>());
         dialog.map_or(base, |d| {

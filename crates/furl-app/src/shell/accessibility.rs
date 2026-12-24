@@ -12,7 +12,7 @@ use windows::core::*;
 use windows_core::implement;
 
 use crate::base::geom::*;
-use crate::base::here::Here;
+use crate::base::here::{Here, guarded};
 use crate::ui::controls::Slider;
 use crate::ui::ui::Ui;
 use crate::ui::widget::{Item, Role, Widget, WidgetExt, next_id};
@@ -358,28 +358,28 @@ macro_rules! both {
                 // Calls arrive on the thread that made this object: the UI thread.
                 Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
             }
-            fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+            fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> { guarded(|| {
                 let (owner, _) = self.0.alive()?;
                 if self.0.key.widget != 0 && self.0.supports(pattern)? {
                     return owner.simple(self.0.key).cast();
                 }
                 nothing()
-            }
-            fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
+            }) }
+            fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> { guarded(|| {
                 self.0.property(property)
-            }
-            fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+            }) }
+            fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> { guarded(|| {
                 let (owner, _) = self.0.alive()?;
                 if self.0.key.widget != 0 {
                     return nothing();
                 }
                 unsafe { UiaHostProviderFromHwnd(owner.window.get()) }
-            }
+            }) }
         }
         impl IRawElementProviderFragment_Impl for $object {
-            fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+            fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> { guarded(|| {
                 self.0.navigate(direction)
-            }
+            }) }
             fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
                 let Key { widget, item } = self.0.key;
                 if widget == 0 {
@@ -388,19 +388,19 @@ macro_rules! both {
                 let id = [UiaAppendRuntimeId as i32, widget as i32, item.map_or(i32::MAX, |i| i as i32)];
                 array(VT_I4, &id.each_ref().map(|part| (part as *const i32).cast()))
             }
-            fn BoundingRectangle(&self) -> Result<UiaRect> {
+            fn BoundingRectangle(&self) -> Result<UiaRect> { guarded(|| {
                 let (owner, ui) = self.0.alive()?;
                 Ok(owner.screen_rect(&ui, self.0.key))
-            }
+            }) }
             fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
                 nothing()
             }
-            fn SetFocus(&self) -> Result<()> {
+            fn SetFocus(&self) -> Result<()> { guarded(|| {
                 self.0.focus()
-            }
-            fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+            }) }
+            fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> { guarded(|| {
                 Ok(Root(self.0.alive()?.0.node(Key::default())).into())
-            }
+            }) }
         }
     )*};
 }
@@ -408,89 +408,100 @@ both!(Root_Impl Element_Impl);
 
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
-        let (owner, ui) = self.0.alive()?;
-        let mut at = Key::default();
-        loop {
-            let inside = |&key: &Key| {
-                let r = owner.screen_rect(&ui, key);
-                x >= r.left && y >= r.top && x < r.left + r.width && y < r.top + r.height
-            };
-            match owner.children(&ui, at).into_iter().find(inside) {
-                Some(deeper) => at = deeper,
-                None => return Ok(owner.fragment(at)),
+        guarded(|| {
+            let (owner, ui) = self.0.alive()?;
+            let mut at = Key::default();
+            loop {
+                let inside = |&key: &Key| {
+                    let r = owner.screen_rect(&ui, key);
+                    x >= r.left && y >= r.top && x < r.left + r.width && y < r.top + r.height
+                };
+                match owner.children(&ui, at).into_iter().find(inside) {
+                    Some(deeper) => at = deeper,
+                    None => return Ok(owner.fragment(at)),
+                }
             }
-        }
+        })
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let (owner, ui) = self.0.alive()?;
-        let key = focus_key(&ui);
-        if key.widget == 0 { nothing() } else { Ok(owner.fragment(key)) }
+        guarded(|| {
+            let (owner, ui) = self.0.alive()?;
+            let key = focus_key(&ui);
+            if key.widget == 0 { nothing() } else { Ok(owner.fragment(key)) }
+        })
     }
 }
 
 impl IInvokeProvider_Impl for Element_Impl {
     fn Invoke(&self) -> Result<()> {
-        self.0.invoke()
+        guarded(|| self.0.invoke())
     }
 }
 impl IToggleProvider_Impl for Element_Impl {
     fn Toggle(&self) -> Result<()> {
-        self.0.invoke()
+        guarded(|| self.0.invoke())
     }
     fn ToggleState(&self) -> Result<ToggleState> {
-        Ok(if self.0.widget()?.checked() == Some(true) { ToggleState_On } else { ToggleState_Off })
+        guarded(|| Ok(if self.0.widget()?.checked() == Some(true) { ToggleState_On } else { ToggleState_Off }))
     }
 }
 impl IValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: &PCWSTR) -> Result<()> {
-        let w = self.0.widget()?;
-        if w.role() != Role::Edit {
-            return failure(UIA_E_INVALIDOPERATION);
-        }
-        let text = if value.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { value.as_wide() }) };
-        w.set_value(&text);
-        Ok(())
+        guarded(|| {
+            let w = self.0.widget()?;
+            if w.role() != Role::Edit {
+                return failure(UIA_E_INVALIDOPERATION);
+            }
+            let text =
+                if value.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { value.as_wide() }) };
+            w.set_value(&text);
+            Ok(())
+        })
     }
     fn Value(&self) -> Result<BSTR> {
-        Ok(BSTR::from(self.0.widget()?.value()))
+        guarded(|| Ok(BSTR::from(self.0.widget()?.value())))
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok((self.0.widget()?.role() != Role::Edit).into())
+        guarded(|| Ok((self.0.widget()?.role() != Role::Edit).into()))
     }
 }
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
-        let w = self.0.widget()?;
-        let Some(slider) = w.as_a::<Slider>() else { return failure(UIA_E_INVALIDOPERATION) };
-        slider.change(value.round() as i32);
-        Ok(())
+        guarded(|| {
+            let w = self.0.widget()?;
+            let Some(slider) = w.as_a::<Slider>() else { return failure(UIA_E_INVALIDOPERATION) };
+            slider.change(value.round() as i32);
+            Ok(())
+        })
     }
     fn Value(&self) -> Result<f64> {
-        self.0.slider(|s| s.get())
+        guarded(|| self.0.slider(|s| s.get()))
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
         Ok(false.into())
     }
     fn Maximum(&self) -> Result<f64> {
-        self.0.slider(|s| s.range().1)
+        guarded(|| self.0.slider(|s| s.range().1))
     }
     fn Minimum(&self) -> Result<f64> {
-        self.0.slider(|s| s.range().0)
+        guarded(|| self.0.slider(|s| s.range().0))
     }
     fn LargeChange(&self) -> Result<f64> {
-        self.0.slider(|_| 4)
+        guarded(|| self.0.slider(|_| 4))
     }
     fn SmallChange(&self) -> Result<f64> {
-        self.0.slider(|_| 1)
+        guarded(|| self.0.slider(|_| 1))
     }
 }
 impl ISelectionProvider_Impl for Element_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
-        let ((owner, _), w) = (self.0.alive()?, self.0.widget()?);
-        let chosen = w.items().filter(|&i| w.item(i).selected);
-        let all = chosen.map(|i| owner.simple(Key { widget: self.0.key.widget, item: Some(i) }));
-        let all: Vec<IRawElementProviderSimple> = all.collect();
-        array(VT_UNKNOWN, &all.iter().map(|e| e.as_raw().cast_const()).collect::<Vec<_>>())
+        guarded(|| {
+            let ((owner, _), w) = (self.0.alive()?, self.0.widget()?);
+            let chosen = w.items().filter(|&i| w.item(i).selected);
+            let all = chosen.map(|i| owner.simple(Key { widget: self.0.key.widget, item: Some(i) }));
+            let all: Vec<IRawElementProviderSimple> = all.collect();
+            array(VT_UNKNOWN, &all.iter().map(|e| e.as_raw().cast_const()).collect::<Vec<_>>())
+        })
     }
     fn CanSelectMultiple(&self) -> Result<BOOL> {
         Ok(false.into())
@@ -501,21 +512,23 @@ impl ISelectionProvider_Impl for Element_Impl {
 }
 impl ISelectionItemProvider_Impl for Element_Impl {
     fn Select(&self) -> Result<()> {
-        if let Some(i) = self.0.key.item {
-            self.0.widget()?.select_item(i);
-        }
-        Ok(())
+        guarded(|| {
+            if let Some(i) = self.0.key.item {
+                self.0.widget()?.select_item(i);
+            }
+            Ok(())
+        })
     }
     fn AddToSelection(&self) -> Result<()> {
-        self.Select()
+        guarded(|| self.Select())
     }
     fn RemoveFromSelection(&self) -> Result<()> {
         failure(UIA_E_INVALIDOPERATION)
     }
     fn IsSelected(&self) -> Result<BOOL> {
-        Ok(self.0.facts()?.1.is_some_and(|i| i.selected).into())
+        guarded(|| Ok(self.0.facts()?.1.is_some_and(|i| i.selected).into()))
     }
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
-        Ok(self.0.alive()?.0.simple(Key::whole(self.0.key.widget)))
+        guarded(|| Ok(self.0.alive()?.0.simple(Key::whole(self.0.key.widget))))
     }
 }

@@ -932,7 +932,23 @@ const SCENES: &[(&str, Scene)] = &[
         small(s);
         let why = "There is not enough space on the disk.";
         play(s, JobKind::Extract, 0.46).done(&failure(Errc::DiskFull, why, HARBOUR, 112));
+        s.resize(s.app.small_size());
         s.advance(1.0);
+    }),
+    ("small-failed-details", |s| {
+        small(s);
+        play(s, JobKind::Test, 0.3).done(&failure(Errc::AccessDenied, "", HARBOUR, 32));
+        s.resize(s.app.small_size());
+        s.click("toggle-details");
+        s.resize(s.app.small_size());
+        s.advance(1.0);
+    }),
+    ("small-create-taken", |s| {
+        small(s);
+        let mut stats = stats(0.47, false);
+        stats.as_mut().unwrap().archive = "D:\\Projects\\Harbour (2).furl".into();
+        play(s, JobKind::Create, 1.0).done(&stats);
+        s.advance(0.7);
     }),
     ("small-password", |s| {
         small_command(s, "--extract-here", "D:\\Backups\\locked.furl");

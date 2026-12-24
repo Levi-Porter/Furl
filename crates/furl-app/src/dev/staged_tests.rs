@@ -40,7 +40,7 @@ fn stage() -> Stage {
 }
 fn command(arguments: &[&str]) -> Stage {
     let s = stage();
-    s.app.run_command_line(&arguments.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    s.app.run_command_line(&arguments.iter().map(|a| a.into()).collect::<Vec<_>>());
     s
 }
 fn job_view(s: &Stage) -> Option<Rc<JobView>> {
@@ -225,6 +225,54 @@ fn small_window(r: &Report) {
         let s = with(Some(1), "D:\\Backups\\quick damaged clean.furl");
         s.advance(5.0);
         r.check(!s.host.closed.get(), "files that were left out as well");
+        let before = size(JobView::SMALL.w, JobView::SMALL.h);
+        let wants = least(&s);
+        r.check(wants.w > before.w && wants.h > before.h + 40.0, "it grows, and shows which ones");
+        s.resize(wants);
+        s.advance(0.3);
+        let view = job_view(&s).unwrap();
+        let list = view.children().into_iter().find(|w| w.role() == Role::List && w.visible()).unwrap();
+        r.check(list.rect().h >= 32.0 && !list.item(0).name.is_empty(), "in a list that everybody can read");
+        r.check(view.label().contains("skipped"), "and the screen reader says so");
+        let s = with(Some(1), "D:\\Backups\\quick clean.furl");
+        s.advance(0.5);
+        s.key(key::TAB);
+        s.advance(3.0);
+        r.check(!s.host.closed.get(), "it stays for somebody who uses the keyboard");
+    }
+    {
+        // "Furl into an archive..." asks for more, and that must not be lost
+        let start = |name: &str| {
+            let s = command(&["--create", "S:\\x\\Harbour"]);
+            {
+                let draft = s.app.draft_or_new();
+                let mut draft = draft.borrow_mut();
+                (draft.folder, draft.name, draft.name_typed) = (std::env::temp_dir(), name.into(), true);
+            }
+            create_view(&s).create();
+            s.advance(0.2);
+            s
+        };
+        let is_back = |s: &Stage, name: &str| {
+            s.app.view_as::<CreateView>().is_some()
+                && s.app.draft_or_new().borrow().name == name
+                && !s.host.closed.get()
+        };
+        let s = start("quick full");
+        r.check(finished(&s) == "The archive was not created", "an archive that does not fit");
+        s.click("done");
+        r.check(is_back(&s, "quick full"), "leads back to the form");
+        let s = start("Harbour clean");
+        s.click("cancel");
+        s.wait_for(|| !s.app.working());
+        r.check(is_back(&s, "Harbour clean"), "cancelling does, too");
+        let s = start("quick clean taken");
+        finished(&s);
+        let summary = job_view(&s).unwrap().summary();
+        r.check(summary.ends_with("it is called quick clean taken (2).furl"), "another file keeps its name");
+        let recent = s.app.settings.borrow().recent[0].path.clone();
+        r.check(recent.ends_with("quick clean taken (2).furl"), "and the archive is found under its own");
+        r.check(!s.app.add_paths_late(vec!["S:\\x\\late.txt".into()]), "files that come too late are not taken");
     }
     {
         let s = command(&["--extract-here", "D:\\Backups\\locked.furl"]);
@@ -264,9 +312,9 @@ fn small_window(r: &Report) {
         s.advance(0.2);
         r.check(s.app.view_as::<OpeningView>().is_some() && !s.app.working(), "packing waits for the whole selection");
         s.app.add_paths_late(vec![path("b.txt").into()]);
-        s.advance(0.3);
-        let waited = !s.app.working() && calls.get() == 0;
-        s.advance(0.3);
+        s.advance(0.8);
+        let waited = !s.app.working() && calls.get() == 0; // longer, as there are several
+        s.advance(0.4);
         let work = s.app.last_work.borrow().clone();
         r.check(
             waited && s.app.working() && calls.get() == 1 && work.inputs.len() == 2,
