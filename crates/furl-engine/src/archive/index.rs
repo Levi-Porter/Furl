@@ -1,8 +1,9 @@
 //! What an archive knows about its contents: groups of coded blocks, and the files cut out of their data.
 //!
 //! All file contents together form one long stream, in archive order. The stream is cut into groups that are coded
-//! independently of each other. Inside a group, data is sorted into lanes by kind (text, tables, programs, ...), cut into
-//! pieces, transformed and packed into blocks. A block lists the pieces it restores.
+//! independently of each other, except that long repeats of earlier groups are only referred to. Inside a group, data is
+//! sorted into lanes by kind (text, tables, programs, ...), cut into pieces, transformed and packed into blocks. A block
+//! lists the pieces it restores.
 use super::group::RawBytes;
 use crate::Level;
 use crate::base::Buffer;
@@ -96,16 +97,33 @@ impl Block {
 
 /// A stretch of a group that is not coded because it repeats an earlier one, or because nothing is there: a hole left by a
 /// file that could not be read has from == to.
+///
+/// What comes from another group is there without a third one: a far source never holds what a far copy or a hole fills,
+/// and near copies do not begin in far ones. So nobody has to follow chains.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Repeat {
     pub to: u64,
-    pub from: u64,
+    /// Counted from the beginning of the group as well, so it is negative for what lies in an earlier one.
+    pub from: i64,
     pub size: u64,
 }
 impl Repeat {
     pub const fn is_hole(&self) -> bool {
-        self.from == self.to
+        self.from == self.to as i64
     }
+    /// Whether it repeats something in an earlier group.
+    pub const fn is_far(&self) -> bool {
+        self.from < 0
+    }
+    pub const fn end(&self) -> u64 {
+        self.to.wrapping_add(self.size)
+    }
+}
+
+/// Where a list that is sorted and does not overlap has something in [begin, end).
+fn any_between(all: &[(u64, u64)], begin: u64, end: u64) -> bool {
+    let first = all.partition_point(|x| x.1 <= begin);
+    all.get(first).is_some_and(|x| x.0 < end)
 }
 
 /// The bytes of a group that repeats leave over, numbered without gaps. Lanes and pieces only know these numbers, so
@@ -214,6 +232,23 @@ pub struct Group {
     pub blocks: Vec<Block>,
     pub repeats: Vec<Repeat>,
 }
+impl Group {
+    pub fn end(&self) -> u64 {
+        self.start + self.raw_size
+    }
+    pub fn far_copies(&self) -> impl Iterator<Item = &Repeat> {
+        self.repeats.iter().filter(|r| r.is_far())
+    }
+    /// Where the source of a far copy begins in the stream.
+    pub fn source_of(&self, r: &Repeat) -> u64 {
+        self.start.wrapping_add_signed(r.from)
+    }
+}
+/// The group that a position in the stream belongs to. There may be gaps between groups.
+pub fn group_at(groups: &[Group], at: u64) -> Option<usize> {
+    let i = groups.partition_point(|g| g.start <= at).checked_sub(1)?;
+    (at < groups[i].end()).then_some(i)
+}
 
 #[derive(Clone, Default, Debug)]
 pub struct Item {
@@ -231,6 +266,13 @@ pub struct Item {
 /// Last position in the stream.
 pub const MOST_RAW: u64 = 1 << 60;
 
+// Versions of the format. An archive has the first one that can say all there is to say.
+/// What every Furl can read.
+pub const FIRST_VERSION: u8 = 1;
+/// Copies from earlier groups, from Furl 1.3 on. Their groups may be larger, copies are listed in another order, and
+/// packed metadata may consist of parts.
+pub const WITH_FAR_COPIES: u8 = 2;
+
 /// Whether a name can stand in an archive: nothing that leaves the destination folder or means something special to
 /// Windows. An index with any other name in it is refused as a whole.
 pub fn path_is_plain(p: &str) -> bool {
@@ -247,6 +289,8 @@ pub fn path_is_plain(p: &str) -> bool {
 /// What `create()` makes at most: it closes a group at 256 MB, though not within a leaf of a file. Decoding needs up to
 /// four times as much memory, whatever the size of the archive.
 const MOST_GROUP: u64 = (256 << 20) + (1 << 20);
+/// With what is copied from earlier groups, which only takes its place in the group.
+const MOST_WITH_COPIES: u64 = 512 << 20;
 /// `create()` cuts pieces of at most 4 MB. Threads keep memory for the largest piece they have seen.
 const MOST_PIECE: u32 = 16 << 20;
 /// All paths together, in bytes. Each may repeat most of the one before, so a few bytes can stand for a long one: what a
@@ -270,8 +314,8 @@ impl Index {
     // next to each other, which compresses much better than records. Nothing here minds numbers that make no sense: tests
     // write such archives.
 
-    /// The groups, and what concerns the archive as a whole.
-    pub fn serialize_groups(&self, out: &mut ByteWriter) {
+    /// The groups, and what concerns the archive as a whole, as `version` of the format has it.
+    pub fn serialize_groups(&self, out: &mut ByteWriter, version: u8) {
         out.byte(self.level as u32);
         out.fixed64(self.created);
         out.sized(self.comment.as_bytes());
@@ -315,12 +359,24 @@ impl Index {
             }
             out.number(g.repeats.len() as u64);
             let mut done = 0;
-            for r in &g.repeats {
-                out.number(r.to.wrapping_sub(done));
-                out.number(r.to.wrapping_sub(r.from));
-                out.number(r.size);
-                done = r.to.wrapping_add(r.size);
+            let gaps = g.repeats.iter().map(|r| r.to.wrapping_sub(core::mem::replace(&mut done, r.end())));
+            let distance = |r: &Repeat| r.to.wrapping_sub(r.from as u64);
+            if version == FIRST_VERSION {
+                for (r, gap) in g.repeats.iter().zip(gaps) {
+                    out.number(gap);
+                    out.number(distance(r));
+                    out.number(r.size);
+                }
+                continue;
             }
+            gaps.for_each(|gap| out.number(gap));
+            // what was copied from one place before often goes on there
+            let mut last = 0;
+            for d in g.repeats.iter().map(distance) {
+                out.number_signed(d.wrapping_sub(last) as i64);
+                last = d;
+            }
+            g.repeats.iter().for_each(|r| out.number(r.size));
         }
     }
 
@@ -361,14 +417,14 @@ impl Index {
 
     /// Checks everything that decoding relies on: ranges, sums and orders, and that memory and time stay in proportion to
     /// the archive. Nothing when anything is off. `packed`: what the items took in the archive.
-    pub fn parse(groups: &[u8], items: &[u8], payload_end: u64, packed: u64) -> Option<Self> {
+    pub fn parse(groups: &[u8], items: &[u8], payload_end: u64, packed: u64, version: u8) -> Option<Self> {
         let mut index = Self::default();
-        index.parse_groups(groups, payload_end)?;
+        index.parse_groups(groups, payload_end, version)?;
         index.parse_items(items, packed)?;
         Some(index)
     }
 
-    fn parse_groups(&mut self, data: &[u8], payload_end: u64) -> Option<()> {
+    fn parse_groups(&mut self, data: &[u8], payload_end: u64, version: u8) -> Option<()> {
         let check = |b: bool| b.then_some(());
         let mut r = ByteReader::new(data);
         self.level = *Level::ALL.get(usize::from(r.byte()))?;
@@ -378,11 +434,13 @@ impl Index {
         // Counts are checked against the bytes that so many things take at least, before there is memory for them.
         let group_count = r.number_up_to(data.len() as u64 / 6);
         let (mut stream_end, mut payloads) = (0, 0);
+        // of every group what comes from elsewhere or is not there: nobody may refer to that from another group
+        let mut barred: Vec<Vec<(u64, u64)>> = Vec::new();
         for _ in 0..group_count {
             check(r.ok())?;
             let mut g = Group {
                 start: r.number_up_to(MOST_RAW),
-                raw_size: r.number_up_to(MOST_GROUP),
+                raw_size: r.number_up_to(if version == FIRST_VERSION { MOST_GROUP } else { MOST_WITH_COPIES }),
                 at: r.number_up_to(payload_end),
                 ..Default::default()
             };
@@ -466,16 +524,50 @@ impl Index {
             }
             check(dictionaries <= 1)?;
             g.repeats.stretch(r.number_up_to(r.left() as u64 / 3) as usize, Repeat::default());
-            let mut done = 0;
+            // first the gap, the distance and the size
+            if version == FIRST_VERSION {
+                for c in &mut g.repeats {
+                    c.to = r.number_up_to(g.raw_size);
+                    c.from = r.number_up_to(g.raw_size) as i64; // nothing comes from other groups
+                    c.size = r.number_up_to(g.raw_size);
+                }
+            } else {
+                g.repeats.iter_mut().for_each(|c| c.to = r.number_up_to(g.raw_size));
+                let mut last = 0i64;
+                for c in &mut g.repeats {
+                    last = last.wrapping_add(r.number_signed());
+                    c.from = last;
+                }
+                g.repeats.iter_mut().for_each(|c| c.size = r.number_up_to(g.raw_size));
+            }
+            let (mut done, mut far, mut closed) = (0, Vec::new(), Vec::new());
             for c in &mut g.repeats {
-                c.to = done + r.number_up_to(g.raw_size - done);
-                c.from = c.to - r.number_up_to(c.to);
-                c.size = r.number_up_to(g.raw_size - c.to);
-                check(c.size != 0 && (c.is_hole() || c.from + c.size <= c.to))?;
-                done = c.to + c.size;
+                let (gap, distance) = (c.to, c.from);
+                check(gap <= g.raw_size - done)?;
+                c.to = done + gap;
+                check((0..=(g.start + c.to) as i64).contains(&distance))?;
+                c.from = c.to as i64 - distance;
+                check(c.size != 0 && c.size <= g.raw_size - c.to)?;
+                if c.is_far() {
+                    let at = g.start.wrapping_add_signed(c.from);
+                    let from = group_at(&self.groups, at)?;
+                    let begin = at - self.groups[from].start;
+                    check(c.size <= self.groups[from].raw_size - begin)?;
+                    check(!any_between(&barred[from], begin, begin + c.size))?;
+                    far.add((c.to, c.end()));
+                } else if !c.is_hole() {
+                    let begin = c.from as u64;
+                    check(begin + c.size <= c.to && !any_between(&far, begin, begin + c.size))?;
+                }
+                if c.is_far() || c.is_hole() {
+                    closed.add((c.to, c.end()));
+                }
+                done = c.end();
             }
             check(r.ok() && pieces_fit(&g))?;
+            check(g.raw_size - far.iter().map(|x| x.1 - x.0).sum::<u64>() <= MOST_GROUP)?;
             self.groups.add(g);
+            barred.add(closed);
         }
         check(r.ok() && r.at_end())
     }
@@ -568,7 +660,7 @@ mod tests {
 
     #[test]
     fn live_positions() {
-        let repeat = |to, from, size| Repeat { to, from, size };
+        let repeat = |to: u64, from: i64, size| Repeat { to, from, size };
         let map = LiveMap::new(&[repeat(10, 0, 5), repeat(20, 20, 10), repeat(30, 1, 5)], 100);
         assert_eq!(map.size(), 80);
         for (raw, live) in [(0, 0), (9, 9), (10, 10), (14, 10), (15, 10), (19, 14), (25, 15), (35, 15), (99, 79)] {
@@ -588,6 +680,71 @@ mod tests {
             assert_eq!(map.view(raw, 20, 3, &mut aside), [40, 41, 42]);
         }
         assert_eq!(LiveMap::new(&[repeat(0, 0, 7)], 7).size(), 0);
+    }
+
+    /// Both versions of the format say the same, and nobody gets around the rules for copies.
+    #[test]
+    fn copies_in_the_index() {
+        let block = |size: u32| Block {
+            size,
+            pieces: vec![Piece { size, coded: size, ..Default::default() }],
+            ..Default::default()
+        };
+        let group = |start: u64, own: u32, at: u64, repeats: &[(u64, i64, u64)]| Group {
+            start,
+            raw_size: u64::from(own) + repeats.iter().map(|r| r.2).sum::<u64>(),
+            at,
+            size: own.into(),
+            blocks: vec![block(own)],
+            repeats: repeats.iter().map(|&(to, from, size)| Repeat { to, from, size }).collect(),
+        };
+        let read = |groups: &[Group], version: u8| {
+            let index = Index { groups: groups.to_vec(), created: 7, ..Default::default() };
+            let (mut first, mut second) = (ByteWriter::new(), ByteWriter::new());
+            index.serialize_groups(&mut first, version);
+            index.serialize_items(&mut second);
+            Index::parse(first.data(), second.data(), 1 << 40, 1000, version).map(|x| x.groups)
+        };
+        let near = [group(0, 100, 64, &[(20, 0, 10), (50, 50, 5), (60, 10, 30)]), group(200, 100, 164, &[])];
+        for version in [FIRST_VERSION, WITH_FAR_COPIES] {
+            let back = read(&near, version).unwrap();
+            assert!(back.iter().zip(&near).all(|(a, b)| a.repeats == b.repeats && a.raw_size == b.raw_size));
+        }
+        // the group before this one lies at [1000, 1160): its own, 20 from elsewhere, 10 of nothing, 30 from itself
+        let first = group(0, 100, 64, &[]);
+        let second = group(1000, 100, 164, &[(100, -990, 20), (120, 120, 10), (130, 0, 30)]);
+        let with = |repeats: &[(u64, i64, u64)]| [first.clone(), second.clone(), group(2000, 100, 264, repeats)];
+        let good = with(&[(10, -2000, 100), (200, -1000, 100), (300, 0, 10), (310, -870, 30)]);
+        assert_eq!(read(&good, WITH_FAR_COPIES).unwrap()[2].repeats, good[2].repeats);
+        assert!(read(&good, FIRST_VERSION).is_none(), "the first version knows nothing of that");
+        for (bad, why) in [
+            ((100, -2001, 10), "from before everything"),
+            ((100, -1901, 10), "on into a gap"),
+            ((100, -1500, 10), "from a gap"),
+            ((100, -900, 1), "what was copied there from elsewhere"),
+            ((100, -910, 11), "with the beginning of that"),
+            ((100, -875, 1), "from a hole"),
+            ((100, -840, 1), "from behind a group"),
+            ((100, -10, 5), "from right before the group"),
+            ((100, -1000, 0), "of nothing"),
+        ] {
+            assert!(read(&with(&[bad]), WITH_FAR_COPIES).is_none(), "{why}");
+        }
+        let chain = with(&[(100, -2000, 50), (150, 120, 10)]);
+        assert!(read(&chain, WITH_FAR_COPIES).is_none(), "within the group from what comes from elsewhere");
+        // more than the first version allows, but no more than there is memory for
+        let copies: Vec<_> = (0..3).map(|i| (100 + i * (200 << 20), -(300 << 20), 200 << 20)).collect();
+        for (n, fits) in [(2, true), (3, false)] {
+            let mut large = group(300 << 20, 100, 200 << 20, &copies[..n]);
+            large.repeats.iter_mut().enumerate().for_each(|(i, r)| r.from -= 100 + i as i64 * (200 << 20) - 100);
+            let mut source = group(0, 0, 64, &[]);
+            source.blocks = vec![block(1 << 20); 200];
+            source.blocks.iter_mut().enumerate().for_each(|(i, b)| b.pieces[0].offset = (i as u64) << 20);
+            (source.raw_size, source.size) = (200 << 20, 200 << 20);
+            large.at = 64 + source.size;
+            large.repeats.iter_mut().for_each(|r| r.from = -(300 << 20));
+            assert_eq!(read(&[source, large], WITH_FAR_COPIES).is_some(), fits, "{n} copies of 200 MB");
+        }
     }
 
     #[test]

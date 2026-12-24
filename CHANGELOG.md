@@ -2,6 +2,15 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.3.0
+
+- Archives of more than 256 MB get smaller, often by a lot: whatever repeats anywhere in them is stored only once now, however far apart it is. Before,
+  Furl only found it nearby. Build folders, backups and several versions of a project gain most. One folder of 7.3 GB got 24 % smaller
+  at every level; with Maximum it is 11 % smaller now than with 7-Zip at its strongest setting. Packing it takes less time than before.
+- Such archives can only be opened by Furl 1.3 and later; earlier versions say that they were made by a newer one. All others can still be opened by
+  every version.
+- Sounds in stereo inside of tar files get smaller with Maximum.
+
 ## 1.2.0
 
 - Furl is installed for everybody who uses the PC now, in Program Files. That is why Windows asks for administrator rights when it is installed

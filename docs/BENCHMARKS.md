@@ -3,7 +3,9 @@
 Furl 1.1.0 against 7-Zip 26.06 and zstd 1.5.7, measured on 23 December 2026 with `bench/compare.py`.
 
 Version 1.2.0 was written anew, in Rust. It makes the same archives, and in runs that took turns with 1.1.1 it was as quick at every level and
-in both directions. So the numbers were not taken again.
+in both directions. So the numbers were not taken again. Version 1.3.0 looks for repeats in all of an archive, which only makes a difference for more than
+256 MB. For the inputs here, which are smaller, sizes stay within 0.2 %; sounds in a tar file get 1.7 % smaller with `-3`. How it does on
+a large folder is [below](#a-large-folder-whose-files-have-much-in-common).
 
 ## In short
 
@@ -12,6 +14,8 @@ This is about the default level, `-2`, unless it says something else.
 - **Folders: ahead of both.** Python's source code, a folder with sounds and photographs and one with Windows programs come out 1, 7 and
   2 % smaller than with 7-Zip at its strongest setting. With eight cores, packing them is 1.9, 1.6 and 1.1 times as fast as with tar and
   zstd at its default, unpacking 1.5, 2.0 and 1.3 times.
+- **Large folders whose files have much in common** (since 1.3). 7.3 GB of what a compiler leaves behind come out 3 % smaller than with 7-Zip at its
+  default, in a 27th of the time. 7-Zip's strongest setting makes a quarter less of it. `-3` beats that by 11 %, ten times as fast.
 - **Smaller folders of one kind of file.** Of eleven, eight come out 2 to 10 % smaller than with 7-Zip, the other three (JavaScript, SVG,
   DLLs) up to 0.5 % larger. All unpack 1.3 to 3 times as fast as with tar and zstd, and all but one (XML) pack faster.
 - **A single large file takes many cores.** With 16 of them Silesia is packed and unpacked quicker than by zstd at its default, and comes out
@@ -158,6 +162,27 @@ a quarter less time since.
 | zstd -19 -T0 | 52,849,006 | 24.93 % | 36.107 / 36.107 s | 6 | 0.402 / 0.402 s | 528 | 869 / 18 MB |
 | 7-Zip (default, -mx5) | 49,610,026 | 23.41 % | 27.256 / 27.256 s | 8 | 0.975 / 0.975 s | 217 | 954 / 271 MB |
 | 7-Zip -mx9 | 48,690,074 | 22.97 % | 98.594 / 98.594 s | 2 | 2.733 / 2.733 s | 78 | 2,192 / 270 MB |
+
+## A large folder whose files have much in common
+
+Furl 1.3.0, on 24 December 2026, all 16 cores with 32 threads. The folder of a Rust project with all that the compiler had left there: libraries,
+programs, debug information and caches, many of them twice or three times in different versions. **7,349,639,776 bytes in 13,847 files.** Furl four runs (`-3` two),
+zstd two, its `-19` and 7-Zip one.
+
+| | size | of original | pack: best / middle | MB/s | unpack: best / middle | MB/s | memory pack / unpack |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Furl -1 | 1,386,058,139 | 18.86 % | 3.888 / 3.904 s | 1,890 | 6.014 / 7.248 s | 1,222 | 1,876 / 1,817 MB |
+| **Furl -2** (default) | 1,223,647,961 | 16.65 % | 5.215 / 5.282 s | 1,409 | 6.670 / 6.962 s | 1,102 | 2,346 / 2,574 MB |
+| Furl -3 | 795,641,994 | 10.83 % | 23.185 / 23.289 s | 317 | 8.544 / 9.078 s | 860 | 3,975 / 3,841 MB |
+| tar + zstd (default, -3) | 2,084,229,722 | 28.36 % | 19.955 / 21.125 s | 368 | 19.136 / 21.532 s | 384 | 136 / 17 MB |
+| tar + zstd -T0 | 2,084,229,722 | 28.36 % | 18.006 / 20.311 s | 408 | 19.842 / 20.416 s | 370 | 237 / 17 MB |
+| tar + zstd -1 | 2,311,199,947 | 31.45 % | 17.595 / 18.505 s | 418 | 18.854 / 18.988 s | 390 | 73 / 15 MB |
+| tar + zstd -19 -T0 | 1,610,257,188 | 21.91 % | 265.366 / 265.366 s | 28 | 24.202 / 24.202 s | 304 | 2,275 / 23 MB |
+| 7-Zip (default, -mx5) | 1,259,672,718 | 17.14 % | 145.137 / 145.137 s | 51 | 21.726 / 21.726 s | 338 | 8,175 / 5,177 MB |
+| 7-Zip -mx9 | 897,151,653 | 12.21 % | 251.808 / 251.808 s | 29 | 17.379 / 17.379 s | 423 | 43,735 / 7,830 MB |
+
+Furl 1.2.0 made 1,845,764,132, 1,595,685,193 and 1,041,054,756 bytes of it, and took a little longer. zstd can look farther back when told to:
+`-19 --long=31` makes 948,107,237 bytes of the tar file, in 314 s.
 
 ## Everyday folders
 

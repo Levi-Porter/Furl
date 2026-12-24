@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use super::index::Repeat;
 use crate::StopToken;
+use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
 use crate::base::heap;
 use crate::base::memory::{Arena, Stock};
-use crate::base::pool::{Pool, works_for};
+use crate::base::pool::{Pool, Priority, works_for};
 use crate::base::{Buffer, Fault, Res, SLACK};
 use crate::codec::text::words::WordCounter;
 use crate::codec::{bwt, lz, runs};
@@ -134,6 +135,32 @@ pub struct Patience {
 }
 pub static PATIENCE: Patience = Patience { text: AtomicU64::new(64 << 20), file: AtomicU64::new(48 << 10) };
 
+/// How large groups get. Tests make them small to see what several have to do with each other.
+pub struct GroupSizes {
+    pub usual: AtomicU64,
+    /// The thorough way needs a multiple of a group in memory. If there have to be several, smaller ones take a third less of
+    /// it, are done sooner and get 0.1 % larger. What earlier groups have already takes no such memory and does not count,
+    pub thorough: AtomicU64,
+    /// but it takes its place in the group itself, which is not to get any larger than this.
+    pub with_copies: AtomicU64,
+    /// A group that lies in one file is not copied into memory if it has this size.
+    pub worth_mapping: AtomicU64,
+}
+pub static GROUP_SIZES: GroupSizes = GroupSizes {
+    usual: AtomicU64::new(256 << 20),
+    thorough: AtomicU64::new(192 << 20),
+    with_copies: AtomicU64::new(384 << 20),
+    worth_mapping: AtomicU64::new(8 << 20),
+};
+impl GroupSizes {
+    pub fn set(&self, usual: u64, thorough: u64, with_copies: u64, worth_mapping: u64) {
+        self.usual.store(usual, Ordering::Relaxed);
+        self.thorough.store(thorough, Ordering::Relaxed);
+        self.with_copies.store(with_copies, Ordering::Relaxed);
+        self.worth_mapping.store(worth_mapping, Ordering::Relaxed);
+    }
+}
+
 /// What the search for repeats has found.
 #[derive(Default)]
 pub struct Repeats {
@@ -143,22 +170,52 @@ pub struct Repeats {
     pub left: Vec<Repeat>,
 }
 
+/// The index of a large archive can be long. In parts it is packed by many threads, and there is no limit to it. This takes
+/// the second version of the format.
+pub fn pack_in_parts(data: &[u8], pool: &Pool) -> Res<Vec<u8>> {
+    if data.len() <= METADATA_PART {
+        return Ok(pack_small(data));
+    }
+    let mut parts: Vec<(&[u8], Vec<u8>)> = heap::gather(data.chunks(METADATA_PART).map(|x| (x, Vec::new())));
+    pool.each_of(&mut parts, Priority::Urgent, |_, (plain, packed)| {
+        *packed = pack_small(plain);
+        Ok(())
+    })?;
+    let mut w = ByteWriter::new();
+    w.byte(IN_PARTS.into());
+    w.number(data.len() as u64);
+    parts.iter().for_each(|(_, packed)| w.sized(packed));
+    if data.len() > most_in_parts(w.len()) {
+        return Ok(plainly(data));
+    }
+    Ok(w.into_data())
+}
+/// What so many bytes may become: more than any index that means something, and no more than can be had for them.
+pub const fn most_in_parts(packed: usize) -> usize {
+    (16 << 20) + packed.saturating_mul(1 << 10)
+}
+fn plainly(data: &[u8]) -> Vec<u8> {
+    let mut plain = heap::list(data.len() + 1);
+    plain.push(0);
+    plain.extend_from_slice(data);
+    plain
+}
+/// So much of it is in every part but the last one.
+pub const METADATA_PART: usize = 1 << 20;
+/// Where otherwise the name of a codec stands.
+pub const IN_PARTS: u8 = 3;
+
 /// Small metadata is packed with whatever codec suits it best. The first byte of the result names it.
 pub fn pack_small(data: &[u8]) -> Vec<u8> {
-    let mut best = heap::list(data.len() + 1);
-    best.push(0);
-    best.extend_from_slice(data);
     let n = data.len();
     if !(16..=bwt::MAX_BLOCK).contains(&n) {
-        return best;
+        return plainly(data);
     }
     let mut input = Buffer::copy_of(data);
     input.clear_slack();
-    let mut out = Buffer::<u8>::with_size(runs::bound(n).max(lz::bound(n)) + SLACK);
-    let mut offer = |method: u8, start: Option<u32>, coded: &[u8]| {
-        if coded.is_empty() {
-            return;
-        }
+    let input = &input;
+    // None if that is no shorter
+    let finish = |method: u8, start: Option<u32>, coded: &[u8]| {
         let mut w = ByteWriter::new();
         w.byte(method.into());
         w.number(n as u64);
@@ -166,21 +223,35 @@ pub fn pack_small(data: &[u8]) -> Vec<u8> {
             w.number(start.into());
         }
         w.bytes(coded);
-        if w.len() < best.len() {
-            best = w.into_data();
-        }
+        (!coded.is_empty() && w.len() <= n).then(|| w.into_data())
     };
-    unsafe {
+    let sort = || unsafe {
+        let mut out = Buffer::<u8>::with_size(runs::bound(n) + SLACK);
         let mut sorted = Buffer::<u8>::with_size(n + SLACK);
         let mut start = [0];
         bwt::forward(input.ptr(), n, sorted.mut_ptr(), &mut start, &mut bwt::Workspace::default());
         let size = runs::encode(sorted.ptr(), n, out.mut_ptr(), &mut runs::Workspace::default());
-        offer(1, Some(start[0]), &out[..size]);
-        if n <= lz::MAX_BLOCK {
-            let mut ws = lz::Workspace::default();
-            let size = lz::encode(input.ptr(), 0, n, &[], lz::Effort::Normal, out.mut_ptr(), &mut ws);
-            offer(2, None, &out[..size]);
+        finish(1, Some(start[0]), &out[..size])
+    };
+    let find_matches = || unsafe {
+        if n > lz::MAX_BLOCK {
+            return None;
         }
-    }
-    best
+        let mut out = Buffer::<u8>::with_size(lz::bound(n) + SLACK);
+        let mut ws = lz::Workspace::default();
+        let size = lz::encode(input.ptr(), 0, n, &[], lz::Effort::Normal, out.mut_ptr(), &mut ws);
+        finish(2, None, &out[..size])
+    };
+    // the longer it is, the longer somebody waits for it
+    let (sorted, matched) = if n < 100_000 {
+        (sort(), find_matches())
+    } else {
+        std::thread::scope(|scope| {
+            let aside = Aside::new(scope, || Ok(sort()));
+            let matched = find_matches();
+            (aside.and_then(Aside::get).unwrap_or_else(|_| sort()), matched)
+        })
+    };
+    let best = sorted.into_iter().chain(matched).min_by_key(Vec::len);
+    best.unwrap_or_else(|| plainly(data))
 }

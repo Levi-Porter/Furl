@@ -187,6 +187,19 @@ pub fn list<T>(n: usize) -> Vec<T> {
     v.make_room_exactly(n);
     v
 }
+/// `vec![0; n]`: the system has zeros ready, and the memory is only there as far as it is used.
+pub fn zeros<T: super::Plain>(n: usize) -> Vec<T> {
+    let l = Layout::array::<T>(n).unwrap_or_else(|_| no_memory());
+    if l.size() == 0 {
+        return Vec::new();
+    }
+    let p = prepared(|| unsafe { std::alloc::alloc_zeroed(l) });
+    if p.is_null() {
+        no_memory();
+    }
+    // this is how a Vec of that capacity comes into being, and zeros are a value of all plain types
+    unsafe { Vec::from_raw_parts(p.cast(), n, n) }
+}
 /// `vec![x; n]`
 pub fn filled<T: Clone>(x: T, n: usize) -> Vec<T> {
     let mut v = list(n);

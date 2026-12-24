@@ -32,11 +32,24 @@ zstd needs tar for that.
 | 7-Zip (default) | 49.6 MB | 27 s | 1.0 s |
 | 7-Zip -mx9 | 48.7 MB | 99 s | 2.7 s |
 
+**A large folder whose files have much in common**: 7.3 GB in 13,847 files that the Rust compiler had left in a project, on all 16 cores. The same goes
+for backups and for several versions of something: what repeats is found however far apart it is.
+
+| | size | pack | unpack | memory to pack |
+|---|---:|---:|---:|---:|
+| **Furl -1**, fast | 1,386 MB | 3.9 s | 6.0 s | 1.9 GB |
+| **Furl -2**, balanced (default) | 1,224 MB | 5.2 s | 6.7 s | 2.3 GB |
+| **Furl -3**, maximum | 796 MB | 23 s | 8.5 s | 4.0 GB |
+| tar + zstd -T0 | 2,084 MB | 18 s | 20 s | 0.2 GB |
+| 7-Zip (default) | 1,260 MB | 145 s | 22 s | 8.2 GB |
+| 7-Zip -mx9 | 897 MB | 252 s | 17 s | 43.7 GB |
+
 Which level is for what:
 
 - `-1` for when time counts: quicker still, with archives that are clearly smaller than those of zstd at its default level.
 - `-2` for almost everything. Folders usually come out smaller than with 7-Zip at its strongest setting (a few kinds of files up to 0.5 %
-  larger), and sooner than with tar and zstd, in both directions. The same goes for most large files on many cores; with eight, zstd can be
+  larger), and sooner than with tar and zstd, in both directions. Large folders of programs and libraries like the one above are the exception:
+  there `-3` is worth its time. The same goes for most large files on many cores; with eight, zstd can be
   up to 1.4 times as quick there.
 - `-3` for archives that are kept or sent: programs and large files get another 9 to 15 % smaller, in two to five times the time.
 
@@ -107,7 +120,7 @@ checksums for the contents of files, so nobody can tell if those are damaged. Fu
   compression are predicted from their neighbours. The rest gets a dictionary coder of its own. Samples decide, not file names.
 - **Everything runs side by side.** Groups of 256 MB are read, searched for repeats and compressed by all cores at once, and
   written while the rest is still being compressed. Archives come out the same whatever the number of threads.
-- **Whole files that repeat** anywhere within a group are stored once.
+- **What repeats is stored once**, however far apart it is in the archive: whole files, other versions of them, or parts of a few hundred bytes.
 - **Safe with hostile archives.** Every number from an archive is checked, every block has a checksum, names that Windows would
   misinterpret are refused or changed, nothing is ever written outside of the chosen folder, and the reader is fuzzed with
   archives whose checksums are valid.
@@ -117,8 +130,9 @@ checksums for the contents of files, so nobody can tell if those are damaged. Fu
 
 Windows 10 or 11 on an x86-64 processor with AVX2 and BMI2 (Intel since 2013, AMD since 2015).
 
-Memory for a gigabyte and more, with 32 threads: up to 1.7 GB to compress at `-1`, 2.5 GB at `-2` and 2.9 GB at `-3`, and up to 1.9 GB to
-extract. With four threads (`-t 4`) it is 1.4, 1.9 and 2.2 GB, and 1.5 GB. Smaller inputs need less.
+Memory for several gigabytes, with 32 threads: up to 1.9 GB to compress at `-1`, 2.4 GB at `-2` and 4 GB at `-3`, and up to 1.9 GB to extract. With
+four threads (`-t 4`) it is 1.3, 1.4 and 2.8 GB, and 1.5 GB. Smaller inputs need less. If files far apart have much in common, extracting takes up to a
+quarter of the free memory in addition, 4 GB at most; with less it only takes longer.
 
 ## Limits
 

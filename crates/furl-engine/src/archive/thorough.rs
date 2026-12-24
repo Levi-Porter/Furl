@@ -545,7 +545,17 @@ impl<'a> Coder<'a> {
             job.check()?;
             let _span = trace::span("samples");
             let (mut space, mut coded) = (self.samples_space.take(), self.buffers.take());
-            let payload = samples_payload(w.data(), w.shape.as_ref().unwrap(), &mut coded, &mut space)?;
+            let mut shape = w.shape.unwrap();
+            let mut payload = samples_payload(w.data(), &shape, &mut coded, &mut space)?;
+            // Which of two channels comes first makes no difference for most sounds. But after something else, like the headers
+            // in a tar file, the filter recovers much sooner in one of the orders, and only trying tells in which.
+            if self.t.effort == lz::Effort::Thorough && shape.channels == 2 && shape.row == 0 {
+                shape.skip += u32::from(shape.width);
+                let other = samples_payload(w.data(), &shape, &mut coded, &mut space)?;
+                if other.len() < payload.len() {
+                    payload = other;
+                }
+            }
             w.piece.coded = w.piece.size;
             let block = Pieces::finish(Codec::Samples, Lane::Samples, vec![w.piece], &payload);
             job.done(w.piece.size.into());

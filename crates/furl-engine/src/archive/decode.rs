@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::group::Job;
+use super::group::{IN_PARTS, Job, METADATA_PART, most_in_parts};
 use super::index::*;
 use crate::base::agenda::{Agenda, Team};
 use crate::base::bytes::ByteReader;
@@ -35,6 +35,54 @@ pub struct Ends<'a> {
     pub payload: &'a (dyn Fn(usize) -> Res<Buffer<u8>> + Sync),
     /// Told by worker threads as stretches (offset, size) are completed.
     pub ready: &'a (dyn Fn(u64, u64) -> Res + Sync),
+    /// Brings what lies in earlier groups, by its position in the stream.
+    pub earlier: &'a (dyn Fn(u64, &mut [u8]) -> Res + Sync),
+}
+
+/// Copies that it takes to restore the parts of a group that somebody wants.
+struct Copies {
+    /// Within the group, sorted by target.
+    near: Vec<Repeat>,
+    /// From earlier groups, only the parts that are wanted.
+    far: Vec<Repeat>,
+}
+impl Copies {
+    /// Adds the sources of the near ones to `wanted`, or wants everything if there is none.
+    fn of(group: &Group, mut wanted: Option<&mut Ranges>) -> Self {
+        // Near copies may build on each other, but always on something earlier: going backwards finds all of them. Nothing they
+        // need comes from far away.
+        let (mut near, mut far) = (Vec::new(), Vec::new());
+        for c in group.repeats.iter().rev().filter(|c| !c.is_hole()) {
+            match &mut wanted {
+                _ if c.is_far() => {}
+                None => near.add(*c),
+                Some(wanted) if wanted.touches(c.to, c.size) => {
+                    near.add(*c);
+                    wanted.add(c.from as u64, c.size);
+                }
+                _ => {}
+            }
+        }
+        near.reverse();
+        for c in group.far_copies() {
+            match &wanted {
+                None => far.add(*c),
+                Some(wanted) => wanted.each(c.to, c.size, |to, size| {
+                    far.add(Repeat { to, from: c.from + (to - c.to) as i64, size });
+                }),
+            }
+        }
+        Self { near, far }
+    }
+}
+/// Calls f(position in the stream, size) for everything that `decode_group` is going to need of earlier groups.
+pub fn needed_from_earlier(group: &Group, wanted: &[Stretch], mut f: impl FnMut(u64, u64)) {
+    if group.far_copies().next().is_none() {
+        return;
+    }
+    let mut ranges = Ranges::of(wanted);
+    let copies = Copies::of(group, if wanted.is_empty() { None } else { Some(&mut ranges) });
+    copies.far.iter().for_each(|c| f(group.source_of(c), c.size));
 }
 
 /// Restores the parts of the group that lie in `wanted` (sorted, disjoint stretches; empty = everything). `chained`: whether
@@ -46,37 +94,35 @@ pub fn decode_group(group: &Group, wanted: &[Stretch], ends: Ends, job: Job, cha
         ends,
         job,
         live: LiveMap::new(&group.repeats, group.raw_size),
-        wanted: Ranges::default(),
+        wanted: Ranges::of(wanted),
         everything: wanted.is_empty(),
         words: OnceLock::new(),
         samples_space: Stock::new(),
         sort_space: Stock::new(),
     };
-    for s in wanted {
-        d.wanted.add(s.offset, s.size);
-    }
-    // Copies may build on each other, but always on something earlier: going backwards finds all of them.
-    let mut copies = Vec::new();
-    for c in group.repeats.iter().rev() {
-        if c.is_hole() || (!d.everything && !d.wanted.touches(c.to, c.size)) {
-            continue;
-        }
-        copies.add(*c);
-        if !d.everything {
-            d.wanted.add(c.from, c.size);
-        }
-    }
-    copies.reverse();
+    let copies = Copies::of(group, if d.everything { None } else { Some(&mut d.wanted) });
     d.restore_blocks(chained)?;
-    d.fill_holes(&copies)?;
-    d.make_copies(&copies)
+    d.make_far_copies(&copies.far)?;
+    d.fill_holes(&copies.near)?;
+    d.make_copies(&copies.near)
 }
 
 /// Disjoint stretches of the group. There can be as many as there are copies, each of which adds one.
 #[derive(Default)]
-struct Ranges(BTreeMap<u64, u64>); // beginnings and ends
+pub struct Ranges(BTreeMap<u64, u64>); // beginnings and ends
 impl Ranges {
-    fn add(&mut self, mut offset: u64, size: u64) {
+    fn of(all: &[Stretch]) -> Self {
+        let mut ranges = Self::default();
+        all.iter().for_each(|s| ranges.add(s.offset, s.size));
+        ranges
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = Stretch> {
+        self.0.iter().map(|(&begin, &end)| Stretch { offset: begin, size: end - begin })
+    }
+    pub fn add(&mut self, mut offset: u64, size: u64) {
         if size == 0 {
             return;
         }
@@ -406,15 +452,50 @@ impl Decoder<'_> {
 
     // ---- copies
 
+    /// Whole ones from other groups, which wait for nothing in this one.
+    fn make_far_copies(&self, copies: &[Repeat]) -> Res {
+        // tasks of about the same number of bytes: long ones are cut, small ones done together
+        const TASK: u64 = 256 << 10;
+        let mut parts: Vec<Repeat> = Vec::new();
+        let (mut borders, mut bytes) = (vec![0], 0);
+        for c in copies {
+            for skip in (0..c.size).step_by(TASK as usize) {
+                let size = TASK.min(c.size - skip);
+                parts.add(Repeat { to: c.to + skip, from: c.from + skip as i64, size });
+                bytes += size;
+                if bytes >= TASK {
+                    borders.add(parts.len());
+                    bytes = 0;
+                }
+            }
+        }
+        if bytes != 0 {
+            borders.add(parts.len());
+        }
+        self.job.pool.each(borders.len() - 1, Priority::Normal, |t| {
+            self.job.check()?;
+            let _span = trace::span("far copies");
+            let raw = (self.ends.raw)()?;
+            for c in &parts[borders[t]..borders[t + 1]] {
+                // targets do not overlap
+                let to = unsafe { core::slice::from_raw_parts_mut(raw.add(c.to as usize), c.size as usize) };
+                (self.ends.earlier)(self.group.source_of(c), to)?;
+                self.job.done(c.size);
+                (self.ends.ready)(c.to, c.size)?;
+            }
+            Ok(())
+        })
+    }
     /// Copies whose sources hold results of other copies have to wait for those. `copies` are sorted by target.
     fn make_copies(&self, copies: &[Repeat]) -> Res {
         let mut rounds: Vec<Vec<usize>> = Vec::new();
         let mut round = heap::filled(0, copies.len());
         for (i, c) in copies.iter().enumerate() {
             let made = &copies[..i];
-            let first = made.partition_point(|x| x.to + x.size <= c.from);
+            let from = c.from as u64;
+            let first = made.partition_point(|x| x.end() <= from);
             let of = |k: usize| round[k] + 1;
-            let last = made[first..].iter().take_while(|x| x.to < c.from + c.size).count() + first;
+            let last = made[first..].iter().take_while(|x| x.to < from + c.size).count() + first;
             round[i] = (first..last).map(of).max().unwrap_or(0);
             if rounds.len() <= round[i] {
                 rounds.stretch(round[i] + 1, Vec::new());
@@ -456,7 +537,7 @@ impl Decoder<'_> {
         }
         let mut sources = Ranges::default();
         for c in copies {
-            sources.add(c.from, c.size);
+            sources.add(c.from as u64, c.size);
         }
         let mut raw = None;
         for c in self.group.repeats.iter().filter(|c| c.is_hole()) {
@@ -889,6 +970,24 @@ impl<'a> LzLane<'a> {
     }
 }
 
+/// The opposite of `pack_in_parts()`, which only makes a difference if there are several.
+pub fn unpack_parts(packed: &[u8]) -> Option<Vec<u8>> {
+    if packed.first() != Some(&IN_PARTS) {
+        return unpack_small(packed);
+    }
+    let mut r = ByteReader::new(&packed[1..]);
+    let size = r.number_up_to(most_in_parts(packed.len()) as u64);
+    let mut out: Vec<u8> = heap::list(size as usize);
+    while !r.at_end() {
+        let part = unpack_small(r.sized())?;
+        let whole = part.len() == METADATA_PART || r.at_end() && part.len() <= METADATA_PART;
+        if !r.ok() || !whole || part.is_empty() || part.len() > size as usize - out.len() {
+            return None;
+        }
+        out.extend_from_slice(&part);
+    }
+    (r.ok() && out.len() as u64 == size).then_some(out)
+}
 /// The opposite of `pack_small()`.
 pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
     let (&method, rest) = packed.split_first()?;
@@ -926,7 +1025,7 @@ pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::group::pack_small;
+    use super::super::group::{pack_in_parts, pack_small};
     use super::*;
 
     #[test]
@@ -944,6 +1043,32 @@ mod tests {
                 let _ = unpack_small(&packed[..i]);
             }
         }
+    }
+
+    #[test]
+    fn metadata_in_parts() {
+        let pool = crate::base::pool::Pool::new(4).unwrap();
+        let numbers: Vec<u8> = (0..900_000u32).flat_map(|i| (i.wrapping_mul(i) >> 7).to_le_bytes()).collect();
+        for n in [0, 100, METADATA_PART, METADATA_PART + 1, 3 * METADATA_PART, numbers.len()] {
+            let packed = pack_in_parts(&numbers[..n], &pool).unwrap();
+            assert_eq!(packed[0] == IN_PARTS, n > METADATA_PART);
+            assert!(unpack_parts(&packed).unwrap() == numbers[..n], "{n} bytes");
+            for i in 0..packed.len().min(20) {
+                let mut broken = packed.clone();
+                broken[i] ^= 0x55;
+                let _ = unpack_parts(&broken);
+                assert!(n <= METADATA_PART || unpack_parts(&packed[..packed.len() - 1 - i]).is_none());
+            }
+        }
+        // what shrinks more than anything sensible goes out as it is, and nobody may claim that
+        let zeros = vec![0; 40 << 20];
+        let packed = pack_in_parts(&zeros, &pool).unwrap();
+        assert!(packed[0] == 0 && unpack_parts(&packed).unwrap().len() == zeros.len());
+        let mut w = crate::base::bytes::ByteWriter::new();
+        w.byte(IN_PARTS.into());
+        w.number(40 << 20);
+        (0..40).for_each(|_| w.sized(&pack_small(&zeros[..METADATA_PART])));
+        assert!(unpack_parts(w.data()).is_none());
     }
 
     #[test]

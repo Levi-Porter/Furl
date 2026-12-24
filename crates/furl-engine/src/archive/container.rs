@@ -12,15 +12,14 @@
 use std::path::Path;
 
 use super::crypto::Cipher;
-use super::decode::unpack_small;
-use super::index::{Group, Index};
+use super::decode::{unpack_parts, unpack_small};
+use super::index::{FIRST_VERSION, Group, Index, WITH_FAR_COPIES};
 use super::io::File;
 use crate::base::hash::hash_leaf;
 use crate::base::{Buffer, Fault, Res};
 use crate::{Errc, Error, StopToken};
 
 pub const HEADER_SIZE: usize = 64;
-const FORMAT_VERSION: u8 = 1;
 /// PBKDF2-HMAC-SHA512
 const PASSWORD_ROUNDS: u32 = 210_000;
 /// A few seconds, which nobody can cancel.
@@ -36,6 +35,7 @@ pub fn corrupt(path: &Path) -> Fault {
 
 #[derive(Clone, Debug)]
 pub struct Header {
+    pub version: u8,
     pub encrypted: bool,
     pub rounds: u32,
     pub index_at: u64,
@@ -46,6 +46,7 @@ pub struct Header {
 impl Default for Header {
     fn default() -> Self {
         Self {
+            version: FIRST_VERSION,
             encrypted: false,
             rounds: PASSWORD_ROUNDS,
             index_at: 0,
@@ -56,10 +57,14 @@ impl Default for Header {
     }
 }
 impl Header {
+    /// The version that an archive with these groups needs.
+    pub fn version_for(groups: &[Group]) -> u8 {
+        if groups.iter().any(|g| g.far_copies().next().is_some()) { WITH_FAR_COPIES } else { FIRST_VERSION }
+    }
     pub fn pack(&self) -> [u8; HEADER_SIZE] {
         let mut h = [0; HEADER_SIZE];
         h[..7].copy_from_slice(&SIGNATURE);
-        h[7] = FORMAT_VERSION;
+        h[7] = self.version;
         h[8..12].copy_from_slice(&u32::from(self.encrypted).to_le_bytes());
         h[12..16].copy_from_slice(&self.rounds.to_le_bytes());
         h[16..24].copy_from_slice(&self.index_at.to_le_bytes());
@@ -76,7 +81,7 @@ impl Header {
             return Err(error(Errc::NotAnArchive, path));
         }
         let Some(h) = h.first_chunk::<HEADER_SIZE>() else { return Err(corrupt(path)) };
-        if h[7] > FORMAT_VERSION {
+        if !(FIRST_VERSION..=WITH_FAR_COPIES).contains(&h[7]) {
             return Err(error(Errc::UnsupportedVersion, path));
         }
         let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
@@ -89,6 +94,7 @@ impl Header {
             return Err(error(Errc::UnsupportedVersion, path));
         }
         let header = Self {
+            version: h[7],
             encrypted: flags & 1 != 0,
             rounds: u32_at(12),
             index_at: u64_at(16),
@@ -150,7 +156,8 @@ impl Container {
             let (first, rest) = packed.split_first_chunk::<4>()?;
             let (groups, items) = rest.split_at_checked(u32::from_le_bytes(*first) as usize)?;
             let packed_items = items.len() as u64;
-            Index::parse(&unpack_small(groups)?, &unpack_small(items)?, at, packed_items)
+            let unpack = if header.version == FIRST_VERSION { unpack_small } else { unpack_parts };
+            Index::parse(&unpack(groups)?, &unpack(items)?, at, packed_items, header.version)
         };
         let Some(index) = parse() else { return Err(corrupt(path)) };
         Ok(Self { file, header, file_size, cipher, index })

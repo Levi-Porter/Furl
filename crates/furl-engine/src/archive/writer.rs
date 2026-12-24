@@ -11,9 +11,10 @@ use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_WRITE_FAULT};
 use super::classify::{Survey, count_words};
 use super::container::{Container, HEADER_SIZE, Header, INDEX_CONTEXT, cipher_context, corrupt, stored_size};
 use super::crypto::{Cipher, random};
+use super::earlier::{Earlier, Knife, Piece};
 use super::encode::encode_group;
-use super::group::{FilePart, Job, Owner, PATIENCE, RawBytes, RawGroup, pack_small};
-use super::index::{Group, Index, Item, MOST_RAW};
+use super::group::{FilePart, GROUP_SIZES, Job, Owner, PATIENCE, RawBytes, RawGroup, pack_in_parts, pack_small};
+use super::index::{FIRST_VERSION, Group, Index, Item, MOST_RAW, Repeat, WITH_FAR_COPIES};
 use super::io::{self, File, Found, FrontToBack, Mapping, NewFile, View};
 use super::progress::Status;
 use super::repeats::{RepeatFinder, Window};
@@ -22,18 +23,14 @@ use crate::base::bytes::ByteWriter;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
 use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Arena, Stock, goodbye};
+use crate::base::per_thread::PerThread;
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Apart, Buffer, Fault, Res, trace};
 use crate::codec::text::words::WordCounter;
 use crate::*;
 
-const GROUP_SIZE: u64 = 256 << 20;
-/// The thorough way needs a multiple of a group in memory. If there have to be several, smaller ones take a third less of
-/// it, are done sooner and get 0.1 % larger.
-const THOROUGH_GROUP: u64 = 192 << 20;
 /// Big files are read in slices, a multiple of `HASH_LEAF`.
 const SLICE: usize = 4 << 20;
-const WORTH_MAPPING: usize = 8 << 20;
 const LEAF: u64 = HASH_LEAF as u64;
 
 /// Files of one type next to each other, and similar names together, so that alike data shares blocks and windows.
@@ -55,6 +52,8 @@ struct Source {
     leaves: Vec<AtomicU64>,
     /// Bytes actually there.
     read: AtomicU64,
+    /// There was less than expected.
+    shorter: AtomicBool,
     failed: AtomicBool,
     /// True size, when it is more than the folder listing said.
     larger: AtomicU64,
@@ -62,6 +61,16 @@ struct Source {
 impl Source {
     fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+    /// Whatever goes wrong in here, nobody is to believe that a file is in the archive when a part of it is not. `until`: all
+    /// before that must have been read, unless there was a reason, which is known then.
+    fn is_complete(&self, until: u64) -> Res {
+        let excused = self.failed() || self.shorter.load(Ordering::Relaxed);
+        if excused || self.read.load(Ordering::Relaxed) == until {
+            return Ok(());
+        }
+        let what = "Furl has made a mistake: a part of this file was left out.";
+        Err(Error::new(Errc::Io, what, &self.found.source).into())
     }
 }
 
@@ -74,12 +83,55 @@ struct PartRef {
     file_offset: u64,
 }
 
+/// Cuts the stream into groups, one after the other. A file may continue in the next one, at the border of a hash leaf.
+#[derive(Clone, Copy)]
+struct Cutter<'a> {
+    sources: &'a [Source],
+    /// The files that are still to come, and where the first of them goes on.
+    order: &'a [usize],
+    at: u64,
+}
+impl Cutter<'_> {
+    fn is_done(&self) -> bool {
+        self.order.is_empty()
+    }
+    /// The next parts of a group that has `fill` bytes and may have `most`.
+    fn take(&mut self, mut fill: u64, most: u64) -> Vec<PartRef> {
+        let mut parts = Vec::new();
+        while let Some((&source, rest)) = self.order.split_first() {
+            let size = self.sources[source].found.size;
+            if self.at < size {
+                // small files are not torn apart
+                if fill >= most || (self.at == 0 && fill != 0 && fill + size > most && size <= most / 4) {
+                    break;
+                }
+                // on to the end of a leaf, so that every file has one part in a group
+                let n = (most - fill).next_multiple_of(LEAF).min(size - self.at);
+                parts.add(PartRef { source, offset: fill, size: n, file_offset: self.at });
+                self.at += n;
+                fill += n;
+            }
+            if self.at >= size {
+                (self.order, self.at) = (rest, 0);
+            }
+        }
+        parts
+    }
+}
+
 /// What a group is made of, as far as it is known before it is packed.
 struct Loaded {
+    /// Its place in the stream.
+    start: u64,
+    size: u64,
+    /// Whether no other one comes after it.
+    last: bool,
     memory: Memory,
     parts: Vec<FilePart>,
     survey: Survey,
     repeats: Option<RepeatFinder>,
+    /// What earlier groups have already.
+    far: Vec<Repeat>,
     /// If only samples of it have been seen so far: the words in them, ...
     words: Vec<WordCounter>,
     /// ... and whose checksums are still to be made.
@@ -238,6 +290,10 @@ struct Works<'a> {
     cipher: Option<Cipher>,
     /// Of the tasks of all groups.
     space: Stock<Arena>,
+    /// What has been in the groups so far. None as long as there is only one.
+    earlier: Mutex<Option<Earlier>>,
+    /// Something that could be read once and then not any more.
+    lost: Mutex<Option<Error>>,
     errors: Mutex<HashMap<usize, Error>>,
 }
 
@@ -275,9 +331,9 @@ impl<'a> Writer<'a> {
             false => None,
         };
         let out = Output { windows: Mutex::default(), in_order: OnceLock::new(), new };
-        let errors = Mutex::default();
+        let (earlier, lost, errors) = (Mutex::new(None), Mutex::new(None), Mutex::default());
         Ok(Self {
-            works: Works { pool, options, status, stop, out, cipher, space: Stock::new(), errors },
+            works: Works { pool, options, status, stop, out, cipher, space: Stock::new(), earlier, lost, errors },
             header,
             updates: old.is_some(),
             index: Index::default(),
@@ -357,37 +413,25 @@ impl<'a> Writer<'a> {
         order.sort_unstable();
         let order: Vec<usize> = heap::gather(order.into_iter().map(|(_, i)| i));
 
-        // cut the stream into groups; a file may continue in the next one, at a hash leaf border
-        let mut plan: Vec<Vec<PartRef>> = Vec::new();
         let first = self.stream;
-        let most = if thorough && bytes > GROUP_SIZE { THOROUGH_GROUP } else { GROUP_SIZE };
-        let mut fill = most;
         for &i in &order {
             let s = &mut sources[i];
             s.start = self.stream;
             s.leaves = heap::gather((0..s.found.size.div_ceil(LEAF)).map(|_| AtomicU64::default()));
-            let size = s.found.size;
-            let mut at = 0;
-            while at < size {
-                if fill >= most || (at == 0 && fill + size > most && size <= most / 4) {
-                    plan.add(Vec::new());
-                    fill = 0;
-                }
-                let room = ((most - fill) & !(LEAF - 1)).max(LEAF);
-                let n = room.min(size - at);
-                plan.last_mut().unwrap().add(PartRef { source: i, offset: fill, size: n, file_offset: at });
-                at += n;
-                fill += n;
-                self.stream += n;
-            }
+            self.stream += s.found.size;
         }
-        let sizes: Vec<u64> = heap::gather(plan.iter().map(|p| p.last().map_or(0, |x| x.offset + x.size)));
+        // whether it takes more than one group; these may have something in common
+        let several = bytes > GROUP_SIZES.usual.load(Ordering::Relaxed);
+        if several && level != Level::Store && lock(&works.earlier).is_none() {
+            *lock(&works.earlier) = Some(Earlier::new(bytes)?);
+        }
 
         let sources = &sources[..];
+        let cutter = Mutex::new((Cutter { sources, order: &order, at: 0 }, first));
         let (index, position) = (&mut self.index, &mut self.position);
         let encrypted = works.cipher.is_some();
         // Everything about the files is known once the last of them has been read.
-        let collect = |items: &mut Vec<Item>| {
+        let collect = |items: &mut Vec<Item>| -> Res<Outcome> {
             let mut outcome = Outcome::default();
             for &i in &order {
                 let s = &sources[i];
@@ -402,6 +446,7 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 let read = s.read.load(Ordering::Relaxed);
+                s.is_complete(s.found.size)?;
                 let leaves = s.leaves[..read.div_ceil(LEAF) as usize].iter();
                 let leaves: Vec<u64> = heap::gather(leaves.map(|x| x.load(Ordering::Relaxed)));
                 items.add(Item {
@@ -418,19 +463,18 @@ impl<'a> Writer<'a> {
                 // items must come in stream order for the index to be compact
                 heap::sort_by_key(items, |x| (!x.folder, if x.folder { 0 } else { x.start }));
             }
-            outcome
+            Ok(outcome)
         };
-        let load_group = |g: usize| {
-            // The next group only fills the gaps that the current ones leave. If it takes just a look, all the better when it is
-            // ready early.
-            let look = !thorough && plan[g].len() == 1 && sizes[g] as usize >= WORTH_MAPPING;
-            let priority = match (g, look) {
-                (0, _) => Priority::Urgent,
-                (_, true) => Priority::High,
-                (_, false) => Priority::Background,
-            };
-            let group = Reading { works, parts: &plan[g], size: sizes[g] as usize, sources, thorough, priority };
-            group.load(!second_try)
+        let load_group = |is_first: bool| {
+            // the next group only fills the gaps that the current ones leave
+            let priority = if is_first { Priority::Urgent } else { Priority::Background };
+            let mut state = lock(&cutter);
+            let (cutter, start) = &mut *state;
+            let (start_here, left, check_sizes) = (*start, first + bytes - *start, !second_try);
+            let group = Reading { works, start: start_here, left, sources, thorough, several, check_sizes, priority };
+            let loaded = group.load(cutter)?;
+            *start += loaded.size;
+            Ok(loaded)
         };
         let pack_items = |index: &mut Index| {
             let mut plain = ByteWriter::new();
@@ -438,10 +482,10 @@ impl<'a> Writer<'a> {
             plain.into_data()
         };
         std::thread::scope(|scope| -> Res<(Outcome, Option<Vec<u8>>)> {
-            let pack = |scope, plain: Vec<u8>| {
+            let pack = |scope, plain: Vec<u8>, version: u8| {
                 Aside::new(scope, move || {
                     let _span = trace::span("pack items");
-                    Ok(pack_small(&plain))
+                    pack_metadata(&plain, version, works.pool)
                 })
             };
             type Up<'s> = (Arc<Flight>, Aside<'s, Group>);
@@ -460,28 +504,27 @@ impl<'a> Writer<'a> {
                     None => Ok(()),
                 }
             };
-            let mut start = first;
-            let mut reading: Option<Aside<Loaded>> = None;
             let mut late = false;
+            let mut version = Header::version_for(&index.groups);
             let mut outcome = None;
             let mut items = None;
-            for g in 0..plan.len() {
-                let loaded = match reading.take() {
-                    Some(reading) => reading.get()?,
-                    None => load_group(g)?,
-                };
-                let last = g + 1 == plan.len();
+            let mut next = if bytes != 0 { Some(load_group(true)?) } else { None };
+            while let Some(loaded) = next {
+                let mut reading: Option<Aside<Loaded>> = None;
+                let (start, last) = (loaded.start, loaded.last);
                 // some checksums are only made while the group is packed
                 late |= loaded.unread.is_some();
+                if !loaded.far.is_empty() {
+                    version = WITH_FAR_COPIES;
+                }
                 if last && !late {
-                    let all = collect(&mut index.items);
+                    let all = collect(&mut index.items)?;
                     if all.again.is_empty() {
-                        items = Some(pack(scope, pack_items(index))?);
+                        items = Some(pack(scope, pack_items(index), version)?);
                     }
                     outcome = Some(all);
                 } else if !last {
-                    let load_group = &load_group;
-                    reading = Some(Aside::new(scope, move || load_group(g + 1))?);
+                    reading = Some(Aside::new(scope, || load_group(false))?);
                 }
                 // In its last phase a group has not enough to do for all threads: time for the next one.
                 if let Some((flight, _)) = flights.back() {
@@ -493,13 +536,12 @@ impl<'a> Writer<'a> {
                 let landing = Landing { at: flights.is_empty().then_some(*position), waiting: Vec::new() };
                 let flight = Arc::new(Flight {
                     start,
-                    alone: plan.len() == 1,
+                    alone: start == first && last,
                     last,
                     landing: Mutex::new(landing),
                     nearly_done: Arc::default(),
                     letting_go: Arc::default(),
                 });
-                start += sizes[g];
                 let mine = flight.clone();
                 let group = Aside::new(scope, move || {
                     /// Nobody waits for a group that has failed.
@@ -513,6 +555,7 @@ impl<'a> Writer<'a> {
                     works.encode(&mine, loaded, sources, thorough)
                 })?;
                 flights.push_back((flight, group));
+                next = reading.map(Aside::get).transpose()?;
             }
             while !flights.is_empty() {
                 land(&mut flights, index, position)?;
@@ -520,9 +563,9 @@ impl<'a> Writer<'a> {
             let outcome = match outcome {
                 Some(outcome) => outcome,
                 None => {
-                    let all = collect(&mut index.items);
+                    let all = collect(&mut index.items)?;
                     if all.again.is_empty() {
-                        items = Some(pack(scope, pack_items(index))?);
+                        items = Some(pack(scope, pack_items(index), version)?);
                     }
                     all
                 }
@@ -542,8 +585,9 @@ impl<'a> Writer<'a> {
         {
             let _span = trace::span("(pack index)");
             let mut plain = ByteWriter::new();
-            index.serialize_groups(&mut plain);
-            let groups = pack_small(plain.data());
+            header.version = Header::version_for(&index.groups);
+            index.serialize_groups(&mut plain, header.version);
+            let groups = pack_metadata(plain.data(), header.version, pool)?;
             packed.add_all(&(groups.len() as u32).to_le_bytes());
             packed.add_all(&groups);
             packed.add_all(&items);
@@ -579,13 +623,22 @@ impl<'a> Writer<'a> {
     }
 }
 
+fn pack_metadata(plain: &[u8], version: u8, pool: &Pool) -> Res<Vec<u8>> {
+    if version == FIRST_VERSION { Ok(pack_small(plain)) } else { pack_in_parts(plain, pool) }
+}
+
 /// Brings the files of a group into memory and takes a first look at them.
 struct Reading<'a> {
     works: &'a Works<'a>,
-    parts: &'a [PartRef],
-    size: usize,
+    /// Where it begins in the stream, and how much comes from there on.
+    start: u64,
+    left: u64,
     sources: &'a [Source],
     thorough: bool,
+    /// Whether there are other groups, which may have the same contents.
+    several: bool,
+    /// Files that turn out larger than expected are left out and marked as such.
+    check_sizes: bool,
     priority: Priority,
 }
 impl Reading<'_> {
@@ -597,35 +650,46 @@ impl Reading<'_> {
         self.works.status.files_done.fetch_add(done.into(), Ordering::Relaxed);
     }
 
-    /// Uses a stretch of a big file where it is instead of copying it. Nobody may change the file until that is done, so files
-    /// that others are writing to have to be copied. None if it does not work for whatever reason.
-    fn map(&self, p: &PartRef, check_sizes: bool) -> Res<Option<Loaded>> {
-        let (s, size) = (self.source(p), self.size);
-        if s.failed() || s.read.load(Ordering::Relaxed) != p.file_offset {
-            return Ok(None);
+    /// A stretch of a big file where it lies, instead of a copy. Nobody may change the file until that is done, so files that
+    /// others are writing to have to be copied. None if it does not work for whatever reason.
+    fn stay(&self, source: usize, at: u64, size: u64) -> Option<(File, View)> {
+        let s = &self.sources[source];
+        if s.failed() || s.read.load(Ordering::Relaxed) != at {
+            return None;
         }
-        let Ok(file) = File::open_still(&s.found.source) else { return Ok(None) };
-        let Ok(now) = file.size() else { return Ok(None) };
-        if check_sizes && now != s.found.size {
-            return Ok(None);
+        let file = File::open_still(&s.found.source).ok()?;
+        let now = file.size().ok()?;
+        if self.check_sizes && now != s.found.size {
+            return None;
         }
-        let Some(view) = View::of(&file, p.file_offset, p.size) else { return Ok(None) };
+        let view = View::of(&file, at, size)?;
+        self.works.status.current(&s.found.name);
+        Some((file, view))
+    }
+    /// A group that lies inside one big file. Quick levels only look at samples of it for now. Whoever needs all of a piece
+    /// reads it then: to look at everything here would give the system much work with the pages of the view.
+    fn map(&self, p: &PartRef, last: bool, earlier: Option<&mut Earlier>) -> Res<Option<Loaded>> {
+        let (s, size) = (self.source(p), p.size as usize);
+        let Some((file, view)) = self.stay(p.source, p.file_offset, p.size) else { return Ok(None) };
         let whole = FilePart { offset: 0, size: p.size, file_offset: p.file_offset };
         let survey = Survey::new(&[whole], size, !self.thorough);
-        let repeats = RepeatFinder::new(size);
-        self.works.status.current(&s.found.name);
-        let mut words = Vec::new();
-        // Quick levels only look at samples for now. Whoever needs all of a piece reads it then: to look at everything here would
-        // give the system much work with the pages of the view.
+        let mut repeats = RepeatFinder::new(size);
+        let (mut words, mut far) = (Vec::new(), Vec::new());
         let raw = RawBytes::new(view.data(), size);
-        let seen = if self.thorough {
-            self.see_everything(raw, s, p, &survey, &repeats)
-        } else {
-            self.see_samples(raw, &survey, &repeats, &mut words)
+        let mut see = || {
+            if self.thorough {
+                return self.see_everything(raw, s, p, &survey, &repeats);
+            }
+            self.see_samples(raw, &survey, if earlier.is_some() { None } else { Some(&repeats) }, &mut words)
         };
-        match seen {
+        match see() {
             Err(Fault::DiskFailed) => return Ok(None),
             other => other?,
+        }
+        if let Some(earlier) = earlier {
+            let Some(pieces) = self.cut_file(&file, p, &earlier.knife)? else { return Ok(None) };
+            let again = earlier.find(&pieces, &[whole], self.works.pool, self.priority)?;
+            (far, repeats) = (again.far, RepeatFinder::with(size, again.near));
         }
         let first_leaf = (p.file_offset / LEAF) as usize;
         let (unread, still) = if self.thorough {
@@ -635,14 +699,16 @@ impl Reading<'_> {
         };
         s.read.fetch_add(p.size, Ordering::Relaxed);
         self.files_done(p);
-        let memory = Memory::There(view, still);
-        Ok(Some(Loaded { memory, parts: vec![whole], survey, repeats: Some(repeats), words, unread }))
+        let (memory, parts, repeats) = (Memory::There(view, still), vec![whole], Some(repeats));
+        let (start, size) = (self.start, p.size);
+        Ok(Some(Loaded { start, size, last, memory, parts, survey, repeats, far, words, unread }))
     }
     fn see_everything(&self, raw: RawBytes, s: &Source, p: &PartRef, survey: &Survey, repeats: &RepeatFinder) -> Res {
-        self.works.pool.each(self.size.div_ceil(SLICE), self.priority, |k| {
+        let size = raw.len();
+        self.works.pool.each(size.div_ceil(SLICE), self.priority, |k| {
             self.works.check()?;
             let _span = trace::span("read");
-            let (begin, end) = (k * SLICE, self.size.min((k + 1) * SLICE));
+            let (begin, end) = (k * SLICE, size.min((k + 1) * SLICE));
             io::load_soon(unsafe { raw.ptr().add(begin) }, end - begin);
             for at in (begin..end).step_by(HASH_LEAF) {
                 let leaf = unsafe { raw.part(at, HASH_LEAF.min(end - at)) };
@@ -656,10 +722,12 @@ impl Reading<'_> {
             Ok(())
         })
     }
-    /// Looks at samples, counts their words and prepares the search for repeats.
-    fn see_samples(&self, raw: RawBytes, survey: &Survey, repeats: &RepeatFinder, words: &mut Vec<WordCounter>) -> Res {
+    /// Looks at samples and counts their words. Prepares the search for repeats if nobody has done that.
+    fn see_samples(
+        &self, raw: RawBytes, survey: &Survey, repeats: Option<&RepeatFinder>, words: &mut Vec<WordCounter>,
+    ) -> Res {
         const BATCH: usize = 4; // stretches whose words are counted together
-        let stretches = repeats.stretch_count();
+        let stretches = raw.len().div_ceil(Survey::STRETCH);
         words.clear();
         words.resize_with(stretches.div_ceil(BATCH), WordCounter::default);
         self.works.pool.each_of(words, self.priority, |b, words| {
@@ -678,33 +746,69 @@ impl Reading<'_> {
                         Window { bytes, at }
                     })
                     .collect();
-                repeats.sample(s, windows.into_iter(), true);
+                if let Some(repeats) = repeats {
+                    repeats.sample(s, windows.into_iter(), true);
+                }
             }
             Ok(())
         })
     }
+    /// Reads a part of a big file once and only keeps the fingerprints. None if something cannot be read.
+    fn cut_file(&self, file: &File, p: &PartRef, knife: &Knife) -> Res<Option<Vec<Vec<Piece>>>> {
+        let slices: Vec<(u64, usize)> = heap::gather(slices_of(p));
+        let good = AtomicBool::new(true);
+        let mut pieces: Vec<Vec<Piece>> = heap::gather(slices.iter().map(|_| Vec::new()));
+        self.works.pool.each_of(&mut pieces, self.priority, |k, pieces| {
+            self.works.check()?;
+            let _span = trace::span("fingerprints");
+            thread_local!(static ROOM: PerThread<Buffer<u8>> = const { PerThread::new() });
+            PerThread::with(&ROOM, |room| {
+                let (at, size) = slices[k];
+                let mut next = p.file_offset + at;
+                let read = |to: &mut [u8]| {
+                    let got = file.read(next, to, true);
+                    next += to.len() as u64;
+                    got.is_ok_and(|got| got == to.len())
+                };
+                if !knife.cut_in_steps(p.offset + at, size, room, pieces, read) {
+                    good.store(false, Ordering::Relaxed);
+                }
+            });
+            Ok(())
+        })?;
+        Ok(good.into_inner().then_some(pieces))
+    }
 
-    /// `check_sizes`: files that turn out larger than expected are left out and marked as such.
-    fn load(&self, check_sizes: bool) -> Res<Loaded> {
+    /// The next group.
+    fn load(&self, cutter: &mut Cutter) -> Res<Loaded> {
         const { assert!(HASH_LEAF == Survey::STRETCH && HASH_LEAF == RepeatFinder::STRETCH) };
-        let (works, parts, size) = (self.works, self.parts, self.size);
+        let works = self.works;
         let store = works.options.level == Level::Store;
-        let alone = parts.len() == 1 && size >= WORTH_MAPPING && !store;
-        if alone && let Some(loaded) = self.map(&parts[0], check_sizes)? {
+        let mut earlier = lock(&works.earlier);
+        let mut earlier = earlier.as_mut().filter(|_| self.several);
+        if let Some(earlier) = &mut earlier {
+            earlier.begin(self.start);
+            if self.thorough {
+                return self.fill_up(cutter, earlier);
+            }
+        }
+        let parts = &cutter.take(0, GROUP_SIZES.usual.load(Ordering::Relaxed))[..];
+        let last = cutter.is_done();
+        let size = size_of_parts(parts);
+        let alone = parts.len() == 1 && size as u64 >= GROUP_SIZES.worth_mapping.load(Ordering::Relaxed) && !store;
+        if alone && let Some(loaded) = self.map(&parts[0], last, earlier.as_deref_mut())? {
             return Ok(loaded);
         }
         let mut raw = Buffer::<u8>::with_size(size);
         raw.clear_slack();
-        let part = |p: &PartRef| FilePart { offset: p.offset, size: p.size, file_offset: p.file_offset };
-        let planned: Vec<FilePart> = heap::gather(parts.iter().map(part));
+        let planned = planned(parts);
         let survey = Survey::new(&planned, size, !self.thorough);
-        let repeats = (!store).then(|| RepeatFinder::new(size));
+        let mut repeats = (!store && earlier.is_none()).then(|| RepeatFinder::new(size));
         // Whether the disk allows mappings must not make a difference for the archive, so this group gets the same look as if it
         // was mapped.
         let samples = alone && !self.thorough;
         let filling = Filling {
             base: raw.ptr(),
-            size,
             missing: if samples || store {
                 Vec::new()
             } else {
@@ -712,6 +816,144 @@ impl Reading<'_> {
             },
             survey: &survey,
             repeats: repeats.as_ref(),
+        };
+        let knife = earlier.as_ref().map(|x| &x.knife);
+        let (there, pieces) = self.read_parts(parts, &mut raw, Some(&filling), knife)?;
+        let mut words = Vec::new();
+        if samples {
+            self.see_samples(RawBytes::new(raw.ptr(), size), &survey, repeats.as_ref(), &mut words)?;
+        }
+        let mut far = Vec::new();
+        if let Some(earlier) = earlier {
+            let again = earlier.find(&pieces, &there, works.pool, self.priority)?;
+            (far, repeats) = (again.far, Some(RepeatFinder::with(size, again.near)));
+        }
+        let (start, size, memory) = (self.start, size as u64, Memory::Own(raw));
+        Ok(Loaded { start, size, last, memory, parts: there, survey, repeats, far, words, unread: None })
+    }
+    /// The next group for the thorough way, if there are several: as much again as earlier groups have already comes on top.
+    fn fill_up(&self, cutter: &mut Cutter, earlier: &mut Earlier) -> Res<Loaded> {
+        let works = self.works;
+        let most = GROUP_SIZES.thorough.load(Ordering::Relaxed);
+        let largest = GROUP_SIZES.with_copies.load(Ordering::Relaxed);
+        // a group may go on to the end of a leaf
+        let room = (largest + LEAF).min(self.left);
+        let own = || Memory::Own(Buffer::with_size(room as usize));
+        let mut memory = match self.big_file(cutter, room) {
+            Some((file, view)) => Memory::There(view, Some(file)),
+            None => own(),
+        };
+        let (mut files, mut there, mut far, mut near) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut fill, mut copied) = (0, 0);
+        loop {
+            let before = *cutter;
+            let parts = cutter.take(fill, (most + copied).min(largest));
+            if parts.is_empty() {
+                break;
+            }
+            let seen = match &mut memory {
+                Memory::Own(raw) => self.read_parts(&parts, raw, None, Some(&earlier.knife)),
+                Memory::There(view, _) => match self.see_part(view.data(), &parts, &earlier.knife) {
+                    // Whoever reads it finds out what is wrong. If there is something already, that is for the next group.
+                    Err(Fault::DiskFailed) => {
+                        *cutter = before;
+                        if fill != 0 {
+                            break;
+                        }
+                        memory = own();
+                        continue;
+                    }
+                    other => other,
+                },
+            };
+            let (good, pieces) = seen?;
+            fill = size_of_parts(&parts) as u64;
+            let again = earlier.find(&pieces, &good, works.pool, self.priority)?;
+            copied += again.far.iter().map(|c| c.size).sum::<u64>();
+            files.add_each(planned(&parts));
+            there.add_each(good);
+            far.add_each(again.far);
+            near.add_each(again.near);
+            if copied == 0 || fill - copied >= most / 8 * 7 {
+                break;
+            }
+        }
+        let size = fill as usize;
+        let raw = match &mut memory {
+            Memory::Own(raw) => {
+                raw.resize(size);
+                raw.clear_slack();
+                raw.ptr()
+            }
+            Memory::There(view, _) => view.data(),
+        };
+        let raw = RawBytes::new(raw, size);
+        let survey = Survey::new(&files, size, false);
+        works.pool.each(size.div_ceil(Survey::STRETCH), self.priority, |i| {
+            works.check()?;
+            let _span = trace::span("look");
+            unsafe { survey.look(raw.ptr(), i) };
+            Ok(())
+        })?;
+        Ok(Loaded {
+            start: self.start,
+            size: fill,
+            last: cutter.is_done(),
+            memory,
+            parts: there,
+            survey,
+            repeats: Some(RepeatFinder::with(size, near)),
+            far,
+            words: Vec::new(),
+            unread: None,
+        })
+    }
+    /// The next `room` bytes where they lie, if they all belong to one file.
+    fn big_file(&self, cutter: &Cutter, room: u64) -> Option<(File, View)> {
+        let source = *cutter.order.first()?;
+        let size = room.min(self.sources[source].found.size - cutter.at);
+        if size < room || size < GROUP_SIZES.worth_mapping.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.stay(source, cutter.at, size)
+    }
+    /// The same as `read_parts()` for a part of a mapped file. `raw`: where the group begins.
+    fn see_part(&self, raw: *const u8, parts: &[PartRef], knife: &Knife) -> Res<(Vec<FilePart>, Vec<Vec<Piece>>)> {
+        let [p] = parts else { unreachable!("a file has one part in a group, and there is only one") };
+        let s = self.source(p);
+        let slices: Vec<(u64, usize)> = heap::gather(slices_of(p));
+        let raw = RawBytes::new(raw, (p.offset + p.size) as usize);
+        let mut pieces: Vec<Vec<Piece>> = heap::gather(slices.iter().map(|_| Vec::new()));
+        self.works.pool.each_of(&mut pieces, self.priority, |k, pieces| {
+            self.works.check()?;
+            let _span = trace::span("read");
+            let (at, size) = slices[k];
+            let bytes = unsafe { raw.part((p.offset + at) as usize, size) };
+            io::load_soon(bytes.as_ptr(), size);
+            let first = ((p.file_offset + at) / LEAF) as usize;
+            for (leaf, to) in bytes.chunks(HASH_LEAF).zip(&s.leaves[first..]) {
+                to.store(hash_leaf(leaf, 0), Ordering::Relaxed);
+            }
+            knife.cut(bytes, p.offset + at, pieces);
+            Ok(())
+        })?;
+        s.is_complete(p.file_offset)?;
+        s.read.fetch_add(p.size, Ordering::Relaxed);
+        self.files_done(p);
+        Ok((planned(parts), pieces))
+    }
+
+    /// Reads the files of some parts to where they belong in the group. Returns what is really there, and in pieces if
+    /// there is a knife.
+    fn read_parts(
+        &self, parts: &[PartRef], raw: &mut [u8], filling: Option<&Filling>, knife: Option<&Knife>,
+    ) -> Res<(Vec<FilePart>, Vec<Vec<Piece>>)> {
+        const { assert!(Knife::STEP == SLICE) };
+        let works = self.works;
+        let arrived = |bytes: &[u8], offset: u64| {
+            if let Some(filling) = filling {
+                filling.arrived(bytes, offset);
+            }
         };
 
         /// Slices of big files, handfuls of small ones.
@@ -723,9 +965,7 @@ impl Reading<'_> {
         let mut i = 0;
         while i < parts.len() {
             if parts[i].size > SLICE as u64 {
-                for at in (0..parts[i].size).step_by(SLICE) {
-                    tasks.add(Task::Slice { part: i, at, size: (parts[i].size - at).min(SLICE as u64) as usize });
-                }
+                tasks.add_each(slices_of(&parts[i]).map(|(at, size)| Task::Slice { part: i, at, size }));
                 i += 1;
                 continue;
             }
@@ -738,7 +978,7 @@ impl Reading<'_> {
         }
         let grown = |f: &File, p: &PartRef| {
             let s = self.source(p);
-            if !check_sizes || p.file_offset != 0 {
+            if !self.check_sizes || p.file_offset != 0 {
                 return false;
             }
             match f.size() {
@@ -762,21 +1002,21 @@ impl Reading<'_> {
             heap::gather(parts.iter().map(|p| if p.size > SLICE as u64 { open(p) } else { None }));
         // where reading a part first came to the end of the file
         let ends: Vec<AtomicU64> = heap::gather(parts.iter().map(|p| AtomicU64::new(p.size)));
-        let bytes = Apart::new(&mut raw);
-        let read = |f: Option<&File>, i: usize, at: u64, n: usize, together: bool| {
+        let bytes = Apart::new(raw);
+        let read = |f: Option<&File>, i: usize, at: u64, n: usize, together: bool, pieces: &mut Vec<Piece>| {
             let (p, s) = (&parts[i], self.source(&parts[i]));
             let place = p.offset + at;
             // every byte belongs to one task
             let to = unsafe { bytes.part(place as usize, n) };
             let Some(f) = f else {
                 to.fill(0);
-                return filling.arrived(to, place);
+                return arrived(to, place);
             };
             // hash and search leaf by leaf, while it is in the cache
             let r = f.read_steps(p.file_offset + at, to, together, HASH_LEAF, |leaf, k| {
                 let number = ((p.file_offset + at) as usize + k) / HASH_LEAF;
                 s.leaves[number].store(hash_leaf(leaf, 0), Ordering::Relaxed);
-                filling.arrived(leaf, place + k as u64);
+                arrived(leaf, place + k as u64);
             });
             let got = match r {
                 Ok(got) => got,
@@ -789,20 +1029,27 @@ impl Reading<'_> {
                 ends[i].fetch_min(at + got as u64, Ordering::AcqRel);
                 let rest = unsafe { bytes.part(place as usize + got, n - got) };
                 rest.fill(0);
-                filling.arrived(rest, place + got as u64);
+                arrived(rest, place + got as u64);
+            }
+            if let Some(knife) = knife {
+                for (skip, n) in slices(p.file_offset + at, got as u64) {
+                    knife.cut(unsafe { bytes.part((place + skip) as usize, n) }, place + skip, pieces);
+                }
             }
         };
-        works.pool.each(tasks.len(), self.priority, |t| {
+        let mut pieces: Vec<Vec<Piece>> = heap::list(tasks.len());
+        pieces.resize_with(tasks.len(), Vec::new);
+        works.pool.each_of(&mut pieces, self.priority, |t, pieces| {
             works.check()?;
             let _span = trace::span("read");
             match &tasks[t] {
-                Task::Slice { part, at, size } => read(big[*part].as_ref(), *part, *at, *size, true),
+                Task::Slice { part, at, size } => read(big[*part].as_ref(), *part, *at, *size, true, pieces),
                 Task::Files(all) => {
                     if t % 8 == 0 {
                         works.status.current(&self.source(&parts[all.start]).found.name);
                     }
                     for i in all.clone() {
-                        read(open(&parts[i]).as_ref(), i, 0, parts[i].size as usize, false);
+                        read(open(&parts[i]).as_ref(), i, 0, parts[i].size as usize, false, pieces);
                     }
                 }
             }
@@ -814,11 +1061,15 @@ impl Reading<'_> {
         let mut there = Vec::new();
         for (p, end) in parts.iter().zip(&ends) {
             let s = self.source(p);
+            s.is_complete(p.file_offset)?;
             let failed = s.failed();
             let good =
                 if failed || s.read.load(Ordering::Relaxed) != p.file_offset { 0 } else { end.load(Ordering::Acquire) };
             if good < p.size {
+                s.shorter.store(true, Ordering::Relaxed);
                 raw[(p.offset + good) as usize..(p.offset + p.size) as usize].fill(0);
+                let gone = p.offset + good..p.offset + p.size;
+                pieces.iter_mut().for_each(|list| list.retain(|x| x.end() <= gone.start || x.end() > gone.end));
             }
             if failed {
                 continue;
@@ -827,19 +1078,33 @@ impl Reading<'_> {
             there.add(FilePart { offset: p.offset, size: good, file_offset: p.file_offset });
             self.files_done(p);
         }
-        let mut words = Vec::new();
-        if let (true, Some(repeats)) = (samples, &repeats) {
-            self.see_samples(RawBytes::new(raw.ptr(), size), &survey, repeats, &mut words)?;
-        }
-        Ok(Loaded { memory: Memory::Own(raw), parts: there, survey, repeats, words, unread: None })
+        Ok((there, pieces))
     }
+}
+/// Cuts a part of a big file, always at the same places in the file, wherever the group begins. Position and size.
+fn slices_of(p: &PartRef) -> impl Iterator<Item = (u64, usize)> + use<> {
+    slices(p.file_offset, p.size)
+}
+fn slices(first: u64, size: u64) -> impl Iterator<Item = (u64, usize)> {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        let n = (SLICE as u64 - (first + at) % SLICE as u64).min(size - at);
+        at += n;
+        (n != 0).then_some((at - n, n as usize))
+    })
+}
+/// Of a group that ends with these.
+fn size_of_parts(parts: &[PartRef]) -> usize {
+    parts.last().map_or(0, |p| (p.offset + p.size) as usize)
+}
+fn planned(parts: &[PartRef]) -> Vec<FilePart> {
+    heap::gather(parts.iter().map(|p| FilePart { offset: p.offset, size: p.size, file_offset: p.file_offset }))
 }
 
 /// Tells which stretches of a group are complete while it is read: whoever brings the last bytes of one looks at it and
 /// searches it for repeats while they are still in the cache.
 struct Filling<'a> {
     base: *const u8,
-    size: usize,
     /// Of every stretch; empty if nobody wants to look.
     missing: Vec<AtomicU64>,
     survey: &'a Survey,
@@ -867,7 +1132,6 @@ impl Filling<'_> {
             }
             offset += here;
         }
-        debug_assert!(end as usize <= self.size);
     }
 }
 
@@ -884,12 +1148,13 @@ impl Works<'_> {
     }
 
     fn encode(&self, f: &Flight, loaded: Loaded, sources: &[Source], thorough: bool) -> Res<Group> {
-        let Loaded { memory, parts, survey, repeats, words, unread } = loaded;
+        let Loaded { size, memory, parts, survey, repeats, far, words, unread, .. } = loaded;
         let scratch = matches!(memory, Memory::Own(_));
         let (bytes, owner, mut view) = match memory {
             Memory::Own(raw) => (RawBytes::new(raw.ptr(), raw.len()), f.owner(raw, true), None),
             Memory::There(there, still) => {
-                let bytes = RawBytes::new(there.data(), there.len());
+                // the view may go on beyond the group
+                let bytes = RawBytes::new(there.data(), size as usize);
                 match unread {
                     // the view goes earlier than the rest: whoever needs a piece reads it from the file
                     Some(_) => (bytes, f.owner((), true), Some(f.owner(there, false))),
@@ -908,6 +1173,13 @@ impl Works<'_> {
                         path: PathBuf::new(),
                         ..Default::default()
                     });
+                    // other groups may already rely on what was there a moment ago
+                    if !f.alone {
+                        lock(&self.lost).get_or_insert_with(|| Error {
+                            path: sources[unread.source].found.source.clone(),
+                            ..e.clone()
+                        });
+                    }
                     self.fail(&sources[unread.source], unread.source, e);
                     to[have..].fill(0);
                 }
@@ -932,7 +1204,8 @@ impl Works<'_> {
         };
         let job = Job { pool: self.pool, stop: self.stop, bytes_done: &self.status.bytes_done };
         let sink = |block: usize, at: u64, payload: &[u8]| self.write_block(f, block, at, payload);
-        encode_group(raw, &parts, &survey, repeats.as_ref(), self.options.level, job, &sink)
+        let group = encode_group(raw, &parts, &survey, repeats.as_ref(), &far, self.options.level, job, &sink)?;
+        lock(&self.lost).take().map_or(Ok(group), |e| Err(e.into()))
     }
     fn write_block(&self, f: &Flight, block: usize, mut at: u64, payload: &[u8]) -> Res {
         let _span = trace::span("write");

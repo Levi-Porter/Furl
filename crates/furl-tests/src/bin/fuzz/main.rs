@@ -27,13 +27,15 @@ mod vandal;
 mod watch;
 
 use std::process::exit;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 use std::{env, fs, path::PathBuf};
 
 use furl_engine::Level;
 use furl_engine::archive::io;
+use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::memory;
-use furl_tests::{Content, Kind, Rng};
+use furl_tests::{Content, Kind, Rng, SmallGroups};
 
 use desk::{Desk, Expected};
 use model::{Base, NewFile, honestly, make_base, unlikely, write};
@@ -88,6 +90,24 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
     let libraries: Vec<_> =
         (0..8).map(|i| NewFile::new(format!("lib {i}.dll"), c.make(Program, 300_000 + 25_000 * i))).collect();
     list.push(make_base("libraries", &libraries, Fast, ""));
+    // several groups, most of which repeat something of others: whole files, the ends of files, and some with changes
+    let mut versions = Vec::new();
+    for (i, kind) in [Program, Text, Table, Random, Code].into_iter().enumerate() {
+        let first = c.make(kind, 380_000 + 10_000 * i);
+        let changed = [&first[..100_001], b"something new", &first[130_000..]].concat();
+        for (version, b) in [first.clone(), changed, first[200_000..].to_vec(), first].into_iter().enumerate() {
+            versions.push(NewFile::new(format!("version {version}/file {i}.dat"), b));
+        }
+    }
+    let small_groups = SmallGroups::of(1);
+    list.push(make_base("versions", &versions, Balanced, ""));
+    list.push(make_base("versions, fast", &versions, Fast, ""));
+    list.push(make_base("versions, smallest", &versions, Maximum, "secret"));
+    drop(small_groups);
+    for b in &list[list.len() - 3..] {
+        let far = b.model.index.groups.iter().filter(|g| g.far_copies().next().is_some()).count();
+        watch::check(far >= 2, format!("only {far} groups of \"{}\" copy from others", b.name));
+    }
     let small = list.len();
     if !options().quick {
         // several blocks per lane, which refer to each other, and enough text for teams of threads
@@ -130,6 +150,8 @@ fn archives(seconds: f64) {
         }
     }
     run_cases("archives", seconds, |rng| {
+        // what later groups need is kept, or restored again
+        KEEP_AT_MOST.store(if rng.one_in(2) { 0 } else { u64::MAX }, Relaxed);
         if rng.one_in(8) {
             note("an unlikely archive");
             memory::trim();

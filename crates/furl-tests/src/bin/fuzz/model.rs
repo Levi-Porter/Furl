@@ -7,7 +7,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use furl_engine::archive::container::{Container, HEADER_SIZE, Header, INDEX_CONTEXT, cipher_context, stored_size};
 use furl_engine::archive::crypto::Cipher;
 use furl_engine::archive::decode::unpack_small;
-use furl_engine::archive::group::pack_small;
+use furl_engine::archive::group::{IN_PARTS, pack_small};
 use furl_engine::archive::index::{Block, Codec, Group, Index, Item, Lane, Piece};
 use furl_engine::archive::pieces::{part_begin, sorted_payload};
 use furl_engine::base::Buffer;
@@ -202,7 +202,7 @@ impl Model {
     }
     fn groups_as_bytes(&self) -> Bytes {
         let mut w = ByteWriter::new();
-        self.index.serialize_groups(&mut w);
+        self.index.serialize_groups(&mut w, Header::version_for(&self.index.groups));
         w.into_data()
     }
 }
@@ -222,7 +222,8 @@ pub fn write(m: &mut Model, lie: &mut dyn FnMut(Part)) -> Bytes {
     m.settle();
     lie(Part::Index(&mut m.index));
     // few rounds are enough for us
-    let mut h = Header { encrypted: !m.password.is_empty(), rounds: 3, ..Default::default() };
+    let version = Header::version_for(&m.index.groups);
+    let mut h = Header { version, encrypted: !m.password.is_empty(), rounds: 3, ..Default::default() };
     let cipher = h.encrypted.then(|| Cipher::new(&m.password, &h.salt, h.rounds).unwrap());
     let mut file = vec![0; HEADER_SIZE];
     let put = |file: &mut Bytes, b: &[u8], context: u64| {
@@ -256,7 +257,15 @@ pub fn write(m: &mut Model, lie: &mut dyn FnMut(Part)) -> Bytes {
     m.index.serialize_items(&mut items);
     let mut items = items.into_data();
     lie(Part::Plain(&mut groups, &mut items));
-    let (first, second) = (pack_small(&groups), pack_small(&items));
+    let (mut first, second) = (pack_small(&groups), pack_small(&items));
+    if version > 1 {
+        // one part is as good as several
+        let mut w = ByteWriter::new();
+        w.byte(IN_PARTS.into());
+        w.number(groups.len() as u64);
+        w.sized(&first);
+        first = w.into_data();
+    }
     let mut packed = (first.len() as u32).to_le_bytes().to_vec();
     packed.extend_from_slice(&first);
     packed.extend_from_slice(&second);
@@ -415,16 +424,29 @@ pub mod unlikely {
         raw: Bytes,
     }
 
+    /// A group that later ones copy from.
+    struct Before {
+        start: u64,
+        raw: Bytes,
+        /// What comes from another group, or is not there: nobody may take that.
+        barred: Vec<(usize, usize)>,
+    }
+
     pub fn make(content: &mut Content, rng: &mut Rng) -> Model {
         let mut m = Model::default();
         let mut start = if rng.one_in(2) { 0 } else { rng.below(5000) as u64 };
-        for _ in 0..1 + rng.below(2) {
+        let mut before = Vec::new();
+        let most = if rng.one_in(3) { 6 } else { 2 };
+        for _ in 0..1 + rng.below(most) {
             let mut g = Group { start, ..Default::default() };
             let mut payloads = Vec::new();
             let live = add_blocks(&mut g, &mut payloads, content, rng);
-            let raw = add_copies(&mut g, &live, rng);
+            let raw = add_copies(&mut g, &live, &before, rng);
             start += (raw.len() + rng.below(3)) as u64;
             add_files(&g, &raw, &mut m.index.items, rng);
+            let elsewhere = g.repeats.iter().filter(|r| r.is_hole() || r.is_far());
+            let barred = elsewhere.map(|r| (r.to as usize, r.end() as usize)).collect();
+            before.push(Before { start: g.start, raw, barred });
             m.index.groups.push(g);
             m.payloads.push(payloads);
         }
@@ -530,8 +552,12 @@ pub mod unlikely {
         text
     }
     /// Puts copies and holes between the live bytes. Returns all bytes of the group.
-    fn add_copies(g: &mut Group, live: &[u8], rng: &mut Rng) -> Bytes {
+    fn add_copies(g: &mut Group, live: &[u8], before: &[Before], rng: &mut Rng) -> Bytes {
         let mut raw = Bytes::new();
+        let mut far: Vec<(usize, usize)> = Vec::new();
+        let free = |barred: &[(usize, usize)], from: usize, size: usize| {
+            size != 0 && barred.iter().all(|x| from + size <= x.0 || x.1 <= from)
+        };
         let every = 1 + rng.size(live.len());
         let mut at = 0;
         while at < live.len() || !rng.one_in(4) {
@@ -546,12 +572,27 @@ pub mod unlikely {
             }
             let mut size = 1 + rng.size(3000);
             let to = raw.len();
+            if !before.is_empty() && rng.one_in(3) {
+                let b = rng.pick(before);
+                let n = size.min(b.raw.len());
+                let from = rng.below(b.raw.len() - n + 1);
+                if free(&b.barred, from, n) {
+                    let distance = g.start + to as u64 - (b.start + from as u64);
+                    g.repeats.push(Repeat { to: to as u64, from: to as i64 - distance as i64, size: n as u64 });
+                    raw.extend_from_slice(&b.raw[from..from + n]);
+                    far.push((to, to + n));
+                    continue;
+                }
+            }
             let mut from = to; // a hole
             if !rng.one_in(10) {
-                size = size.min(to);
-                from = rng.below(to - size + 1);
+                let n = size.min(to);
+                let near = rng.below(to - n + 1);
+                if free(&far, near, n) {
+                    (from, size) = (near, n);
+                }
             }
-            g.repeats.push(Repeat { to: to as u64, from: from as u64, size: size as u64 });
+            g.repeats.push(Repeat { to: to as u64, from: from as i64, size: size as u64 });
             if from == to {
                 raw.resize(to + size, 0);
             } else {

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use super::container::{Container, SIGNATURE};
 use super::contents::thread_count;
-use super::index::{Item, path_is_plain};
+use super::index::{Item, group_at, path_is_plain};
 use super::io::{self, File, Found};
 use super::other;
 use super::progress::{Status, reporting};
@@ -270,13 +270,21 @@ impl Work<'_> {
             let mut items: Vec<Item> = core::mem::take(&mut old.index.items);
             items.retain(|i| !going.takes(&i.path, &i.path));
             // groups and files are both in the order of the stream
+            let groups = &old.index.groups;
             let mut rest = items.iter().filter(|i| !i.folder && i.size != 0).peekable();
-            for g in &old.index.groups {
+            let mut needed = heap::gather(groups.iter().map(|g| {
                 while rest.next_if(|i| i.start + i.size <= g.start).is_some() {}
-                // what nobody needs any more stays behind
-                if rest.peek().is_some_and(|i| i.start < g.start + g.raw_size) {
-                    w.keep(&old, g)?;
+                rest.peek().is_some_and(|i| i.start < g.end())
+            }));
+            // from the last one on, because those that others copy from come before them
+            for (i, g) in groups.iter().enumerate().rev() {
+                if needed[i] {
+                    g.far_copies().for_each(|c| needed[group_at(groups, g.source_of(c)).unwrap()] = true);
                 }
+            }
+            // what nobody needs any more stays behind
+            for (g, _) in groups.iter().zip(needed).filter(|(_, needed)| *needed) {
+                w.keep(&old, g)?;
             }
             w.index.items = items;
             // the old archive must be closed before it can be replaced, which happens here

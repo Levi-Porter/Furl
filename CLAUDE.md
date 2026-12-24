@@ -55,7 +55,8 @@ the app needs as well). Nothing unwinds across it. `base` has what all stands on
 
 **Packing** (`archive/create.rs`, `writer.rs`): scan folders, order files by type and name, cut the stream of contents into groups of
 256 MB (192 for the thorough way, if there are several). A first look at every 64 KB (`Survey` in `classify.rs`) and sampling for
-repeats (`repeats.rs`) come first; `-1` and `-2` only look at samples. `encode_group` takes long repeats out and goes on in one of two ways:
+repeats (`repeats.rs`) come first; `-1` and `-2` only look at samples of a group that lies in one big file. `encode_group` takes long repeats
+out and goes on in one of two ways:
 - *Direct* (`direct.rs`, `-1` and `-2`): the samples decide how everything is cut and coded. Then each block is a single task,
   from the file or the group's memory to the finished payload, the longest first, in memory that the task before has used
   (`memory::Arena`). If a group lies in one big file, nothing reads it as a whole: every task reads its own piece and makes the
@@ -70,6 +71,15 @@ less on average, because to open them takes longer than all else, and else the t
 `pieces.rs` has what both need: cutting, trying samples in several ways (`decide`), payloads, and `Sequence`, which gives finished blocks
 their final order and lets the writer have them while others are still being compressed. Groups overlap (`Flight`): the next one
 starts when the current one has hardly more left to begin than there are threads (`RawGroup::nearly_done`).
+
+**Far copies** (`earlier.rs`). If an archive has several groups, each is also searched for what earlier ones have. Those are not in memory
+any more: `Knife` cuts all contents into pieces of about 1 KB, at places that depend on the content alone, and `Earlier` keeps a fingerprint of
+128 bits for each and where it came first. Pieces that come again are copied from there; what repeats within the group itself is found in the
+same way, instead of by sampling. For the thorough way `Reading::fill_up` adds files to a group until 192 MB are left besides the copies. Groups
+are loaded one after the other, while the one before is being packed. `read.rs` looks ahead which stretches of a group later ones need (`Lending`),
+sets them aside when it has been restored, and restores them once more if there is no memory for that (`KEEP_AT_MOST`). An archive with far copies
+has version 2 of the format, all others keep version 1. Tests make groups small to have several (`GROUP_SIZES`, `SmallGroups`); then files are also
+mapped from a smaller size on, or half of the ways would never be seen.
 
 **Unpacking** (`read.rs`, `decode.rs`): blocks are read when their turn comes. If a group lies inside one big file the
 results go straight into a mapping of it; one thread touches its pages ahead of the others, and finished parts are let go of while
@@ -103,6 +113,12 @@ works for everybody who uses the PC. All it wants to have done in Explorer or to
 
 ## Rules that are easy to break
 
+- What a far copy takes must be its group's own: neither a far copy itself nor a hole, and no copy within a group may begin in a far one. So
+  nobody has to follow chains. `Index::parse` refuses everything else, and the packer must never make it: always the first place that has a piece.
+- A file that has lost a part must never pass for complete. `Source::is_complete` compares what has been read of it with what should have been, at every
+  part and in the end, and ends the job if there is no known reason. Whoever brings contents into a group in a new way has to count them there.
+- Fingerprints stand for contents that nobody can compare any more. Pieces are only remembered if their bytes really go into the archive. Whatever
+  has been read for them and cannot be read again later ends the job (`Works::lost`), because other groups may rely on it.
 - Whoever reads a group's memory holds a copy of `RawGroup::owner` as long as it does, also in threads that count or look at samples:
   after an error or when everybody else is done, nothing else keeps it.
 - Buffers are readable `SLACK` bytes past their end, never more. What is restored in its final place is never written past its end, because

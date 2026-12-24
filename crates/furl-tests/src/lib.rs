@@ -14,6 +14,8 @@ pub use handmade::in_old_letters;
 
 use std::env::var;
 
+use furl_engine::archive::group::GROUP_SIZES;
+
 pub fn quick() -> bool {
     var("FURL_TESTS").as_deref() != Ok("long")
 }
@@ -28,6 +30,21 @@ pub fn with_7zip() -> bool {
 fn start() {
     if var("FURL_WITHOUT_7ZIP").is_ok() {
         furl_engine::archive::other::SevenZip::hide();
+    }
+}
+
+/// Groups of so many megabytes for as long as this lives, so that archives have several of them.
+pub struct SmallGroups;
+impl SmallGroups {
+    pub fn of(megabytes: u64) -> Self {
+        let m = megabytes << 20;
+        GROUP_SIZES.set(m, m, 3 * m, m / 2);
+        Self
+    }
+}
+impl Drop for SmallGroups {
+    fn drop(&mut self) {
+        GROUP_SIZES.set(256 << 20, 192 << 20, 384 << 20, 8 << 20);
     }
 }
 

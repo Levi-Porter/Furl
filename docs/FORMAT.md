@@ -1,4 +1,4 @@
-# The .furl format, version 1
+# The .furl format
 
 This describes how an archive is laid out and why. The byte-exact definition of the coded streams is the code; every
 section names the files to look at, below `crates/furl-engine/src`. All numbers are little endian. "Number" means a
@@ -30,7 +30,7 @@ only once. Everything is cut so that many threads can work at the same time, bot
 
 | At | Size | |
 |---:|---:|---|
-| 0 | 8 | signature `46 55 52 4C 1A 0D 0A`, format version `01` |
+| 0 | 8 | signature `46 55 52 4C 1A 0D 0A`, format version `01` or `02` |
 | 8 | 4 | flags: 1 = encrypted |
 | 12 | 4 | rounds of the password function |
 | 16 | 8 | position of the index |
@@ -41,6 +41,11 @@ only once. Everything is cut so that many threads can work at the same time, bot
 | 64 | | payload of the groups, block after block, then the index |
 
 A new archive is written to a temporary file and renamed when it is complete, so there is never a half-written one.
+
+**Versions.** An archive has the first version that can say all there is to say. Version 2 (Furl 1.3) is needed as soon as a
+group copies something from another one, which takes more than one group, so more than 256 MB of files. It lists copies in
+another order, allows larger groups, and packs long metadata in parts. Everything else is the same. Older versions of Furl
+say that such an archive was made by a newer one.
 
 Checksums are 64 bits, not cryptographic (`base/hash.rs`); of those of the blocks the index keeps the lower 32. They cover
 stored bytes, so damage is noticed before anything is decoded. Files have a second checksum over their contents: hashes of
@@ -56,19 +61,29 @@ block in the archive is authenticated as well, so blocks cannot be swapped.
 `archive/index.rs`
 
 Four bytes with the size of the first half, then the two halves, each packed on its own (first byte: 0 plain, 1 block
-sorted, 2 LZ). Numbers of one kind stand next to each other, which packs much better than records.
+sorted, 2 LZ). Numbers of one kind stand next to each other, which packs much better than records. In version 2 a half
+can also consist of parts (first byte 3): the size of all together, then size and content of every part, packed in one of
+the other ways. All parts but the last hold 1 MB.
 
 *First half:* level, time of creation, comment, then the groups. *Second half:* the items (files and folders): paths
 as differences from the previous one, attributes, times, sizes, positions in the stream, checksums.
 
 **Stream and groups.** The contents of all files, one after the other, form one long stream. Files are ordered by type and
-name so that alike data comes together. The stream is cut into groups of up to 256 MB that do not depend on each other. An
-update keeps the groups it does not have to touch and appends new ones.
+name so that alike data comes together. The stream is cut into groups of up to 256 MB. They are packed on their own, except
+that a group may copy stretches from earlier ones. An update keeps the groups that somebody still needs, if only another
+group, and appends new ones.
 
-**Copies.** A group lists stretches that repeat earlier ones in the same group: target, source, size. A copy whose
-source is its own target is a hole (a file that could not be read); holes read as zeros, and copies may begin or end in
-them. What copies leave over are the *live* bytes, numbered without gaps; everything below only knows these numbers
-(`LiveMap`).
+**Copies.** A group lists stretches that repeat earlier ones: target, source, size. A copy whose source is its own target is a
+hole (a file that could not be read); holes read as zeros, and copies within the group may begin or end in them. What copies
+leave over are the *live* bytes, numbered without gaps; everything below only knows these numbers (`LiveMap`).
+
+For every copy there is the gap to the one before, the distance from source to target in the stream, and the size. Version 1
+writes these three numbers for one copy after the other, version 2 first all gaps, then all distances, each as the difference
+to the one before, then all sizes.
+
+**Far copies** (version 2, `archive/earlier.rs`) have a distance that leads out of the group. Their source lies within one
+earlier group and touches nothing there that is a hole or a far copy itself, and copies within a group take nothing from its
+far copies. So there are no chains: whoever restores a part of a group needs some parts of others for it, and nothing beyond.
 
 **Blocks and pieces.** A block has a codec, a lane, a payload size, a checksum, and a list of pieces. A piece says which live
 bytes it restores, how many bytes it has inside the block, and which transforms were applied, in this order: 16 = UTF-16
@@ -142,7 +157,7 @@ that size, the remainder is noise and goes out as it is.
 | | |
 |---|---|
 | Size of a file or archive | 2^60 bytes |
-| Group | 257 MB (a file is only cut at whole megabytes) |
+| Group | 257 MB (a file is only cut at whole megabytes); in version 2 with far copies 512 MB, and 257 MB without them |
 | Piece | 16 MB |
 | Sorted block | 16 MB |
 | LZ block | 4 MB |

@@ -10,6 +10,7 @@ use furl_engine::archive::container::Header;
 use furl_engine::archive::group::PATIENCE;
 use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Repeat, WORDS};
 use furl_engine::archive::io::{self, Mapping};
+use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::bytes::ByteWriter;
 use furl_engine::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
 use furl_engine::base::pool::{Pool, Priority, attempt as attempt_to};
@@ -18,7 +19,7 @@ use furl_engine::codec::lz::Sequence;
 use furl_engine::codec::{bwt, lz};
 use furl_engine::*;
 use furl_tests::handmade::{Member, entry, gzip, member, seven_zip, tar, zip};
-use furl_tests::{Content, Kind, Quietly, Rng, change, hard_content, input, make, open_with};
+use furl_tests::{Content, Kind, Quietly, Rng, SmallGroups, change, hard_content, input, make, open_with};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateHardLinkW, CreateSymbolicLinkW, FILE_SHARE_READ, GetDiskFreeSpaceExW, LOCKFILE_EXCLUSIVE_LOCK,
@@ -178,7 +179,7 @@ fn swollen(codec: Codec, blocks: usize) -> Attack {
 fn hole_as_file(size: u64) -> Attack {
     let mut m = one_file(3 << 20);
     let g = &mut m.index.groups[0];
-    g.repeats.push(Repeat { to: g.raw_size, from: g.raw_size, size });
+    g.repeats.push(Repeat { to: g.raw_size, from: g.raw_size as i64, size });
     g.raw_size += size;
     m.index.items[0].size += size;
     attack(m, REFUSED)
@@ -215,6 +216,66 @@ fn blocks_without_content() -> Attack {
         g.raw_size += 100;
     }
     attack(m, REFUSED)
+}
+/// Three groups of a thousand bytes each, with room between the first two. The last one is a file that is copied from
+/// `from` in the stream, and the one before it may have something as well.
+fn from_elsewhere(from: u64, size: u64, before: &[Repeat], expected: Expected) -> Attack {
+    let mut m = one_file(1000);
+    let content = pattern(1000);
+    for (start, name) in [(1100, "second"), (2100, "third")] {
+        let mut g = m.index.groups[0].clone();
+        g.start = start;
+        m.index.groups.push(g);
+        m.payloads.push(m.payloads[0].clone());
+        m.index.items.push(file_item(name, start, &content));
+    }
+    let g = &mut m.index.groups[1];
+    for c in before {
+        // it goes on behind its own thousand bytes
+        g.repeats.push(Repeat { to: g.raw_size, ..*c });
+        g.raw_size += c.size;
+    }
+    let moved = g.raw_size - 1000;
+    let last = &mut m.index.groups[2];
+    last.start += moved;
+    m.index.items[2].start += moved;
+    let to = last.raw_size;
+    last.repeats.push(Repeat { to, from: from as i64 - last.start as i64, size });
+    last.raw_size += size;
+    let copied: Bytes =
+        content.iter().chain(&content).copied().skip((from % 1100) as usize).take(size as usize).collect();
+    m.index.items.push(file_item("copied", last.start + to, &copied));
+    attack(m, expected)
+}
+/// A copy within a group whose source comes from another one.
+fn from_what_was_copied() -> Attack {
+    let mut a = from_elsewhere(0, 500, &[], REFUSED);
+    let g = &mut a.model.index.groups[2];
+    g.repeats.push(Repeat { to: 1500, from: 1200, size: 100 });
+    g.raw_size += 100;
+    a.model.index.items.push(file_item("chain", g.start + 1500, &pattern(1000)[200..300]));
+    a
+}
+/// Very many groups, each of which wants a little of all that came before it.
+fn everybody_wants_something() -> Attack {
+    const GROUPS: u64 = 100;
+    let mut m = one_file(5000);
+    let (first, item) = (m.index.groups[0].clone(), m.index.items[0].clone());
+    for i in 1..GROUPS {
+        let mut g = Group { start: 1_000_000 * i, ..first.clone() };
+        for k in 0..i {
+            let from = 1_000_000 * k as i64 + 7 * i as i64 - g.start as i64;
+            g.repeats.push(Repeat { to: g.raw_size, from, size: 1000 });
+            g.raw_size += 1000;
+        }
+        m.index.items.push(Item { path: i.to_string(), start: g.start, ..item.clone() });
+        let own = pattern(5000);
+        let copied: Bytes = (0..i).flat_map(|_| own[7 * i as usize..][..1000].to_vec()).collect();
+        m.index.items.push(file_item(format!("copied {i}"), g.start + 5000, &copied));
+        m.index.groups.push(g);
+        m.payloads.push(m.payloads[0].clone());
+    }
+    attack(m, GOOD)
 }
 fn petabyte() -> Attack {
     let mut m = one_file(1000);
@@ -266,7 +327,7 @@ fn scattered_copies() -> Attack {
     let g = &mut m.index.groups[0];
     for i in order {
         let from = i * 2 * SIZE;
-        g.repeats.push(Repeat { to: raw.len() as u64, from: from as u64, size: SIZE as u64 });
+        g.repeats.push(Repeat { to: raw.len() as u64, from: from as i64, size: SIZE as u64 });
         raw.extend_from_within(from..from + SIZE);
     }
     g.raw_size = raw.len() as u64;
@@ -632,8 +693,9 @@ fn unreadable(desk: &Desk, rng: &mut Rng) {
             put(file, i, &mut locks, &mut closed, rng);
         }
         let most: usize = files.iter().map(Vec::len).sum();
-        let level = if rng.one_in(2) { Level::Fast } else { Level::Balanced };
+        let level = *rng.pick(&[Level::Fast, Level::Balanced, Level::Maximum]);
         let o = CreateOptions { level, threads: options().threads, ..Default::default() };
+        let _small = rng.one_in(2).then(|| SmallGroups::of(1)); // some of which copy from others
         let inputs = [input(folder.as_path(), "in")];
         // Locked parts of big files only matter on disks where files are not mapped into memory.
         note(format!("{} files, {} of them locked", files.len(), locks.len()));
@@ -737,9 +799,12 @@ fn busy_files(desk: &Desk, rng: &mut Rng) {
                 break;
             }
             begin_story(&format!("{before}; round {round}"));
-            let o = CreateOptions { level: Level::Fast, threads: options().threads, ..Default::default() };
+            let level = if round % 4 < 3 { Level::Fast } else { Level::Maximum };
+            let o = CreateOptions { level, threads: options().threads, ..Default::default() };
             let made = {
                 let _unmapped = Unmapped::if_(round % 2 != 0);
+                // the files begin as the same, so that groups have much in common
+                let _small = (round % 4 > 1).then(|| SmallGroups::of(3));
                 note("create");
                 make(&desk.archive, &[input(folder.as_path(), "in")], &o)
             };
@@ -784,6 +849,7 @@ fn hard_to_pack(desk: &Desk, rng: &mut Rng) {
             })
             .collect();
         choose_way(rng.below(3));
+        let _small = rng.one_in(3).then(|| SmallGroups::of(1 + rng.below(3) as u64));
         let (level, threads) = (*rng.pick(&Level::ALL), 1 + rng.below(12) as u32);
         begin_case();
         let begin = Instant::now();
@@ -979,6 +1045,24 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
     for name in ["made.zip", "made.7z", "made.tar.gz", "made.tar.xz", "made.tar.zst"] {
         attempt(name, 100, &|| pack(name, Level::Fast));
     }
+    // groups that copy from each other, with what they need kept and restored again
+    for name in ["book.txt", "lib.dll", "noise"] {
+        fs::copy(folder.join(name), folder.join(format!("again {name}"))).unwrap();
+    }
+    {
+        let _small = SmallGroups::of(2);
+        attempt("create several groups", 100, &|| pack("made.furl", Level::Balanced));
+        attempt("create several groups, thorough", 100, &|| pack("made.furl", Level::Maximum));
+    }
+    for keep in [u64::MAX, 0] {
+        KEEP_AT_MOST.store(keep, Relaxed);
+        let test = || {
+            let a = open_with(desk.more.join("made.furl"), "");
+            a.as_ref().map_or_else(|e| Some(e.code), |a| code(&a.check()))
+        };
+        attempt("test several groups", 100, &test);
+    }
+    KEEP_AT_MOST.store(u64::MAX, Relaxed);
     for name in names_in(&desk.more) {
         check(!name.ends_with(".tmp"), format!("{name} stays behind"));
         if name.starts_with("made.") {
@@ -1020,6 +1104,9 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
             let size = rng.size(5000);
             files.insert(format!("in/deep/er/{i}"), c.make(Kind::Text, size));
         }
+        for name in ["book.txt", "lib.dll", "photo"] {
+            files.insert(format!("in/later/{name}"), files[&format!("in/{name}")].clone());
+        }
     }
     for (name, b) in &files {
         let p = desk.more.join(name.replace('/', "\\"));
@@ -1040,9 +1127,13 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
         let unmapped = round % 4 > 1;
         let way = if (round + round / 2) % 2 != 0 { 2 } else { 0 };
         choose_way(way);
+        let small = round % 3 == 1;
+        let _small = small.then(|| SmallGroups::of(2));
+        KEEP_AT_MOST.store(if round % 2 == 0 { 0 } else { u64::MAX }, Relaxed);
         if !check(make(&made, &inputs, &o).is_ok(), "create fails") {
             return;
         }
+        let way = format!("{way}{}", if small { ", small groups" } else { "" });
         let mut attempt =
             |what: &str, times: usize, access: u32, f: &dyn Fn() -> Option<Errc>, right: &dyn Fn() -> bool| {
                 let paged = access != 0;
@@ -1140,6 +1231,7 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
         attempt("extract", 100, FILE_MAP_WRITE, &unpack, &extracted);
     }
     choose_way(0);
+    KEEP_AT_MOST.store(u64::MAX, Relaxed);
     _ = fs::remove_file(&made);
     print_tally();
 }
@@ -1296,7 +1388,7 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 39] = [
+const ATTACKS: [(&str, How, bool); 50] = [
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1336,6 +1428,17 @@ const ATTACKS: [(&str, How, bool); 39] = [
     ("blocks without content", A(blocks_without_content), false),
     ("a disk that is too small", H(small_disk), false),
     ("very many files", H(many_files), SLOW),
+    ("a copy from another group", A(|| from_elsewhere(0, 1000, &[], GOOD_IN_ALL_WAYS)), false),
+    ("a copy that ends with its group", A(|| from_elsewhere(1600, 500, &[], GOOD_IN_ALL_WAYS)), false),
+    ("a copy from the gap between groups", A(|| from_elsewhere(1050, 10, &[], REFUSED)), false),
+    ("a copy that begins in a group and ends behind it", A(|| from_elsewhere(500, 501, &[], REFUSED)), false),
+    ("a copy from two groups", A(|| from_elsewhere(2000, 200, &[], REFUSED)), false),
+    ("a copy from a hole in another group", A(|| from_elsewhere(2050, 100, &[Repeat { to: 0, from: 1000, size: 200 }], REFUSED)), false),
+    ("a copy of a copy from another group", A(|| from_elsewhere(2050, 100, &[Repeat { to: 0, from: -1100, size: 200 }], REFUSED)), false),
+    ("a copy of a copy in another group", A(|| from_elsewhere(2050, 100, &[Repeat { to: 0, from: 0, size: 200 }], ANYTHING)), false),
+    ("a copy within a group of one from another", A(from_what_was_copied), false),
+    ("a copy from before everything", A(|| from_elsewhere(u64::MAX, 100, &[], REFUSED)), false),
+    ("everybody wants something of everybody", A(everybody_wants_something), false),
 ];
 
 pub fn run() {

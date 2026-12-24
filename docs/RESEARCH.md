@@ -98,8 +98,47 @@ Tried for source code and left out:
   bytes in the index and tears apart what surrounds it. Where LZ sees all the text, even those from 512 bytes on are better left to it:
   in a folder of style sheets the list of them took 2.4 % of the archive. There it is 2 KB now.
 
+## Repeats across groups
+
+Somebody packed the folder of a Rust project with everything the compiler had left there, 7.35 GB in 13,847 files. 7-Zip -mx9 made 897 MB of it,
+Furl 1.2 -3 made 1,041 MB. Groups knew nothing of each other, while 7-Zip looks 256 MB back wherever it is. Counted in pieces of 1 KB, 1.23 GB
+of the folder repeat something in the same group of 192 MB, 1.69 GB something at most 256 MB back, and 2.89 GB something anywhere before. The first
+copy often lies 1 to 2 GB back: `debug` and `release` have the same libraries. Without all of these repeats 7-Zip makes 767 MB, Furl 754 MB. So it
+is not the methods that were behind, but how far they saw. All sizes are of this folder.
+
+| | -1 | -2 | -3 |
+|---|---:|---:|---:|
+| 1.2: every group on its own | 1,846 | 1,596 | 1,041 MB |
+| 1.3: copies from earlier groups | 1,386 | 1,224 | 796 MB |
+
+- **The order of files.** By type, then name, then folder instead of by type and path, so that versions of a file lie next to each other: 1,020 instead
+  of 1,041 MB, but 0.3 % more for source code. Not worth it.
+- **How small the pieces are.** 512 bytes instead of 1 KB: 0.4 % smaller, twice as much memory for fingerprints. Larger ones for archives of more than 8 GB,
+  so that their memory stays the same.
+- **Where to cut.** One in 64 places is chosen by eight bytes with a few vector instructions, and one in 16 of these by a hash of 48 bytes. To leave the
+  hash out and look at sixteen bytes with vectors alone is a third quicker, which hardly shows in the whole, but makes twice as many copies and the
+  archive 0.4 % larger: data full of zeros has too few different places.
+- **Fuller groups.** What is copied takes no memory for packing. To go on filling a group until 192 MB are left besides the copies: 802 to
+  793 MB. Groups of 256 / 384 MB instead: 771 / 752 MB, but already the smaller ones of these take 1.1 GB more memory.
+- **Copies in multiples of four bytes.** The coders make use of where in a number of two, four or eight bytes they are. A copy of odd length puts all that
+  follows out of step: 22 of them made a folder of programs 0.5 % larger. That goes for the next file as well, since small ones share a block. So a copy
+  that ends with a file gives way at its front. Only what goes as a whole file stays as long as it is.
+- **Pieces at multiples of sixteen bytes.** Extents were cut into equal parts at any byte. For sounds, which are full of numbers of two bytes, one byte more or
+  less decided whether the next megabyte became 136 or 774 KB.
+- **Shorter repeats at the quick levels.** Blocks of programs know nothing of each other there, and yet only repeats from 64 KB on were taken out. From 1 KB
+  on it is 4 % less, nothing changes for other data. From 512 bytes on another 1 % less here, but 0.3 % more for programs.
+- **The list of copies** (250,000 of them) next to each other by kind, distances as differences: a third shorter than one copy after the other.
+- **Reading.** Fingerprints take the bytes of a group before anything else can begin. To read all of a big file into fresh memory for that made `-1` 38 %
+  slower for 1.1 GB without repeats: 32 threads wait for each other when they all want new pages. In steps of 256 KB, which stay in the cache of a
+  core, and once more for packing, it is 24 % at `-1`, 9 % at `-2` and nothing at `-3`. Files with repeats are packed sooner than before.
+- **Repeats within a group** come from the same fingerprints. To sample all bytes for them in addition finds a little more (1 % smaller), but takes 10 % longer.
+- **Comparing.** Equal fingerprints of 128 bits are equal contents, so only what lies around a repeat has to be compared. In a mapped file, where every
+  page that is looked at has a price, this and the small steps save a fifth of the time in the system.
+
 ## Speed
 
+- Stereo sound packed with either channel first: 0.3 % between them for single files, up to 30 % for a megabyte of a tar file. The filter that predicts
+  sounds loses its balance at every header between two of them, and how soon it recovers depends on the order. `-3` tries both.
 - The thorough way holds a group several times over: its bytes, the streams made of them, and what the search over the whole stream
   finds. 835 MB in groups of 256 / 192 / 128 / 96 MB: 131.03 / 131.19 / 131.66 / 131.67 MB in 5.6 / 4.8 / 4.8 / 4.8 s with
   3.1 / 2.0 / 1.8 / 1.6 GB of memory.

@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
     PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::{s, w};
 
 use super::{Sent, heap, trace};
@@ -281,6 +282,11 @@ pub fn make_way() {
     }
 }
 
+/// Of the whole PC: what programs can still have before the system has to put something out to the disk.
+pub fn available() -> u64 {
+    let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { s.ullAvailPhys } else { 0 }
+}
 pub fn usage() -> Usage {
     store().usage
 }

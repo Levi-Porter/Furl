@@ -312,15 +312,18 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    /// Pieces of about `size` bytes, or up to that with `at_most`.
+    /// Pieces of about `size` bytes, or up to that with `at_most`. All of them begin at the same place within numbers of up
+    /// to sixteen bytes: sounds are full of them.
     pub fn cut(e: &Extent, size: u64, out: &mut Vec<Work>, at_most: bool) {
         let parts = if at_most {
             e.size.div_ceil(size)
         } else {
             ((e.size + size / 2) / size).max(e.size.div_ceil(lz::MAX_BLOCK as u64))
         };
+        const { assert!(lz::MAX_BLOCK.is_multiple_of(16) && crate::codec::quick::MAX_BLOCK.is_multiple_of(16)) };
+        let border = |i: u64| (e.size * i / parts).next_multiple_of(16).min(e.size);
         for i in 0..parts {
-            let (a, b) = (e.size * i / parts, e.size * (i + 1) / parts);
+            let (a, b) = (border(i), border(i + 1));
             out.add(Work {
                 piece: Piece { offset: e.offset + a, size: (b - a) as u32, ..Default::default() },
                 look: e.look,

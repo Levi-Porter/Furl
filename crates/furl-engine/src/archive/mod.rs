@@ -13,6 +13,7 @@ pub mod create;
 pub mod crypto;
 pub mod decode;
 pub mod direct;
+pub mod earlier;
 pub mod encode;
 pub mod group;
 pub mod index;

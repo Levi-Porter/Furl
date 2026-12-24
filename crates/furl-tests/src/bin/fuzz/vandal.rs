@@ -92,7 +92,7 @@ impl<'a> Vandal<'a> {
         let g = &mut x.groups[gi];
         let (start, raw_size) = (g.start, g.raw_size);
         let inside = |f: &&Item| !f.folder && f.size != 0 && f.start >= start && f.start + f.size <= start + raw_size;
-        match rng.below(12) {
+        match rng.below(14) {
             // a stored piece in two
             0 => {
                 for (bi, b) in g.blocks.iter_mut().enumerate() {
@@ -143,7 +143,7 @@ impl<'a> Vandal<'a> {
                     return;
                 }
                 let mut f = (*rng.pick(&all)).clone();
-                let c = Repeat { to: g.raw_size, from: f.start - g.start, size: f.size };
+                let c = Repeat { to: g.raw_size, from: (f.start - g.start) as i64, size: f.size };
                 f.path = format!("copy of a file {}", rng.below(1000));
                 f.start = g.start + g.raw_size;
                 g.raw_size += f.size;
@@ -156,7 +156,7 @@ impl<'a> Vandal<'a> {
                 let size = 1 + rng.size(3_000_000) as u64;
                 let path = format!("hole {}", rng.below(1000));
                 let g = x.groups.last_mut().unwrap();
-                g.repeats.push(Repeat { to: g.raw_size, from: g.raw_size, size });
+                g.repeats.push(Repeat { to: g.raw_size, from: g.raw_size as i64, size });
                 g.raw_size += size;
                 let checksum = rng.number();
                 x.items.push(Item { path, size, checksum, start: end, ..Default::default() });
@@ -165,13 +165,21 @@ impl<'a> Vandal<'a> {
             // room between the groups, or before the first
             5 => {
                 let gap = 1 + rng.size(1 << 22) as u64;
-                x.groups.iter_mut().filter(|g| g.start >= start).for_each(|g| g.start += gap);
+                for g in x.groups.iter_mut().filter(|g| g.start >= start) {
+                    // what comes from before the gap is farther away now
+                    let from = g.start as i64;
+                    let mut far = g.repeats.iter_mut().filter(|c| c.is_far() && from + c.from < start as i64);
+                    far.by_ref().for_each(|c| c.from -= gap as i64);
+                    g.start += gap;
+                }
                 x.items.iter_mut().filter(|f| f.start >= start && f.size != 0).for_each(|f| f.start += gap);
                 note(format!("a gap of {gap} before group {gi}"));
             }
             // the same group once more, with its files
             6 => {
-                let twin = Group { start: end, ..g.clone() };
+                let mut twin = Group { start: end, ..g.clone() };
+                let far = twin.repeats.iter_mut().filter(|c| c.is_far());
+                far.for_each(|c| c.from -= (end - start) as i64);
                 let mut more: Vec<Item> = x.items.iter().filter(inside).cloned().collect();
                 for f in &mut more {
                     f.path = format!("twins/{gi}/{}", f.path);
@@ -205,7 +213,7 @@ impl<'a> Vandal<'a> {
                         break;
                     }
                     let from = if chain { to - size } else { rng.below((to - size + 1) as usize) as u64 };
-                    g.repeats.push(Repeat { to, from, size });
+                    g.repeats.push(Repeat { to, from: from as i64, size });
                     g.raw_size += size;
                 }
                 let size_of_all = g.start + g.raw_size - end;
@@ -247,6 +255,34 @@ impl<'a> Vandal<'a> {
                     }
                 }
                 note(format!("{} is called {:?}, {:?}", place(gi, bi), b.lane, b.codec));
+            }
+            // a file that is a copy of one in another group, or of some bytes from there, many times over
+            12 if last && gi != 0 => {
+                let all: Vec<&Item> =
+                    x.items.iter().filter(|f| !f.folder && f.size != 0 && f.start + f.size <= start).collect();
+                if all.is_empty() {
+                    return;
+                }
+                let mut f = (*rng.pick(&all)).clone();
+                let c = Repeat { to: g.raw_size, from: f.start as i64 - g.start as i64, size: f.size };
+                f.path = format!("copy from another group {}", rng.below(1000));
+                f.start = g.start + g.raw_size;
+                g.raw_size += f.size;
+                g.repeats.push(c);
+                x.items.push(f);
+                note(format!("a copy of {} bytes from {} as a file of its own", c.size, c.from));
+            }
+            13 if last && gi != 0 && start != 0 => {
+                let n = 1 + rng.below(300);
+                for _ in 0..n {
+                    let size = 1 + rng.size(start.min(5000) as usize - 1) as u64;
+                    let from = rng.number() % (start - size + 1);
+                    g.repeats.push(Repeat { to: g.raw_size, from: from as i64 - start as i64, size });
+                    g.raw_size += size;
+                }
+                let (path, checksum) = ("many far copies".into(), rng.number());
+                x.items.push(Item { path, size: start + g.raw_size - end, checksum, start: end, ..Default::default() });
+                note(format!("{n} copies from other groups"));
             }
             _ => {}
         }
@@ -496,9 +532,13 @@ fn spoil_group(g: &mut Group, kind: usize, rng: &mut Rng) {
         let i = rng.below(g.repeats.len());
         note(format!("copy {i}"));
         let c = &mut g.repeats[i];
-        match rng.below(6) {
+        match rng.below(7) {
             0 => odd_u64("to", &mut c.to, rng),
-            1 => odd_u64("from", &mut c.from, rng),
+            1 => {
+                let mut from = c.from as u64;
+                odd_u64("from", &mut from, rng);
+                c.from = from as i64;
+            }
             2 => odd_u64("size", &mut c.size, rng),
             3 => {
                 let c = *c;
@@ -506,12 +546,16 @@ fn spoil_group(g: &mut Group, kind: usize, rng: &mut Rng) {
                 note("twice");
             }
             4 => {
-                c.from = c.to;
+                c.from = c.to as i64;
                 note("is a hole");
+            }
+            5 if g.start != 0 => {
+                c.from = -((rng.number() % g.start) as i64) - 1;
+                note(format!("from another group, {}", c.from));
             }
             _ => {
                 if c.to >= c.size {
-                    c.from = rng.number() % (c.to - c.size + 1);
+                    c.from = (rng.number() % (c.to - c.size + 1)) as i64;
                 }
                 note(format!("from {}", c.from));
             }
@@ -584,7 +628,11 @@ fn odd_name(name: &str, other: &str, rng: &mut Rng) -> String {
 
 fn spoil_header(h: &mut Header, rng: &mut Rng) {
     note("header");
-    match rng.below(5) {
+    match rng.below(6) {
+        5 => {
+            h.version = if rng.one_in(3) { rng.number() as u8 } else { 3 - h.version.min(3) };
+            note(format!("version {}", h.version));
+        }
         0 => odd_u64("index at", &mut h.index_at, rng),
         1 => odd_u64("index size", &mut h.index_size, rng),
         2 => odd_u64("index check", &mut h.index_check, rng),

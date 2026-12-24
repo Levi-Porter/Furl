@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use furl_engine::archive::group::PATIENCE;
 use furl_engine::archive::io::{File, View, never_map, part_size, set_part_size};
+use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::*;
 use furl_tests::*;
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -157,10 +158,22 @@ fn passwords() {
 #[test]
 fn changes() {
     let _alone = alone();
-    let (s, mut c) = (Scratch::new("update"), Content::new("update"));
+    change_at_random("update", Balanced);
+}
+/// Groups stay for as long as somebody needs something of them, if only another group.
+#[test]
+fn changes_when_groups_copy_from_others() {
+    let _alone = alone();
+    let _small = SmallGroups::of(1);
+    for way in [Fast, Maximum] {
+        change_at_random("update groups", way);
+    }
+}
+fn change_at_random(name: &str, way: Way) {
+    let (s, mut c) = (Scratch::new(name), Content::new(name));
     let (folder, archive) = (s.join("in"), s.join("a.furl"));
     some_files(&folder, &mut c, 25, 200_000);
-    good(pack(&archive, &folder, &Balanced.options()), "create");
+    good(pack(&archive, &folder, &way.options()), "create");
     let mut want = files_in(&folder);
     let verify = |want: &Files, what: &str| {
         let a = good(open_with(&archive, ""), what);
@@ -181,7 +194,11 @@ fn changes() {
                 format!("new/{}.bin", c.rng.below(12))
             };
             let size = c.rng.below(100_000);
-            let (data, file) = (c.any(size), s.join(format!("add{round}_{k}")));
+            let mut data = c.any(size);
+            if !want.is_empty() && c.rng.one_in(3) {
+                data.extend_from_slice(&want[&some(&mut c, &want)]);
+            }
+            let file = s.join(format!("add{round}_{k}"));
             save(&file, &data);
             if u.add.iter().all(|i| i.archive_path != name) {
                 u.add.push(input(file, &name));
@@ -202,12 +219,115 @@ fn changes() {
         if c.rng.one_in(4) {
             u.comment = Some(format!("note {round}"));
         }
-        good(change(&archive, &u, &Balanced.options()), &what);
+        good(change(&archive, &u, &way.options()), &what);
         let comment = verify(&want, &what);
         if let Some(wanted) = u.comment {
             assert_eq!(comment, wanted, "{what}");
         }
     }
+}
+
+/// Several versions of some files: some as they were, some with changes, some that are only a part of what they were or
+/// a part of something larger.
+fn save_versions(folder: &Path, c: &mut Content) {
+    let kinds = [Kind::Program, Kind::Text, Kind::Table, Kind::Random, Kind::Dense, Kind::Mixed];
+    let first: Vec<Vec<u8>> = kinds.iter().map(|k| c.make(*k, 500_000)).collect();
+    let mut small: Vec<Vec<u8>> = (0..40).map(|i| c.make(kinds[i % 6], 100 + 300 * i)).collect();
+    small.push(vec![0; 300_000]);
+    for version in 1..=4 {
+        let folder = folder.join(format!("version {version}"));
+        for (i, b) in first.iter().enumerate() {
+            let at = 1 + c.rng.below(b.len() - 60_000);
+            let b = match version {
+                2 => [&b[..at], &c.make(kinds[i], 5000), &b[at + i * 10_000..]].concat(),
+                3 => b[at..].to_vec(),
+                _ => b.clone(),
+            };
+            save(folder.join(format!("file {i}.dat")), b);
+        }
+        for (i, b) in small.iter().enumerate() {
+            save(folder.join(format!("small/{i}.bin")), b);
+        }
+    }
+    save(folder.join("version 3/all of them.dat"), first.concat());
+}
+
+/// What groups have in common is only there once, and every file comes back, whether together with the others or not.
+#[test]
+fn groups_that_copy_from_others() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("versions"), Content::new("versions"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    save_versions(&folder, &mut c);
+    let all = files_in(&folder);
+    let first: Files =
+        all.iter().filter(|(p, _)| p.starts_with("version 1")).map(|(p, b)| (p.clone(), b.clone())).collect();
+    for (n, b) in &first {
+        save(s.join("first").join(n), b);
+    }
+    for (round, way) in [Fast, Balanced, Little, Much, Maximum].into_iter().enumerate() {
+        let what = format!("{way:?}");
+        let password = if round % 2 == 0 { "" } else { "secret" };
+        let options = CreateOptions { password: password.into(), ..way.options() };
+        let once = good(pack(&archive, &s.join("first"), &options), &what).bytes_packed;
+        let _small = SmallGroups::of(1 + round as u64 % 3);
+        good(pack(&archive, &folder, &options), &what);
+        let a = good(open_with(&archive, password), &what);
+        let packed = a.info().bytes_packed;
+        assert_eq!(a.info().format_version, 2, "{what}: nothing is copied from other groups");
+        assert!(packed * 10 < once * 15, "{what}: {packed} bytes, and {once} for the first version alone");
+        for keep in [u64::MAX, 0] {
+            KEEP_AT_MOST.store(keep, Relaxed);
+            let what = format!("{what}, {}", if keep == 0 { "restored again" } else { "kept" });
+            good(a.check(), &what);
+            let to = s.fresh();
+            never_map(round % 2 != 0);
+            let extracted = a.extract_all(&to);
+            never_map(false);
+            good(extracted, &what);
+            same_files(&files_in(&to), &all, &what);
+            remove_all(&to).unwrap();
+            for (i, e) in a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder()) {
+                if quick() && !c.rng.one_in(if e.size > 100_000 { 2 } else { 12 }) {
+                    continue;
+                }
+                let want = &all[&e.path];
+                assert!(good(a.whole(i), &what) == *want, "{what}: {} differs", e.path);
+                let n = c.rng.below(want.len() + 1);
+                assert!(good(a.read(i as u32, n as u64), &what) == want[..n], "{what}: {n} bytes of {}", e.path);
+            }
+        }
+        KEEP_AT_MOST.store(u64::MAX, Relaxed);
+    }
+}
+/// An archive has the first version of the format that will do, so that others can read it.
+#[test]
+fn version_of_the_format() {
+    let _alone = alone();
+    let _small = SmallGroups::of(1);
+    let (s, mut c) = (Scratch::new("format"), Content::new("format"));
+    let (folder, archive) = (s.join("in"), s.join("a.furl"));
+    let version = |what: &str| good(open_with(&archive, ""), what).info().format_version;
+    let remove = |names: &[&str]| {
+        let u = UpdateRequest { remove: names.iter().map(|n| n.to_string()).collect(), ..Default::default() };
+        good(change(&archive, &u, &Balanced.options()), "remove");
+        good(good(open_with(&archive, ""), "open").check(), "test");
+    };
+    for i in 0..4 {
+        save(folder.join(format!("{i}.dat")), c.make(Kind::Random, 1 << 20)); // each is a group
+    }
+    good(pack(&archive, &folder, &Balanced.options()), "create");
+    assert_eq!(version("nothing in common"), 1);
+    save(folder.join("5.dat"), load(folder.join("0.dat")));
+    good(pack(&archive, &folder, &Balanced.options()), "create");
+    assert_eq!(version("a file that comes twice"), 2);
+    // the group of the first one has to stay as long as the other one is there
+    remove(&["0.dat"]);
+    assert_eq!(version("without the first one"), 2);
+    assert!(good(good(open_with(&archive, ""), "open").whole(3), "read") == load(folder.join("5.dat")));
+    remove(&["5.dat"]);
+    assert_eq!(version("without both"), 1);
+    assert!(fs::metadata(&archive).unwrap().len() < 3_300_000, "what nobody needs any more is still there");
 }
 
 #[test]
@@ -545,8 +665,12 @@ fn without_mappings() {
     save(folder.join("small.bin"), c.make(Kind::Table, 256 << 10));
     some_files(&folder, &mut c, 60, 1_500_000);
     let all = look(&folder);
-    for way in [Store, Fast, Balanced, Little, Much] {
-        let (what, options) = (format!("{way:?}"), way.options());
+    // groups of 12 MB lie inside of the big file, and some copy from others
+    let ways = [Store, Fast, Balanced, Little, Much].map(|way| (way, 0));
+    for (way, megabytes) in ways.into_iter().chain([Fast, Balanced, Maximum].map(|way| (way, 12))) {
+        let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+        let what = format!("{way:?}{}", if megabytes != 0 { ", small groups" } else { "" });
+        let options = way.options();
         let (usual, plain) = (s.join(format!("usual-{what}.furl")), s.join(format!("plain-{what}.furl")));
         good(pack(&usual, &folder, &options), &what);
         let (to, back) = (s.fresh(), s.fresh());
@@ -631,10 +755,14 @@ fn any_number_of_threads() {
     save(folder.join("c.txt"), c.make(Kind::Text, 20 << 20));
     save(folder.join("d.txt"), c.make(Kind::Code, 3 << 20));
     some_files(&folder, &mut c, 40, 3_000_000);
+    save_versions(&folder.join("again"), &mut c);
     let (all, mut first) = (look(&folder), BTreeMap::new());
+    let ways = [Fast, Balanced, Little, Much, Maximum];
+    let ways = ways.map(|way| (way, false)).into_iter().chain([Fast, Balanced, Maximum].map(|way| (way, true)));
     for threads in [1, 2, 5, 32, 100] {
-        for way in [Fast, Balanced, Little, Much, Maximum] {
-            let what = format!("{way:?}, {threads} threads");
+        for (way, small) in ways.clone() {
+            let _small = small.then(|| SmallGroups::of(4));
+            let what = format!("{way:?}{}, {threads} threads", if small { ", small groups" } else { "" });
             good(pack(&archive, &folder, &CreateOptions { threads, ..way.options() }), &what);
             let (a, to) = (good(open_with(&archive, ""), &what), s.fresh());
             let options = ExtractOptions { threads, ..Default::default() };
@@ -642,7 +770,7 @@ fn any_number_of_threads() {
             same(&all, &look(&to), &what);
             remove_all(&to).unwrap();
             let now = contents_of(&archive);
-            let same = first.entry(format!("{way:?}")).or_insert_with(|| now.clone()) == &now;
+            let same = first.entry(format!("{way:?} {small}")).or_insert_with(|| now.clone()) == &now;
             assert!(same, "{what}: another archive than with one");
         }
     }

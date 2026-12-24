@@ -6,13 +6,15 @@ use std::sync::{Mutex, OnceLock};
 
 use super::container::Container;
 use super::contents::{Contents, Kind, Listing, Request, Target, not_good};
-use super::decode::{Ends, Stretch, decode_group};
-use super::index::{Group, Item, LANES, LiveMap};
+use super::decode::{Ends, Ranges, Stretch, decode_group, needed_from_earlier};
+use super::group::Job;
+use super::index::{Group, Item, LANES, LiveMap, group_at};
 use super::io;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
 use crate::base::heap::{self, Roomy, RoomyTable};
-use crate::base::pool::{attempt, lock};
-use crate::base::{Buffer, Fault, Handed, Res, Sent, trace};
+use crate::base::memory;
+use crate::base::pool::{Pool, Priority, attempt, lock};
+use crate::base::{Apart, Buffer, Fault, Handed, Res, Sent, trace};
 use crate::*;
 
 const LEAF: u64 = HASH_LEAF as u64;
@@ -27,7 +29,7 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Own>>
     let items = core::mem::take(&mut c.index.items);
     let mut info = ArchiveInfo {
         bytes_packed: c.file_size,
-        format_version: 1,
+        format_version: c.header.version.into(),
         level: c.index.level,
         encrypted: c.header.encrypted,
         created: c.index.created,
@@ -192,6 +194,128 @@ impl Room {
     }
 }
 
+/// Stretches of a group that later ones copy from, set aside until the last of them is done.
+struct Kept {
+    /// Their beginnings in the stream, and where they lie in `data`.
+    places: Vec<(u64, usize)>,
+    data: Buffer<u8>,
+}
+impl Kept {
+    /// # Safety
+    /// These stretches of the group have been restored at `raw`.
+    unsafe fn new(g: &Group, which: &Ranges, raw: *const u8, pool: &Pool) -> Res<Self> {
+        let _span = trace::span("keep");
+        const TASK: usize = 1 << 20;
+        let (mut places, mut tasks, mut size) = (Vec::new(), Vec::new(), 0);
+        for s in which.iter() {
+            places.add((g.start + s.offset, size));
+            for skip in (0..s.size as usize).step_by(TASK) {
+                tasks.add((s.offset as usize + skip, size + skip, TASK.min(s.size as usize - skip)));
+            }
+            size += s.size as usize;
+        }
+        let mut data = Buffer::<u8>::with_size(size);
+        let all = Apart::new(&mut data);
+        let raw = Sent(raw);
+        pool.each(tasks.len(), Priority::Normal, |t| {
+            let (from, to, n) = tasks[t];
+            unsafe { all.part(to, n).copy_from_slice(core::slice::from_raw_parts(raw.get().add(from), n)) };
+            Ok(())
+        })?;
+        Ok(Self { places, data })
+    }
+    fn copy(&self, at: u64, to: &mut [u8]) -> Res {
+        let i = self.places.partition_point(|x| x.0 <= at).checked_sub(1).ok_or(Fault::Damaged)?;
+        let (begin, place) = self.places[i];
+        let from = place + (at - begin) as usize;
+        to.copy_from_slice(self.data.get(from..from + to.len()).ok_or(Fault::Damaged)?);
+        Ok(())
+    }
+}
+
+/// How much memory may hold what later groups need. The rest is restored once more for everyone who asks for it.
+fn room_to_keep() -> u64 {
+    (memory::available() / 4).clamp(256 << 20, 4 << 30).min(KEEP_AT_MOST.load(Ordering::Relaxed))
+}
+/// Tests change it to see both ways at work.
+pub static KEEP_AT_MOST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// What groups have to do with each other when some of them copy from others.
+struct Lending<'a> {
+    groups: &'a [Group],
+    /// Of every group, what later ones need, and which one is the last of them.
+    needs: Vec<(Ranges, usize)>,
+    kept: Vec<Option<Kept>>,
+    room: u64,
+}
+impl<'a> Lending<'a> {
+    fn new(groups: &'a [Group]) -> Self {
+        let any = groups.iter().any(|g| g.far_copies().next().is_some());
+        let count = if any { groups.len() } else { 0 };
+        let mut kept = heap::list(count);
+        kept.resize_with(count, || None);
+        let mut needs = heap::list(count);
+        needs.resize_with(count, Default::default);
+        Self { groups, needs, kept, room: if any { room_to_keep() } else { 0 } }
+    }
+    fn any(&self) -> bool {
+        !self.needs.is_empty()
+    }
+    /// `wanted`: of group number k.
+    fn note(&mut self, k: usize, wanted: &[Stretch]) {
+        let groups = self.groups;
+        needed_from_earlier(&groups[k], wanted, |at, size| {
+            let from = group_at(groups, at).unwrap();
+            self.needs[from].0.add(at - groups[from].start, size);
+            self.needs[from].1 = k;
+        });
+    }
+    /// What later groups need of this one, if there is anything.
+    fn of(&self, k: usize) -> Option<&Ranges> {
+        self.needs.get(k).map(|x| &x.0).filter(|x| !x.is_empty())
+    }
+    /// Whether there is room to set that aside.
+    fn has_room_for(&mut self, k: usize) -> bool {
+        let size: u64 = self.needs[k].0.iter().map(|s| s.size).sum();
+        let fits = size <= self.room;
+        self.room -= if fits { size } else { 0 };
+        fits
+    }
+    /// Lets go of what nobody needs after group number k.
+    fn done(&mut self, k: usize) {
+        for (kept, (_, last)) in self.kept.iter_mut().zip(&self.needs) {
+            if *last <= k
+                && let Some(kept) = kept.take()
+            {
+                self.room += kept.data.len() as u64;
+            }
+        }
+    }
+    fn copy(&self, at: u64, to: &mut [u8]) -> Res {
+        let from = group_at(self.groups, at).ok_or(Fault::Damaged)?;
+        self.kept.get(from).and_then(Option::as_ref).ok_or(Fault::Damaged)?.copy(at, to)
+    }
+}
+
+impl Own {
+    /// Restores parts of a group that others copy from, which never takes a third group.
+    fn restore(&self, g: &Group, which: &Ranges, job: Job, chained: bool) -> Res<Kept> {
+        let _span = trace::span("(restore again)");
+        let wanted: Vec<Stretch> = heap::gather(which.iter());
+        let mut memory = Buffer::<u8>::with_size(g.raw_size as usize);
+        let raw = Sent(memory.mut_ptr());
+        let not_counted = AtomicU64::new(0);
+        let ends = Ends {
+            raw: &|| Ok(raw.get()),
+            payload: &|b| self.c.read(g, b),
+            ready: &|_, _| Ok(()),
+            earlier: &|_, _| Err(Fault::Damaged),
+        };
+        decode_group(g, &wanted, ends, Job { bytes_done: &not_counted, ..job }, chained)?;
+        unsafe { Kept::new(g, which, raw.get(), job.pool) }
+    }
+}
+
 impl Kind for Own {
     /// The index has been checked: there is as much content as it says.
     fn sizes_are_certain(&self) -> bool {
@@ -209,28 +333,68 @@ impl Kind for Own {
         let new = |i: &u32| State { left: AtomicU64::new(size_of(item(*i))), ..Default::default() };
         let mut states: Vec<State> = heap::gather(wanted.iter().map(new));
         let part_size = io::part_size();
-        let mut first = 0;
-        for g in &self.c.index.groups {
-            job.check()?;
-            // which stretches of this group are wanted, and by whom
-            let g_end = g.start + g.raw_size;
-            while wanted.get(first).is_some_and(|&i| item(i).start + size_of(item(i)) <= g.start) {
-                first += 1;
+        // which stretches of a group are wanted, and by whom; to be asked for one group after the other
+        let parts_of = |g: &Group, first: &mut usize| {
+            while wanted.get(*first).is_some_and(|&i| item(i).start + size_of(item(i)) <= g.start) {
+                *first += 1;
             }
             let mut parts: Vec<Part> = Vec::new();
-            for (state, &i) in wanted.iter().enumerate().skip(first) {
+            for (state, &i) in wanted.iter().enumerate().skip(*first) {
                 let f = item(i);
-                if f.start >= g_end {
+                if f.start >= g.end() {
                     break;
                 }
                 let (a, b) = (f.start, f.start + size_of(f));
                 if b > g.start {
-                    let (from, to) = (a.max(g.start), b.min(g_end));
+                    let (from, to) = (a.max(g.start), b.min(g.end()));
                     parts.add(Part { offset: from - g.start, size: to - from, item_offset: from - a, item: i, state });
                 }
             }
-            if parts.is_empty() {
+            parts
+        };
+        let groups = &self.c.index.groups;
+        let chained = list.info.level == Level::Maximum;
+        let mut lending = Lending::new(groups);
+        if lending.any() {
+            let mut first = 0;
+            for (k, g) in groups.iter().enumerate() {
+                job.check()?;
+                let parts = parts_of(g, &mut first);
+                if !parts.is_empty() {
+                    lending.note(k, &stretches(g, &parts));
+                }
+            }
+        }
+        let mut first = 0;
+        for (k, g) in groups.iter().enumerate() {
+            job.check()?;
+            let parts = parts_of(g, &mut first);
+            if parts.is_empty() && lending.of(k).is_none() {
                 continue;
+            }
+            let mut again: Vec<usize> = Vec::new();
+            if lending.any() && !parts.is_empty() {
+                // what there was no room for has to be restored once more, as much of it as this group needs
+                let mut missing: Vec<(usize, Ranges)> = Vec::new();
+                needed_from_earlier(g, &stretches(g, &parts), |at, size| {
+                    let from = group_at(groups, at).unwrap();
+                    if lending.kept[from].is_none() {
+                        let i = missing.partition_point(|x| x.0 < from);
+                        if missing.get(i).is_none_or(|x| x.0 != from) {
+                            missing.make_room(1);
+                            missing.insert(i, (from, Ranges::default()));
+                        }
+                        missing[i].1.add(at - groups[from].start, size);
+                    }
+                });
+                for (from, which) in missing {
+                    lending.kept[from] = Some(self.restore(&groups[from], &which, job, chained)?);
+                    again.add(from);
+                }
+            }
+            let keep = lending.of(k).is_some() && lending.has_room_for(k);
+            if parts.is_empty() && !keep {
+                continue; // whoever needs it will ask for it
             }
             for p in &parts {
                 // the next group goes on where a leaf begins
@@ -253,8 +417,17 @@ impl Kind for Own {
                 request: Common { job, status, check, part_size },
                 states: &states,
                 parts: &parts,
+                keep: lending.of(k).filter(|_| keep),
+                lending: &lending,
             };
-            of_group.decode(list.info.level == Level::Maximum)?;
+            let kept = of_group.decode(chained)?;
+            for from in again {
+                lending.kept[from] = None;
+            }
+            if keep {
+                lending.kept[k] = kept;
+            }
+            lending.done(k);
             for p in &parts {
                 let s = &mut states[p.state];
                 if *s.left.get_mut() == 0 {
@@ -277,6 +450,13 @@ impl Kind for Own {
     }
 }
 
+/// Everything if that is what the parts are together.
+fn stretches(g: &Group, parts: &[Part]) -> Vec<Stretch> {
+    let covered: u64 = parts.iter().map(|p| p.size).sum();
+    let some = parts.iter().filter(|_| covered < g.raw_size);
+    heap::gather(some.map(|p| Stretch { offset: p.offset, size: p.size }))
+}
+
 #[derive(Clone, Copy)]
 struct Common<'a> {
     job: super::group::Job<'a>,
@@ -292,8 +472,11 @@ struct OfGroup<'a> {
     target: &'a dyn Target,
     request: Common<'a>,
     states: &'a [State],
-    /// Sorted by offset; they do not overlap.
+    /// Sorted by offset; they do not overlap. There may be none if later groups need something.
     parts: &'a [Part],
+    /// What to set aside for them.
+    keep: Option<&'a Ranges>,
+    lending: &'a Lending<'a>,
 }
 /// How much is still to come of every part of the group, and of every leaf of those that have several.
 struct Left {
@@ -330,13 +513,14 @@ impl OfGroup<'_> {
         }
     }
 
-    fn decode(&self, chained: bool) -> Res {
+    fn decode(&self, chained: bool) -> Res<Option<Kept>> {
         let (g, parts, target) = (self.g, self.parts, self.target);
         let Common { job, status, check, part_size } = self.request;
-        let covered: u64 = parts.iter().map(|p| p.size).sum();
-        let mut wanted: Vec<Stretch> = Vec::new();
-        if covered < g.raw_size {
-            wanted.add_each(parts.iter().map(|p| Stretch { offset: p.offset, size: p.size }));
+        let mut wanted = stretches(g, parts);
+        if let Some(keep) = self.keep
+            && (parts.is_empty() || !wanted.is_empty())
+        {
+            wanted.add_each(keep.iter());
         }
         // Where the group goes: a group that is all one file is decoded straight into that file. To make room for a big file,
         // or to get rid of the one that is in its place, takes a moment, in which the decoding can already begin.
@@ -467,24 +651,34 @@ impl OfGroup<'_> {
                 status.bytes_packed.fetch_add(g.blocks[b].size.into(), Ordering::Relaxed);
                 self.own.c.read(g, b)
             };
-            // what repeats are copied from is needed until all of them have been made
-            let needed = &self.states[parts[0].state].parts;
+            // what repeats are copied from is needed until all of them have been made, and what is kept until it is
             let mut sources: Vec<usize> = Vec::new();
-            if one_file && !needed.is_empty() {
+            if one_file && !self.states[parts[0].state].parts.is_empty() {
                 let from = parts[0].item_offset;
                 let mut is_source = vec![false; ((from + g.raw_size - 1) / part_size + 1) as usize];
-                for c in g.repeats.iter().filter(|c| !c.is_hole()) {
-                    let (first, last) = ((from + c.from) / part_size, (from + c.from + c.size - 1) / part_size);
+                let mut needs = |offset: u64, size: u64| {
+                    let (first, last) = ((from + offset) / part_size, (from + offset + size - 1) / part_size);
                     is_source[first as usize..=last as usize].fill(true);
+                };
+                for c in g.repeats.iter().filter(|c| !c.is_hole() && !c.is_far()) {
+                    needs(c.from as u64, c.size);
                 }
+                self.keep.iter().flat_map(|x| x.iter()).for_each(|s| needs(s.offset, s.size));
+                let needed = &self.states[parts[0].state].parts;
                 sources.extend((0..is_source.len()).filter(|&part| is_source[part] && needed.hold(part)));
             }
             let raw = || place().map(|(at, _)| at);
-            decode_group(g, &wanted, Ends { raw: &raw, payload: &payload, ready: &ready }, job, chained)?;
+            let earlier = |at: u64, to: &mut [u8]| self.lending.copy(at, to);
+            let ends = Ends { raw: &raw, payload: &payload, ready: &ready, earlier: &earlier };
+            decode_group(g, &wanted, ends, job, chained)?;
+            let kept = match self.keep {
+                Some(which) => Some(unsafe { Kept::new(g, which, raw()?, job.pool) }?),
+                None => None,
+            };
             for part in sources {
                 self.done_with(&parts[0], part);
             }
-            Ok(())
+            Ok(kept)
         })
     }
 }

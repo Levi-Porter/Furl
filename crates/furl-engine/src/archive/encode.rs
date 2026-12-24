@@ -6,18 +6,20 @@ use super::direct::encode_directly;
 use super::group::{BlockSink, FilePart, Job, PATIENCE, RawGroup, Repeats};
 use super::index::{Group, LiveMap, Repeat};
 use super::pieces::{Pieces, Sequence, choose_words, least_count};
-use super::repeats::{ONE_STREAM, RepeatFinder, SMALL_BLOCKS};
+use super::repeats::{Reach, RepeatFinder, Ways};
 use super::thorough::{encode_thoroughly, store_all};
 use crate::Level;
 use crate::base::aside::Aside;
+use crate::base::heap::Roomy;
 use crate::base::{Res, trace};
 use crate::codec::text::words::Dictionary;
 
-/// `survey` must have looked at everything, and so must `repeats` unless there is none, which leaves repeats in. The result
-/// lacks the positions in the stream and in the archive file.
+/// `survey` must have looked at everything, and so must `repeats` unless there is none, which leaves repeats in. `far`: what
+/// earlier groups have already, sorted by target. The result lacks the positions in the stream and in the archive file.
+#[expect(clippy::too_many_arguments)]
 pub fn encode_group(
-    mut from: RawGroup, files: &[FilePart], survey: &Survey, repeats: Option<&RepeatFinder>, level: Level, job: Job,
-    sink: BlockSink,
+    mut from: RawGroup, files: &[FilePart], survey: &Survey, repeats: Option<&RepeatFinder>, far: &[Repeat],
+    level: Level, job: Job, sink: BlockSink,
 ) -> Res<Group> {
     let (raw, owner, view) = (from.bytes, from.owner.take().unwrap(), from.view.take());
     let from = &from;
@@ -38,10 +40,18 @@ pub fn encode_group(
         })?;
         let one_stream =
             from.thorough || (level == Level::Balanced && from.alone && text <= PATIENCE.text.load(Ordering::Relaxed));
-        let found = match repeats {
-            Some(x) => unsafe { x.find(raw, survey, if one_stream { ONE_STREAM } else { SMALL_BLOCKS }, job.pool) }?,
+        let ways = Ways {
+            text: if one_stream { Reach::ONE_STREAM } else { Reach::SMALL_BLOCKS },
+            other: if from.thorough { Reach::EVERYTHING } else { Reach::ALONE },
+        };
+        let mut found = match repeats {
+            Some(x) => unsafe { x.find(raw, files, survey, ways, far, job.pool) }?,
             None => Repeats::default(),
         };
+        if !far.is_empty() {
+            found.taken.add_all(far);
+            found.taken.sort_unstable_by_key(|r| r.to);
+        }
         job.done(found.taken.iter().map(|r| r.size).sum());
 
         // Whatever is neither a file nor a copy was left empty and becomes a hole.
@@ -50,7 +60,9 @@ pub fn encode_group(
         let mut hole = |at: u64, end: u64| {
             if end > at {
                 let live = covered.live_at(at);
-                covered.each(live, covered.live_at(end) - live, |to, n| copies.push(Repeat { to, from: to, size: n }));
+                covered.each(live, covered.live_at(end) - live, |to, n| {
+                    copies.push(Repeat { to, from: to as i64, size: n })
+                });
             }
         };
         let mut at = 0;
