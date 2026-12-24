@@ -1,8 +1,9 @@
 # The .furl format, version 1
 
 This describes how an archive is laid out and why. The byte-exact definition of the coded streams is the code; every
-section names the files to look at. All numbers are little endian. "Number" means a variable-length integer: seven bits
-per byte, lowest first, the top bit set on all bytes but the last. "Signed" numbers are zigzag-mapped first.
+section names the files to look at, below `crates/furl-engine/src`. All numbers are little endian. "Number" means a
+variable-length integer: seven bits per byte, lowest first, the top bit set on all bytes but the last. "Signed" numbers are
+zigzag-mapped first.
 
 ## The idea
 
@@ -25,7 +26,7 @@ only once. Everything is cut so that many threads can work at the same time, bot
 
 ## File
 
-`src/archive/container.*`, `crypto.*`
+`archive/container.rs`, `archive/crypto.rs`
 
 | At | Size | |
 |---:|---:|---|
@@ -41,8 +42,9 @@ only once. Everything is cut so that many threads can work at the same time, bot
 
 A new archive is written to a temporary file and renamed when it is complete, so there is never a half-written one.
 
-Checksums are 64 bits, not cryptographic (`src/core/hash.*`). They cover stored bytes, so damage is noticed before
-anything is decoded. Files have a second checksum over their contents: hashes of every megabyte, combined.
+Checksums are 64 bits, not cryptographic (`base/hash.rs`); of those of the blocks the index keeps the lower 32. They cover
+stored bytes, so damage is noticed before anything is decoded. Files have a second checksum over their contents: hashes of
+every megabyte, combined.
 
 **Encryption** (optional) covers contents, names, sizes and all other metadata. Every block and the index are sealed on
 their own with AES-256-GCM: 12 random bytes of nonce, ciphertext, 16 bytes of tag. The key comes from the password (UTF-8)
@@ -51,7 +53,7 @@ block in the archive is authenticated as well, so blocks cannot be swapped.
 
 ## Index
 
-`src/archive/index.*`
+`archive/index.rs`
 
 Four bytes with the size of the first half, then the two halves, each packed on its own (first byte: 0 plain, 1 block
 sorted, 2 LZ). Numbers of one kind stand next to each other, which packs much better than records.
@@ -74,15 +76,15 @@ narrowed (then the size after that follows), 1 = reversed, 2 = words, 4 = repeat
 
 ## Blocks
 
-`src/archive/group_encoder.cpp`, `group_decoder.cpp`
+`archive/pieces.rs`, `archive/direct.rs` and `archive/thorough.rs` write them, `archive/decode.rs` reads them.
 
 **Sorted** (codec 1). Number of symbols, number of starting points, the starting points (4 bytes each), number of parts, their
 sizes (0 = stored as it is), then the parts. The block is the Burrows-Wheeler transform of its pieces, one behind the
-other (`src/codec/bwt`). Several starting points let one thread follow many chains at once, and many threads share a
-block. The transformed text is cut into parts of 256 KB to 1 MB for the run coder.
+other (`codec/bwt`). Several starting points let one thread follow many chains at once, and many threads share a
+block. The transformed text is cut into parts of half a megabyte to two for the run coder.
 
 **LZ** (codec 2). Size of the LZ data (0 = stored as it is), LZ data, then size and data of the operands of every piece that
-has any (`src/codec/lz`, `src/codec/exe`). All LZ blocks of a lane form one stream. Copies may reach back to its start,
+has any (`codec/lz`, `codec/exe`). All LZ blocks of a lane form one stream. Copies may reach back to its start,
 yet blocks are decoded independently: first every block restores all it can on its own, with zeros where bytes come from
 earlier blocks, then those copies are repeated in order. The encoder predicts literals from what the decoder knows in the
 first pass.
@@ -90,10 +92,10 @@ first pass.
 **Dictionary** (codec 3). The words of the group, packed like half an index. Restores nothing itself.
 
 **Samples** (codec 4). One byte with the shape (bytes per sample - 1, big endian, signed, channels - 1), length of a row (0 for
-sound), bytes before the first sample, then the coded samples (`src/codec/samples`).
+sound), bytes before the first sample, then the coded samples (`codec/samples`).
 
 **Quick** (codec 5; everything at level -1, dense data at the others). Laid out like an LZ block, but it stands alone and holds at most 1 MB
-(`src/codec/quick`). It is cut into segments of 256 KB. A segment begins with six numbers (tokens, literals, new
+(`codec/quick`). It is cut into segments of 256 KB. A segment begins with six numbers (tokens, literals, new
 distances, rests of literal runs, rests of lengths, bytes of distance bits), then come five lists in the order tokens,
 rests of literal runs, rests of lengths, literals, distance classes, and in the end the low bits of the distances as
 they are. A token is a byte that says how many literals come, how long the copy is, and whether its distance is new or
@@ -104,31 +106,31 @@ Huffman codes of up to 10 bits, where the byte before says which one to use; fou
 
 ## Transforms
 
-**UTF-16** (`src/codec/text/wide.*`). Text in UTF-16 becomes UTF-8, half the bytes and the same words as in all other text.
+**UTF-16** (`codec/text/wide.rs`). Text in UTF-16 becomes UTF-8, half the bytes and the same words as in all other text.
 In front stands how many stretches there are, and for each one how many bytes stay as they are and how many letters follow
 them. Halves of pairs that stand alone are written like any other letter of three bytes, so everything comes back exactly.
 
-**Words** (`src/codec/text/words.*`). Words, and in prose what stands between them, are replaced by byte values the text
+**Words** (`codec/text/words.rs`). Words, and in prose what stands between them, are replaced by byte values the text
 does not use: one byte for the most frequent ones, two for the others. Capitals are written as a prefix, a space between two
 words is implied.
 
-**Repeats** (`src/codec/text/lzp.*`). A long repeat that a hash of the last bytes predicts is replaced by a mark and its
+**Repeats** (`codec/text/lzp.rs`). A long repeat that a hash of the last bytes predicts is replaced by a mark and its
 length. Keeps the sort quick where data repeats a lot.
 
-**Operands** (`src/codec/exe`). The encoder walks x86 code instruction by instruction, leaves opcodes in the main stream and
+**Operands** (`codec/exe`). The encoder walks x86 code instruction by instruction, leaves opcodes in the main stream and
 codes displacements, immediates and jump targets with models that know the instruction. The tables linkers add (exception
 table, relocations, ...) get their own models.
 
 ## Entropy coding
 
-`src/codec/cdf.hpp`
+`codec/cdf.rs`; the operands have a coder of their own, `codec/exe/coder.rs`.
 
 All codecs but the quick one share one kind of model: sixteen cumulative probabilities in one 256-bit register. Decoding
 compares all of them at once and an update moves all of them at once. A prediction mixes two to four models with weights
 that are learned by expectation maximisation. Symbols are coded with interleaved range ANS (32-bit states, 16-bit
 renormalisation, 15-bit probabilities). Floating point is only used where IEEE 754 defines the result exactly.
 
-**Run coder** (`src/codec/runs`). Codes a sorted block run by run: the byte as two nibbles, predicted from its recent
+**Run coder** (`codec/runs.rs`). Codes a sorted block run by run: the byte as two nibbles, predicted from its recent
 frequencies and from the bytes of the last two runs, then the length, predicted from the byte and its usual length.
 
 **Samples.** A normalised LMS filter with sixteen inputs (left, above, other channel) predicts each sample. The error is
@@ -150,4 +152,4 @@ that size, the remainder is noise and goes out as it is.
 
 A reader must treat every number in an archive as hostile. `Index::parse` checks ranges, sums and orders before anything is
 decoded, and that memory and time stay in proportion to the size of the archive. No decoder writes outside its buffers
-whatever it is given. `tests/engine/fuzz_test.cpp` attacks all of this with archives whose checksums are right.
+whatever it is given. `crates/furl-tests/src/bin/fuzz` attacks all of this with archives whose checksums are right.

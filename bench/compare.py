@@ -83,7 +83,7 @@ def main():
     a.add_argument("--slow", action="store_true")
     a.add_argument("--quick", action="store_true")
     a.add_argument("--cores", type=int, default=0)
-    a.add_argument("--furl", default=os.path.join(root, "build", "release", "bin", "furl.exe"))
+    a.add_argument("--furl", default=os.path.join(root, "target", "release", "furl.exe"))
     a.add_argument("--7z", dest="seven", default=r"C:\Program Files\7-Zip\7z.exe")
     a.add_argument("--zstd", default=shutil.which("zstd") or "")
     a.add_argument("--work", default=tempfile.gettempdir())

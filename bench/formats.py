@@ -28,7 +28,7 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     a.add_argument("folder")
     a.add_argument("-n", type=int, default=3)
-    a.add_argument("--furl", default=os.path.join(root, "build", "release", "bin", "furl.exe"))
+    a.add_argument("--furl", default=os.path.join(root, "target", "release", "furl.exe"))
     a.add_argument("--7z", dest="seven", default=r"C:\Program Files\7-Zip\7z.exe")
     o = a.parse_args()
     benchlock.normal_io_priority()

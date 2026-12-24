@@ -17,10 +17,11 @@ impl Drop for Owned {
         _ = unsafe { CloseHandle(self.0) };
     }
 }
-/// Whether both mean the same place, however they are written.
+/// Whether both mean the same place, however they are written: in other letters, or with short names of folders.
 pub fn same_place(a: &Path, b: &Path) -> bool {
     let plain = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    plain(a) == plain(b)
+    let real = |p: &Path| p.canonicalize().map(|p| plain(&p)).ok();
+    plain(a) == plain(b) || real(a).is_some_and(|a| real(b) == Some(a))
 }
 fn path_of(process: u32) -> Option<PathBuf> {
     unsafe {

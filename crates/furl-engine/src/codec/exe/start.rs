@@ -2,7 +2,7 @@
 //!
 //! The typical distribution of every table in `Tables`, made by training on much compiled code: sixteen numbers of four
 //! bits, first symbol lowest. Each is -1.5 * log2 of a probability, relative to the largest one of the table. 1 is added
-//! to all of them when little is known about a table.
+//! to all of them when little is known about a table. (`bench/exe/exe_train.cpp` of version 1.1.1 did that.)
 #[rustfmt::skip]
 pub static START: [u64; 13240] = [
     // pads.rule

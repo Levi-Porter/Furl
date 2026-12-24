@@ -280,12 +280,17 @@ fn small_window(r: &Report) {
         s.app.cancel_job();
         s.wait_for(|| s.host.closed.get());
         let s = command(&["--create-here", &path("quick clean.txt")]);
+        {
+            let mut settings = s.app.settings.borrow_mut();
+            (settings.beside, settings.folder) = (false, "D:\\Backups".into());
+        }
         s.advance(0.6);
         let work = s.app.last_work.borrow().clone();
         r.check(
             work.archive == folder.join("quick clean (2).furl"),
             "one file has its own, and nothing that is there already is replaced",
         );
+        r.check(!s.app.settings.borrow().beside, "here is here, also if other new archives go somewhere else");
         r.check(finished(&s).starts_with("Furled in"), "and is packed");
         s.advance(1.3);
         r.check(s.host.closed.get(), "after which the window goes");

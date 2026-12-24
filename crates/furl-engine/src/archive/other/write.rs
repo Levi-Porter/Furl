@@ -351,8 +351,7 @@ fn add_encrypted(zip: &ZipWriter, task: &Task) -> Res {
     Ok(())
 }
 
-/// Writes a new archive with these files. With `update`, what is already in the archive at `target` comes first, without
-/// what goes. Replaces the target when everything is there.
+/// What `write()` has to do.
 pub struct Task<'a> {
     pub target: &'a Path,
     pub format: Format,
@@ -421,6 +420,8 @@ impl Receiver for Copying<'_> {
     }
 }
 
+/// Writes a new archive with these files. With `update`, what is already in the archive at `target` comes first, without
+/// what goes. Replaces the target when everything is there.
 pub fn write(mut task: Task) -> Res<Written> {
     let new = NewFile::new(task.target)?;
     let mut w = Written::default();

@@ -1,11 +1,8 @@
 # Build output
-/build/
 /target/
 /dist/
 /out/
-*.obj
-*.pdb
-*.ilk
+__pycache__/
 
 # Local backups, captures and corpora
 /_backups/

@@ -12,7 +12,7 @@ Where it appears:
 
 | Place | Size | Behaviour |
 |---|---|---|
-| Job view | 220 px, less in a low window | Creating: a long flat ribbon is wound up from the right as progress rises. Extracting: it unrolls, and at the end the whole ribbon lies flat in the middle, every stripe on show. Testing: the roll stays wound, what has been read lights up along the ribbon. Failed: it stops and its colours fade. |
+| Job view | 220 px, less in a low window, 76 px in the small one | Creating: a long flat ribbon is wound up from the right as progress rises. Extracting: it unrolls, and at the end the whole ribbon lies flat in the middle, every stripe on show. Testing: the roll stays wound, what has been read lights up along the ribbon. Failed: it stops and its colours fade. |
 | Archive header | 56 px | Still. The archive's fingerprint. Rotates a few degrees on open, once. |
 | Recent list, title bar | 20 to 28 px | Still, simplified to three turns. |
 | App icon | 16 to 256 px | Coral roll with a cream inner turn on a deep ink rounded square; the ribbon runs in from the right edge. `.furl` files get a sheet of paper with the same roll. |
@@ -67,7 +67,7 @@ must each be obvious at a glance, in both themes, without relying on hue alone.
   tabular figures everywhere they change or line up.
 - Sizes: 28 semibold (view title), 18 semibold, 14 (body), 13 (rows, buttons), 12 (captions). Job percentage: 56 light.
 - 4 px grid. Controls 32 px high (26 for a button inside a field, 28 for "Update" in the title bar), list rows 32 px (36
-  in New archive, which has a button in each), rows of settings 40 px, title bar 44 px. Page margin 24, gaps 8 / 12 / 16.
+  in New archive, which has a button in each), rows of settings 38 px, title bar 44 px. Page margin 24, gaps 8 / 12 / 16.
 - Corners: 6 on controls, 10 on cards. 1 px hairlines. Shadows only on things that float (menus, dialogs).
 - Icons: Segoe Fluent Icons (Segoe MDL2 Assets when missing), 16 px, one weight.
 - Space-efficient: at 1080 x 720 the archive view shows at least 14 rows.
@@ -88,9 +88,15 @@ must each be obvious at a glance, in both themes, without relying on hue alone.
 Custom frame with Mica (plain `bg` when unavailable), native resize, snap layouts on the maximise button, system
 menu, per-monitor DPI v2, minimum 760 x 520, default 1080 x 720, position remembered. Title bar: a back arrow (not
 on the start page), app roll, name of the open archive or "Furl", then a settings button left of the caption buttons.
-When a new version can be had, a small accent button "Update" stands beside it, with the tooltip "Furl 1.1.0 is
+When a new version can be had, a small accent button "Update" stands beside it, with the tooltip "Furl 1.3.0 is
 available". That is all that happens by itself: nothing pops up and nothing takes the focus.
 Dialogs dim everything but the caption buttons. Follows the system theme live unless set.
+
+Closing is immediate. While a job runs it asks once, "Stop creating Harbour.furl?", with "Stop and close" and "Keep going". Then
+the window is gone at once, and what is unfinished is cleared away without it. If the job has been cancelled already nobody is
+asked.
+
+A single job from the right-click menu has a small window instead, see "The small window" below.
 
 ## 6. Views
 
@@ -163,8 +169,9 @@ speed, elapsed, left, "212 MB to 43 MB". The current file name on one line, shor
 Finished, same place: **Furled in 0.31 s** and "212 MB became 43 MB, 80% smaller", or **Unfurled in 0.31 s** and
 "1,284 files, 212 MB, extracted to Harbour", then `Open archive`, `Show in folder`, `Done`. Skipped files and errors
 list below when there are any. Taskbar shows progress; the window flashes if it finished in the background after more
-than 5 s, and its title carries the percentage. Cancel stops at once and brings back the view before, filled in as it
-was; Escape asks first once a job has run for more than 5 s.
+than 5 s, and its title carries the percentage. Cancel says "Cancelling..." and is done a moment later: it brings back the view
+before, filled in as it was, with the message "Cancelled. No archive was left behind." Escape asks first once a job has run for
+more than 5 s.
 
 From a damaged archive everything is extracted that can be read. The result is **Not everything was extracted**, "What
 could be read is in Harbour, but something may be missing", and `Show in folder`. Files dragged out come as far as they
@@ -175,48 +182,86 @@ read**, and "This archive has no checksums, so damage inside a file would not sh
 is damaged** only when it is. Anything else that keeps Furl from reading it is **This archive could not be tested**, with
 the reason.
 
+### The small window
+Jobs from the right-click menu do not need all of that. "Furl here", "Unfurl here", "Unfurl to..." and "Test archive" have a window of
+460 x 212 with a title bar that can only minimise and close. It opens in the middle of the monitor with the pointer, and its place is
+not remembered. When it has something to ask (a password, a file that exists) it grows for as long as that takes.
+
+Running: the roll on the left, beside it what is being done ("Unfurling Harbour.zip"), "42%, 90 MB of 212 MB", the current file and a
+bar; below, "0:12 left, 320 MB/s" and `Cancel`, which closes the window. Before that, while the archive is read or files are still
+coming in, "Looking inside..." or "Looking at the files...".
+
+Finished: the same headline and summary as in the job view, `Show in folder` and `Done`. Then the window closes by itself, after a
+second unless the settings say otherwise ("Small window closes after": 0 s, 1 s, 3 s, 5 s, Never; 0 is a quarter of a second, so that the
+end can be seen). A thin line along the lower edge shows how much time is left. Moving the pointer over the window stops
+that. If files were skipped or something went wrong it stays open.
+
+"Furl into an archive..." asks for more, so it opens New archive in a window of the usual size. That one closes by itself in the same way.
+
 ### Settings (sheet)
 Theme (System, Light, Dark), default level, where new archives go (next to the files, or a folder), processor use
-(slider up to all cores), Explorer: open `.furl` with Furl, right-click menu entries, and both also for archives of other
-kinds. Changes apply at once. The Explorer entries are "Furl into an archive" on files and
-folders and, on `.furl` files, "Unfurl here", "Unfurl to..." and "Test archive"; for this user only, and switching off
-removes exactly what was written.
+(slider up to all cores), Explorer: open `.furl` with Furl, right-click menu entries, both also for archives of other
+kinds, and when the small window closes. Changes apply at once.
+
+The Explorer entries are "Furl here" and "Furl into an archive..." on files and folders, "Unfurl here", "Unfurl to..." and "Test archive"
+on `.furl` files. "Furl here" asks nothing: the archive lies beside what goes in and is named after it, with a number if that name is taken. Its
+level is that from the settings, its kind the one chosen last. Several selected files become one archive, although Explorer starts Furl once
+for each. Switching off removes exactly what was written.
+
+In a copy that came with the installer the switches count for everybody who uses the PC. Their tooltip says so, and Windows asks for permission. If
+that is refused the switch goes back, with the message "Windows did not allow that change." In any other copy they count for this user only,
+and nobody is asked.
 
 The third Explorer switch, "Also for ZIP, 7z, RAR, TAR and others", is set in under the first two and adds to each of them
-that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to...". It never decides what opens
-those files; that stays as it is. While the first two are off it is off too, but keeps its position.
+that is on: Furl among the programs under "Open with", and "Unfurl here" and "Unfurl to...". While the first two are off it is
+off too, but keeps its position. It never decides what opens those files. Windows lets only people do that, in its own settings; an
+installed copy has a quiet button "Default apps..." at the right end of the heading "Explorer", which opens these at Furl.
 
-About: the version, and under it what came of looking for a new one ("Checking...", "Furl is up to date", "Furl 1.1.0 is
+About: the version, and under it what came of looking for a new one ("Checking...", "Furl is up to date", "Furl 1.3.0 is
 available", or what went wrong). The button beside it is "Check for updates" until there is one, then "Update", which opens
-the update sheet. "Look for updates when Furl starts" is on by default. The credit for 7-Zip stands beside "Done". The
-sheet fits into 1080 x 720 without scrolling, except while a folder for new archives is shown.
+the update sheet. "Look for updates when Furl starts" is on by default. The credit for 7-Zip stands beside "Done".
+
+The sheet fits into the window as it opens for the first time. It scrolls in smaller ones, and while a folder for new archives is shown.
 
 ### Update (sheet)
-"Furl 1.1.0 is available", "You have 1.0.0.", what is new as a list (with the versions as small headings when there are
+"Furl 1.3.0 is available", "You have 1.2.0.", what is new as a list (with the versions as small headings when there are
 several; it scrolls when it is long), and one line about what is going on. Buttons: "Update now" and "Later".
 
 | State | Line above the buttons | Buttons |
 |---|---|---|
-| on offer | Furl closes for a moment and opens again. | Update now, Later |
+| on offer | Windows asks for permission. Then Furl closes for a moment and opens again. | Update now, Later |
 | downloading | Downloading... 42% and a bar | Cancel (Esc as well) |
 | cancelled, but still going on | Stopping the download... | Update now (off), Later |
 | a job is running | Wait until Furl has finished what it is doing. | Update now (off), Later |
+| the installer is at work | Installing... | Later |
 | failed | what went wrong, in one sentence | Try again, Later |
+| somebody has said no to Windows | The update was not installed. | Try again, Later |
 | another window has a job | Another Furl window is still working. Try again when it is done. | Try again, Later |
 | not put here by the installer | This copy was not put here by the installer, so it cannot replace itself. | Open download page, Later |
 
-"Update now" is the only question. After the download Furl saves its settings, starts the installer and closes. It comes
-back with "--updated" and the toast "Furl has been updated to 1.1.0."
+"Update now" is the only question that Furl asks. After the download it saves its settings, starts the installer and waits: Windows asks for
+administrator rights first, and whoever says no still has Furl in front of them. When the installer gets to work it closes Furl, and
+opens it again with "--updated" and the toast "Furl has been updated to 1.3.0."
 
 Furl looks for updates by itself a few seconds after the start, at most once a day, and never in a window that Explorer
 has opened for a single task. Only what was really offered counts: a newer version without a valid signature is a sentence
 in the settings and never a button.
 
-The installer closes all windows of Furl. One that is in the middle of a job refuses, and marks itself so that the others
-know beforehand. "--clean-up" is for the uninstaller: no window, and the Explorer entries are taken back as if the switches
-had been turned off. "--add-menu" is for the installer: no window either, and the right-click entries are switched on, for archives
-of all kinds. The installer offers that ticked, but only where Furl was not installed before. An update changes neither the menu nor
-PATH, whatever was chosen: it asks nothing, and must not bring back what somebody has switched off.
+### The installer
+Light or dark, as Windows is. Furl is installed for everybody who uses the PC, in Program Files. The installer offers four things, all ticked: the
+right-click menu, opening `.furl` files with Furl, offering Furl for archives of other kinds, and `furl` in the command line (PATH); a
+shortcut on the desktop is not ticked. When Furl is there already the boxes show how things stand, and what is chosen then counts. An
+update asks nothing and leaves all of that as it is: it must not bring back what somebody has switched off. The last page offers to
+start Furl, and to open the settings of Windows in which one can let it open archives of other kinds.
+
+It closes all windows of Furl. One that is in the middle of a job refuses, and marks itself so that the others know beforehand.
+
+Versions 1.0 and 1.1 were installed for one user, in AppData. Such a copy goes when the new one comes, or there would be two of them in every menu.
+What it had switched on stays on, `.furl` files open with Furl from then on, and a button on the taskbar leads to the new one. If it is at
+work just then it stays, and the new copy tries again whenever it starts. Settings are in the profile of each user, as before.
+
+For all this the installer calls the app without a window: "--register" writes the Explorer entries for everybody, "--state" tells which ones
+there are, "--leave-old-copy" does what is said above, and "--clean-up" is for the uninstaller, which takes back everything that was written.
 
 ### Dialogs
 Password; file exists (Replace, Skip, Keep both, Cancel; "Do the same for the rest"); errors in one plain sentence

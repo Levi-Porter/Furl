@@ -3,6 +3,9 @@
 Measured while the format was made, so that nobody has to find it out again. Sizes are relative to the version of that
 moment; a percent here is a percent of the archive.
 
+Written while Furl was in C++ (up to version 1.1.1). The Rust version works the same way, and functions kept their names: `direct_encoder.cpp` is
+`archive/direct.rs` now, `optimal.cpp` and `far.cpp` are in `codec/lz`. `tools/same.py` compared what two compilers made; now there is only one.
+
 ## Text
 
 - The run coder behind the block sort is close to what can be had: a much stronger model (more contexts, two passes) gained

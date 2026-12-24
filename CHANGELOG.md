@@ -2,6 +2,18 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.2.0
+
+- Furl is installed for everybody who uses the PC now, in Program Files. That is why Windows asks for administrator rights when it is installed
+  or updated. The copy that you have, which was for you alone, moves over by itself, and your settings stay.
+- Jobs from the right-click menu have a small window of their own. When all went well it closes after a second; Settings can change that, under
+  Explorer.
+- New in the right-click menu: "Furl here" packs files and folders at once and asks nothing.
+- `.furl` files open with Furl from now on. The installer can also offer Furl for ZIP, 7z, RAR and other archives.
+- Cancelling and closing work at once, whatever kind of archive Furl is busy with.
+- Files in a damaged ZIP archive that only look empty are reported as damaged now.
+- Furl is written in Rust now, no longer in C++. It makes the same archives as before, just as fast.
+
 ## 1.1.1
 
 - The installer adds Furl to the right-click menu of files, folders and archives, unless you untick that. An update leaves the menu as it is:

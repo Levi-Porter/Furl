@@ -4,7 +4,7 @@ Whoever starts this may be running in the background, with the lowest priority f
 inherit that. Such a program may wait minutes for a busy disk. So the command gets normal priority there as well.
 
 Several people and agents benchmark on this PC. Wrap every timing run in this so runs never overlap:
-    python tools/benchlock.py [--limit SECONDS] [--memory GB] -- build/release/bin/bwt_bench.exe corpus.bin
+    python tools/benchlock.py [--limit SECONDS] [--memory GB] -- target/release/bench.exe corpus.bin
 Keep each locked run short. After the limit (90 seconds unless given) the command and everything it started is ended. The
 priority is only slightly raised; never use the high or realtime class for something that keeps all processors busy, or
 nothing else on the machine will respond.

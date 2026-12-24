@@ -1,7 +1,7 @@
 """Compares builds or settings of Furl with each other, and with zstd, while they take turns. That shows differences of a few percent
 even on a PC that has other things to do, where one after the other would not.
 
-    python bench/ab.py a|x RUNS INPUT[,INPUT...] "furl.exe -2" "other\\furl.exe -2 NAME=VALUE" "zstd.exe -T0" ...
+    python bench/ab.py a|x RUNS INPUT[,INPUT...] "target\\release\\furl.exe -2" "old\\furl.exe -2 NAME=VALUE" "zstd.exe -T0" ...
 
 a packs, x unpacks what each program has packed before. NAME=VALUE goes to the environment. Shows size, wall time (best, lower quarter,
 middle) and processor time (middle). Inputs are single files. --keep-order: do not change who begins.

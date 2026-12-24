@@ -1,4 +1,8 @@
-"""Summarises a FURL_TRACE log: thread time per stage and a coarse picture of who was busy when."""
+"""Summarises what every thread did when: time per stage, and a coarse picture of who was busy when.
+
+    cargo build --profile quick -p furl-cli --features trace
+    set FURL_TRACE=log.txt, run target/quick/furl.exe, then: python tools/trace.py log.txt [COLUMNS]
+"""
 import sys
 E = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])]
 R = {}  # milliseconds a stage has really been running: the rest of its time it waited, for example for memory pages

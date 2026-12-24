@@ -1199,7 +1199,8 @@ impl App {
             when(&self.me, |app: &Self| {
                 app.on_gathered.call();
                 let plan = {
-                    let settings = app.settings.borrow();
+                    // here means here, wherever other new archives go
+                    let settings = Settings { beside: true, ..app.settings.borrow().clone() };
                     let item = |path: PathBuf| DraftItem { folder: path.is_dir(), path, ..Default::default() };
                     let items = app.gathered.take().into_iter().map(item).collect();
                     let mut draft = Draft { items, ..Draft::new(&settings) };

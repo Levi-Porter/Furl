@@ -1,4 +1,5 @@
-//! How much more likely something is in code than in other data, made from much compiled code and other files.
+//! How much more likely something is in code than in other data, made from much compiled code and other files. The program
+//! that did it is in the history of this repository: `bench/exe/exe_detect_train.cpp` of version 1.1.1.
 
 /// `[wide][opcode]`, in quarters of a bit: the one-byte opcodes, then those behind 0F.
 #[rustfmt::skip]

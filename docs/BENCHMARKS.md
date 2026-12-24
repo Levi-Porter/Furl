@@ -2,6 +2,9 @@
 
 Furl 1.1.0 against 7-Zip 26.06 and zstd 1.5.7, measured on 23 December 2026 with `bench/compare.py`.
 
+Version 1.2.0 was written anew, in Rust. It makes the same archives, and in runs that took turns with 1.1.1 it was as quick at every level and
+in both directions. So the numbers were not taken again.
+
 ## In short
 
 This is about the default level, `-2`, unless it says something else.

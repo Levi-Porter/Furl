@@ -1,7 +1,7 @@
 name: CI
 
-# Builds everything with the Visual Studio compiler and runs the short tests. Releases are made by release.ps1 on the PC that has
-# the signing key, with Clang.
+# Builds everything and runs the short tests, the fuzzer and the lints. Releases are made by release.ps1 on the PC that has the
+# signing key.
 on:
   push:
     branches: [main]
@@ -20,15 +20,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build
-        shell: pwsh
-        run: python tools\mk.py msvc furl FurlApp codec_test bwt_test lz_test quick_test exe_test engine_test formats_test fuzz_test update_test
-
-      - name: Tests
+      - name: Install Rust
         shell: pwsh
         run: |
-          foreach ($test in 'codec_test', 'bwt_test', 'lz_test', 'quick_test', 'exe_test', 'update_test', 'engine_test', 'formats_test', 'fuzz_test') {
-            Write-Host "== $test"
-            & "build\msvc\bin\$test.exe" --quick
-            if ($LASTEXITCODE) { exit 1 }
-          }
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+
+      # The dev profile is too slow for the codecs. The usual folder for temporary files has a short name there (RUNNER~1), and
+      # tests compare paths.
+      - name: Tests
+        run: cargo test --locked --profile quick
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+
+      - name: Fuzzer
+        run: cargo --locked fuzz --quick
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+
+      # The second time with the app's fake engine and the fuzzer, which are not built otherwise.
+      - name: Lints
+        shell: pwsh
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked --workspace --all-targets --features furl-app/mock,furl-tests/fuzz -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }

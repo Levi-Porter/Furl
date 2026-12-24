@@ -1,10 +1,10 @@
 # Furl
 
-An archiver for Windows: a file format (`.furl`), an engine in C++26, a command line tool and an app.
+An archiver for Windows: a file format (`.furl`), an engine in Rust, a command line tool and an app.
 ZIP, 7z, TAR, RAR and many other archives can be opened as well, and the first three made.
 
-**[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**: `Furl-Setup.exe` installs it for you alone, without
-administrator rights, and it can update itself afterwards. The ZIP file has the same programs for use without installing.
+**[Download Furl](https://github.com/rockenrooster/Furl/releases/latest)**: `Furl-Setup.exe` installs it for everybody who uses the
+PC, which takes administrator rights, and it can update itself afterwards. The ZIP file has the same programs for use without installing.
 
 ![An archive in Furl](docs/images/archive.png)
 
@@ -52,13 +52,18 @@ Which level is for what:
 to unfurl it. Each archive is drawn as a roll whose stripes show what is inside. Light, dark and high contrast themes, keyboard
 and screen reader support.
 
-**Right-click menu.** "Furl into an archive" on files and folders, "Unfurl here" and "Unfurl to..." on archives of all kinds. The installer
-adds it unless you untick that, and Settings has a switch for it. Another switch there lets Furl open `.furl` files; that one is off until you
-turn it on. Windows 11 shows the entries under "Show more options".
+**Right-click menu.** On files and folders, "Furl here" packs them at once, and "Furl into an archive..." asks for name and kind first.
+Archives of all kinds have "Unfurl here" and "Unfurl to...". A job from there has a small window, which closes by itself a second after all
+went well. Windows 11 shows the entries under "Show more options".
+
+**Installing.** Furl goes into Program Files. The installer has a tick for the right-click menu, for opening `.furl` files with Furl, for offering
+Furl under "Open with" for ZIP, 7z, RAR and other archives, and for the `furl` command in the command line (PATH). Untick what you do not want;
+the first three are switches in Settings as well. Versions 1.0 and 1.1 were installed for one user, in AppData: such a copy moves over by
+itself, and your settings stay in your profile.
 
 **Updates.** At most once a day, when it starts, Furl asks GitHub for the number of the newest version. It sends nothing but its own, and Settings
 can switch that off. If there is a newer one a small button appears. Nothing is downloaded before you press it, and nothing
-is installed whose signature, size and checksum are not right.
+is installed whose signature, size and checksum are not right. Then Windows asks for permission.
 
 ## The command line
 
@@ -72,7 +77,7 @@ furl i photos.furl                    details
 ```
 
 `-1`, `-2` (default) and `-3` choose between fast, balanced and maximum, `-p` sets a password, `furl` alone lists the rest.
-The exit code is 0 if all went well, 1 if something failed or files had to be left out, 2 if the command makes no sense.
+The exit code is 0 if all went well, 1 if something failed or files had to be left out, 2 if the command makes no sense, and 130 after Ctrl+C.
 
 ## Other formats
 
@@ -127,19 +132,21 @@ extract. With four threads (`-t 4`) it is 1.4, 1.9 and 2.2 GB, and 1.5 GB. Small
 
 ## Building
 
-Needs Visual Studio with the C++ tools (for headers and libraries), Clang 21 or later, CMake, Ninja and Python.
+Needs [Rust](https://rustup.rs) (rustup takes the version from `rust-toolchain.toml`), the C++ build tools of Visual Studio with a Windows SDK (for
+the linker, the C runtime and the resource compiler) and PowerShell 7. The installer also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```
-.\build.ps1                      release build into build\release\bin
-.\build.ps1 -Preset msvc         the same with Microsoft's compiler
+.\build.ps1 -ProgramsOnly       target\release\FurlApp.exe and furl.exe
+.\build.ps1                     also what people get, in dist\: a folder, the same as a ZIP file, and the installer
+cargo test --profile quick      the tests, a few minutes
 ```
 
 `CLAUDE.md` explains how the source is organised, `docs/FORMAT.md` the format, `docs/DESIGN.md` the app and `docs/RESEARCH.md` what
-was tried. `release.ps1` makes a release.
+was tried. `release.ps1` makes a release. Up to version 1.1.1 Furl was written in C++; that is in the history.
 
 ## Licence
 
-Furl is under the [MIT License](LICENSE).
+Furl is under the [MIT License](LICENSE). `THIRD-PARTY-NOTICES.md` lists what others have contributed to the programs, with their licences.
 
 It comes with `7z.dll` from 7-Zip by Igor Pavlov (https://www.7-zip.org, where its source code is, too). 7-Zip is licensed under the
 GNU LGPL, some parts under BSD licenses, and its code for RAR may not be used to make a program that creates RAR archives. See

@@ -5,8 +5,8 @@
 #   .\release.ps1 -Publish     the same, then the tag v<version>, a push, and the release on GitHub
 #   .\release.ps1 -Publish -NotBuilt     publishes what the last run without -Publish has made from this same commit
 #
-# The version stands in include\furl\furl.hpp. CHANGELOG.md needs a "## <version>" section: the app shows it to people who are
-# offered the update, and it becomes the text of the release.
+# The version stands in Cargo.toml. CHANGELOG.md needs a "## <version>" section: the app shows it to people who are offered the
+# update, and it becomes the text of the release.
 param([switch]$Publish, [switch]$NotBuilt)
 
 $ErrorActionPreference = 'Stop'
@@ -38,8 +38,8 @@ function Write-SignedManifest([string]$Version, [string]$Setup) {
         $signature = $rsa.SignData($bytes, $sha, $pkcs1)
     } finally { $rsa.Dispose() }
     # Installed copies trust the key that is compiled in. What they would refuse is not published.
-    $source = Get-Content (Join-Path $root 'src\app\update\key.hpp') -Raw
-    if ($source -notmatch '(?s)-----BEGIN PUBLIC KEY-----.+?-----END PUBLIC KEY-----') { throw 'No key in src\app\update\key.hpp.' }
+    $source = Get-Content (Join-Path $root 'crates\furl-app\src\update\key.rs') -Raw
+    if ($source -notmatch '(?s)-----BEGIN PUBLIC KEY-----.+?-----END PUBLIC KEY-----') { throw 'No key in crates\furl-app\src\update\key.rs.' }
     $public = [Security.Cryptography.RSA]::Create()
     try {
         $public.ImportFromPem($matches[0])
@@ -51,8 +51,7 @@ function Write-SignedManifest([string]$Version, [string]$Setup) {
 
 Push-Location $root
 try {
-    $source = Get-Content include\furl\furl.hpp -Raw
-    if ($source -notmatch 'kVersion = L"(\d+\.\d+\.\d+)"') { throw 'No version in include\furl\furl.hpp.' }
+    if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw 'No version in Cargo.toml.' }
     $version = $matches[1]
     $tag = "v$version"
     $notes = [regex]::Match((Get-Content CHANGELOG.md -Raw), "(?ms)^## $([regex]::Escape($version))\b[^\r\n]*\r?\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
@@ -70,23 +69,24 @@ try {
     if (!$NotBuilt) {
         $work = Join-Path ([IO.Path]::GetTempPath()) "furl-release-$PID"
         New-Item -ItemType Directory $work | Out-Null
+        $target, $env:CARGO_TARGET_DIR = $env:CARGO_TARGET_DIR, $null # build.ps1 looks for the programs in the folder
         try {
             Run git archive --format=zip -o "$work.zip" HEAD
             Expand-Archive "$work.zip" $work
             Push-Location $work
             try {
-                Run python tools\ship.py
-                Run python tools\mk.py release update_test formats_test engine_test codec_test
-                foreach ($test in 'update_test', 'codec_test', 'formats_test', 'engine_test') {
-                    $output = @(& "build\release\bin\$test.exe" --quick)
-                    if ($LASTEXITCODE -ne 0) { throw "$test failed:`n$($output -join "`n")" }
-                    Write-Host "${test}: $($output[-1])"
-                }
+                $output = @(cargo test -q --locked --profile quick 2>&1 | ForEach-Object { "$_" })
+                if ($LASTEXITCODE -ne 0) { throw "The tests failed:`n$($output -join "`n")" }
+                $passed = [regex]::Matches($output -join "`n", 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value }
+                Write-Host "$(($passed | Measure-Object -Sum).Sum) tests passed."
+                .\build.ps1
+                if (!(Test-Path dist\Furl-Setup.exe)) { throw 'There is no installer.' }
             } finally { Pop-Location }
             New-Item -ItemType Directory -Force $dist | Out-Null
             foreach ($name in $names) { Copy-Item (Join-Path $work "dist\$name") $dist -Force }
             Copy-Item (Join-Path $work "dist\Furl-$version") $dist -Recurse -Force
         } finally {
+            $env:CARGO_TARGET_DIR = $target
             Remove-Item "$work.zip" -ErrorAction SilentlyContinue
             Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -100,7 +100,7 @@ try {
 
     $assets = ($names + 'Furl-Setup.exe.manifest.json', 'Furl-Setup.exe.manifest.sig', 'SHA256SUMS.txt') | ForEach-Object { Join-Path $dist $_ }
     $text = Join-Path $dist 'notes.md'
-    $notes += "`n`n**Install:** download ``Furl-Setup.exe`` and start it; it needs no administrator rights, and Furl can update itself afterwards. Windows may warn because the program is not signed with a bought certificate.`n`n" +
+    $notes += "`n`n**Install:** download ``Furl-Setup.exe`` and start it. It installs Furl for everybody who uses the PC, so Windows asks for administrator rights. Furl can update itself afterwards. Windows may warn because the program is not signed with a bought certificate.`n`n" +
         "**Without installing:** unpack ``Furl-$version.zip`` anywhere and start ``FurlApp.exe``."
     [IO.File]::WriteAllText($text, $notes)
     Run git push origin HEAD
