@@ -7,6 +7,7 @@ use super::heads::{MAP_SIZE, TokenMap, shape};
 use super::scan::*;
 use super::tables::check_relocations;
 use super::{Kind, Region};
+use crate::base::heap::{self, Roomy};
 use crate::base::{SLACK, load};
 
 /// What the headers say, for callers that know where files begin: a stretch of code in a file.
@@ -71,7 +72,7 @@ fn parse_pe(file: &Bytes, out: &mut Vec<CodeRange>) -> Extent {
             && used != 0
             && !managed
         {
-            out.push(CodeRange { offset: offset as u64, size: used as u64, address, kind });
+            out.add(CodeRange { offset: offset as u64, size: used as u64, address, kind });
         }
     }
     extent
@@ -114,7 +115,7 @@ fn parse_elf(file: &Bytes, out: &mut Vec<CodeRange>) -> Extent {
                 && flags & 4 != 0
                 && size != 0
             {
-                out.push(CodeRange { offset, size, address: address as u32, kind });
+                out.add(CodeRange { offset, size, address: address as u32, kind });
             }
         }
     }
@@ -131,7 +132,7 @@ fn parse_elf(file: &Bytes, out: &mut Vec<CodeRange>) -> Extent {
             && size != 0
             && out.len() == before
         {
-            out.push(CodeRange { offset, size, address: address as u32, kind });
+            out.add(CodeRange { offset, size, address: address as u32, kind });
         }
     }
     extent
@@ -309,7 +310,7 @@ fn find_x86(data: &[u8], from: usize, to: usize, address: u32, known: Option<Kin
         // A single window proves little.
         if *sure >= if known.is_some() { 1 } else { 2 } {
             let address = address.wrapping_add((begin - from) as u32);
-            out.push(Region { offset: begin as u32, size: (end - begin) as u32, address, kind: Kind::X64 });
+            out.add(Region { offset: begin as u32, size: (end - begin) as u32, address, kind: Kind::X64 });
         }
         *sure = 0;
     };
@@ -511,7 +512,7 @@ fn find_tables(data: &[u8], mut from: usize, to: usize, align: u32, out: &mut Ve
             }
         }
         if found.size() >= SMALLEST {
-            out.push(Region { offset: found.begin as u32, size: found.size() as u32, address: 0, kind: found.kind });
+            out.add(Region { offset: found.begin as u32, size: found.size() as u32, address: 0, kind: found.kind });
             from = found.end;
             at = after(from);
         } else {
@@ -522,7 +523,7 @@ fn find_tables(data: &[u8], mut from: usize, to: usize, align: u32, out: &mut Ve
 
 /// Files can lie inside of each other, and headers can say anything: brings regions into order and cuts what overlaps.
 fn untangle(regions: &mut Vec<Region>) {
-    regions.sort_by_key(|r| r.offset);
+    heap::sort_by_key(regions, |r| r.offset);
     let mut end = 0;
     regions.retain_mut(|r| {
         let stop = r.offset as usize + r.size as usize;
@@ -560,7 +561,7 @@ pub fn clip(ranges: &[CodeRange], begin: u64, size: u32, out: &mut Vec<Region>, 
         if from >= to || from - begin + (at as u64) < last {
             continue; // outside, or overlapping sections
         }
-        out.push(Region {
+        out.add(Region {
             offset: (from - begin) as u32 + at,
             size: (to - from) as u32,
             address: r.address.wrapping_add((from - r.offset) as u32),
@@ -616,7 +617,7 @@ pub fn find_code(block: &[u8], position: u32, out: &mut Vec<Region>) {
             continue;
         }
         find_x86(block, done, i, position.wrapping_add(done as u32), None, out);
-        parts.push(Part { from: done, to: i, origin: position.wrapping_neg() });
+        parts.add(Part { from: done, to: i, origin: position.wrapping_neg() });
         ranges.sort_by_key(|r| r.offset);
         let left = (n - i) as u64;
         let mut after = i; // end of the last range: sections should not overlap, but who knows
@@ -630,14 +631,14 @@ pub fn find_code(block: &[u8], position: u32, out: &mut Vec<Region>) {
             after = to;
         }
         let end = i + extent.min(left) as usize;
-        parts.push(Part { from: i, to: end, origin: i as u32 });
+        parts.add(Part { from: i, to: end, origin: i as u32 });
         done = done.max(end); // a file inside of another one ends before that
         // Look for more files behind this one's code: installers carry programs in their resources.
         i = (i + 64).max(out.last().map_or(0, |r| r.offset as usize + r.size as usize));
         i = next_header(block, i);
     }
     find_x86(block, done, n, position.wrapping_add(done as u32), None, out);
-    parts.push(Part { from: done, to: n, origin: position.wrapping_neg() });
+    parts.add(Part { from: done, to: n, origin: position.wrapping_neg() });
 
     // Tables are between the code.
     untangle(out);

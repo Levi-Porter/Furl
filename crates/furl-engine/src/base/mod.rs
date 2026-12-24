@@ -5,6 +5,7 @@ pub mod aside;
 pub mod bytes;
 pub mod disk;
 pub mod hash;
+pub mod heap;
 pub mod memory;
 pub mod per_thread;
 pub mod pool;
@@ -80,6 +81,14 @@ impl From<Errc> for Fault {
     }
 }
 impl Fault {
+    /// Keeps the first one that comes, unless a later one says more: what cannot be read looks damaged to others.
+    pub fn keep(first: &mut Option<Fault>, e: Fault) {
+        if first.is_none()
+            || (matches!(first, Some(Fault::Damaged)) && matches!(e, Fault::Error(_) | Fault::DiskFailed))
+        {
+            *first = Some(e);
+        }
+    }
     /// What the caller of the engine gets to see. `path`: of the archive.
     pub fn into_error(self, path: &std::path::Path) -> Error {
         let of_archive = |code| Error { code, path: path.to_path_buf(), ..Default::default() };

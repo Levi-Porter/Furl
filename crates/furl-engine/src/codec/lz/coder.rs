@@ -4,6 +4,7 @@ use core::arch::x86_64::*;
 use super::models::*;
 use super::parse::{BIT, SequenceSink, log2_16, parse};
 use super::{Effort, FarMatch, Parsing, Sequence, Workspace, bound};
+use crate::base::heap::Roomy;
 use crate::base::{Buffer, SLACK, likely, load, log2_floor, store, unlikely};
 use crate::codec::cdf::{Cdf16, Coded, Collector, FLOOR, Models, PROB_ONE, RansReader, WEIGHT_SUM, ramp};
 
@@ -847,7 +848,7 @@ unsafe fn decode_block(
                 core::ptr::write_bytes(d.p, 0, len as usize);
                 *needs_resolve = true;
             }
-            copies.push(Sequence { literals: run + pending, length: len, distance });
+            copies.add(Sequence { literals: run + pending, length: len, distance });
             pending = 0;
             d.p = d.p.add(len as usize);
             d.h.add(kind, run, len, distance);
@@ -863,7 +864,7 @@ unsafe fn decode_block(
         }
     }
     if pending != 0 {
-        copies.push(Sequence { literals: pending, length: 0, distance: 0 });
+        copies.add(Sequence { literals: pending, length: 0, distance: 0 });
     }
     input == end_of_input
 }

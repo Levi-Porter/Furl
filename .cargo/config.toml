@@ -1,7 +1,13 @@
 # Static C runtime: the programs must start on a clean Windows with no VC++ redistributable.
 # Processors with AVX2 and BMI2 are required; the programs look for that before anything else runs (processor.rs).
+# Every thread begins with as much of its stack as it is going to need: when there is no memory left for another page of it,
+# nobody can catch that.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v3"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=x86-64-v3",
+    "-C", "link-arg=/STACK:0x100000,0x20000",
+]
 
 [alias]
 fuzz = "run -q -p furl-tests --features fuzz --profile quick --bin fuzz --"

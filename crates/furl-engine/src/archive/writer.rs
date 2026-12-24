@@ -20,6 +20,7 @@ use super::repeats::{RepeatFinder, Window};
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
+use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Arena, Stock, goodbye};
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Apart, Buffer, Fault, Res, trace};
@@ -86,8 +87,8 @@ struct Loaded {
 }
 enum Memory {
     Own(Buffer<u8>),
-    /// The inside of one big file.
-    There(View),
+    /// The inside of one big file. Unless its contents are read later on, the handle that keeps others from changing it.
+    There(View, Option<File>),
 }
 struct Unread {
     file: File,
@@ -305,7 +306,7 @@ impl<'a> Writer<'a> {
             self.works.out.put_early(self.position + at, &buffer)?;
             at += buffer.len() as u64;
         }
-        self.index.groups.push(Group { at: self.position, ..g.clone() });
+        self.index.groups.add(Group { at: self.position, ..g.clone() });
         self.position += size;
         self.stream = self.stream.max(g.start + g.raw_size);
         self.works.status.bytes_packed.store(self.position, Ordering::Relaxed);
@@ -317,7 +318,7 @@ impl<'a> Writer<'a> {
         let mut found = found;
         for second_try in [false, true] {
             let (outcome, items) = self.add_once(found, second_try)?;
-            skipped.extend(outcome.skipped);
+            skipped.add_each(outcome.skipped);
             if let Some(items) = items {
                 return Ok(items);
             }
@@ -333,14 +334,14 @@ impl<'a> Writer<'a> {
         for f in found {
             if f.folder {
                 let (path, modified, attributes) = (f.name, f.modified, f.attributes);
-                self.index.items.push(Item { path, folder: true, modified, attributes, ..Default::default() });
+                self.index.items.add(Item { path, folder: true, modified, attributes, ..Default::default() });
             } else {
-                sources.push(Source { found: f, ..Default::default() });
+                sources.add(Source { found: f, ..Default::default() });
             }
         }
         // Folder listings can be behind, for example when a file was written through another of its names. Nothing would read a
         // file that seems to be empty, so ask again.
-        let mut empty: Vec<&mut Source> = sources.iter_mut().filter(|s| s.found.size == 0).collect();
+        let mut empty: Vec<&mut Source> = heap::gather(sources.iter_mut().filter(|s| s.found.size == 0));
         works.pool.each_of(&mut empty, Priority::Normal, |_, s| {
             io::refresh_size(&mut s.found);
             Ok(())
@@ -352,9 +353,9 @@ impl<'a> Writer<'a> {
         let thorough = level == Level::Maximum || (level == Level::Balanced && small);
 
         let mut order: Vec<(Vec<u16>, usize)> =
-            sources.iter().enumerate().map(|(i, s)| (sort_key(&s.found), i)).collect();
+            heap::gather(sources.iter().enumerate().map(|(i, s)| (sort_key(&s.found), i)));
         order.sort_unstable();
-        let order: Vec<usize> = order.into_iter().map(|(_, i)| i).collect();
+        let order: Vec<usize> = heap::gather(order.into_iter().map(|(_, i)| i));
 
         // cut the stream into groups; a file may continue in the next one, at a hash leaf border
         let mut plan: Vec<Vec<PartRef>> = Vec::new();
@@ -364,23 +365,23 @@ impl<'a> Writer<'a> {
         for &i in &order {
             let s = &mut sources[i];
             s.start = self.stream;
-            s.leaves.resize_with(s.found.size.div_ceil(LEAF) as usize, AtomicU64::default);
+            s.leaves = heap::gather((0..s.found.size.div_ceil(LEAF)).map(|_| AtomicU64::default()));
             let size = s.found.size;
             let mut at = 0;
             while at < size {
                 if fill >= most || (at == 0 && fill + size > most && size <= most / 4) {
-                    plan.push(Vec::new());
+                    plan.add(Vec::new());
                     fill = 0;
                 }
                 let room = ((most - fill) & !(LEAF - 1)).max(LEAF);
                 let n = room.min(size - at);
-                plan.last_mut().unwrap().push(PartRef { source: i, offset: fill, size: n, file_offset: at });
+                plan.last_mut().unwrap().add(PartRef { source: i, offset: fill, size: n, file_offset: at });
                 at += n;
                 fill += n;
                 self.stream += n;
             }
         }
-        let sizes: Vec<u64> = plan.iter().map(|p| p.last().map_or(0, |x| x.offset + x.size)).collect();
+        let sizes: Vec<u64> = heap::gather(plan.iter().map(|p| p.last().map_or(0, |x| x.offset + x.size)));
 
         let sources = &sources[..];
         let (index, position) = (&mut self.index, &mut self.position);
@@ -392,18 +393,18 @@ impl<'a> Writer<'a> {
                 let s = &sources[i];
                 let larger = s.larger.load(Ordering::Relaxed);
                 if larger != 0 {
-                    outcome.again.push(Found { size: larger, ..s.found.clone() });
+                    outcome.again.add(Found { size: larger, ..s.found.clone() });
                     continue;
                 }
                 if s.failed() {
                     let reason = lock(&works.errors).remove(&i).unwrap_or_default();
-                    outcome.skipped.push(Skipped { path: s.found.source.clone(), reason });
+                    outcome.skipped.add(Skipped { path: s.found.source.clone(), reason });
                     continue;
                 }
                 let read = s.read.load(Ordering::Relaxed);
                 let leaves = s.leaves[..read.div_ceil(LEAF) as usize].iter();
-                let leaves: Vec<u64> = leaves.map(|x| x.load(Ordering::Relaxed)).collect();
-                items.push(Item {
+                let leaves: Vec<u64> = heap::gather(leaves.map(|x| x.load(Ordering::Relaxed)));
+                items.add(Item {
                     path: s.found.name.clone(),
                     folder: false,
                     size: read,
@@ -415,7 +416,7 @@ impl<'a> Writer<'a> {
             }
             if outcome.again.is_empty() {
                 // items must come in stream order for the index to be compact
-                items.sort_by_key(|x| (!x.folder, if x.folder { 0 } else { x.start }));
+                heap::sort_by_key(items, |x| (!x.folder, if x.folder { 0 } else { x.start }));
             }
             outcome
         };
@@ -452,7 +453,7 @@ impl<'a> Writer<'a> {
                 group.at = *position;
                 *position += stored_size(&group, encrypted);
                 works.status.bytes_packed.store(*position, Ordering::Relaxed);
-                index.groups.push(group);
+                index.groups.add(group);
                 drop(flight);
                 match flights.front() {
                     Some((next, _)) => works.place(next, *position),
@@ -543,12 +544,12 @@ impl<'a> Writer<'a> {
             let mut plain = ByteWriter::new();
             index.serialize_groups(&mut plain);
             let groups = pack_small(plain.data());
-            packed.extend_from_slice(&(groups.len() as u32).to_le_bytes());
-            packed.extend_from_slice(&groups);
-            packed.extend_from_slice(&items);
+            packed.add_all(&(groups.len() as u32).to_le_bytes());
+            packed.add_all(&groups);
+            packed.add_all(&items);
         }
         if let Some(cipher) = &cipher {
-            let mut sealed = vec![0; packed.len() + Cipher::OVERHEAD];
+            let mut sealed = heap::filled(0, packed.len() + Cipher::OVERHEAD);
             cipher.seal(&packed, INDEX_CONTEXT, &mut sealed)?;
             packed = sealed;
         }
@@ -627,10 +628,14 @@ impl Reading<'_> {
             other => other?,
         }
         let first_leaf = (p.file_offset / LEAF) as usize;
-        let unread = (!self.thorough).then_some(Unread { file, source: p.source, first_leaf });
+        let (unread, still) = if self.thorough {
+            (None, Some(file))
+        } else {
+            (Some(Unread { file, source: p.source, first_leaf }), None)
+        };
         s.read.fetch_add(p.size, Ordering::Relaxed);
         self.files_done(p);
-        let memory = Memory::There(view);
+        let memory = Memory::There(view, still);
         Ok(Some(Loaded { memory, parts: vec![whole], survey, repeats: Some(repeats), words, unread }))
     }
     fn see_everything(&self, raw: RawBytes, s: &Source, p: &PartRef, survey: &Survey, repeats: &RepeatFinder) -> Res {
@@ -690,8 +695,8 @@ impl Reading<'_> {
         }
         let mut raw = Buffer::<u8>::with_size(size);
         raw.clear_slack();
-        let planned: Vec<FilePart> =
-            parts.iter().map(|p| FilePart { offset: p.offset, size: p.size, file_offset: p.file_offset }).collect();
+        let part = |p: &PartRef| FilePart { offset: p.offset, size: p.size, file_offset: p.file_offset };
+        let planned: Vec<FilePart> = heap::gather(parts.iter().map(part));
         let survey = Survey::new(&planned, size, !self.thorough);
         let repeats = (!store).then(|| RepeatFinder::new(size));
         // Whether the disk allows mappings must not make a difference for the archive, so this group gets the same look as if it
@@ -703,7 +708,7 @@ impl Reading<'_> {
             missing: if samples || store {
                 Vec::new()
             } else {
-                (0..size).step_by(HASH_LEAF).map(|at| AtomicU64::new(HASH_LEAF.min(size - at) as u64)).collect()
+                heap::gather((0..size).step_by(HASH_LEAF).map(|at| AtomicU64::new(HASH_LEAF.min(size - at) as u64)))
             },
             survey: &survey,
             repeats: repeats.as_ref(),
@@ -719,7 +724,7 @@ impl Reading<'_> {
         while i < parts.len() {
             if parts[i].size > SLICE as u64 {
                 for at in (0..parts[i].size).step_by(SLICE) {
-                    tasks.push(Task::Slice { part: i, at, size: (parts[i].size - at).min(SLICE as u64) as usize });
+                    tasks.add(Task::Slice { part: i, at, size: (parts[i].size - at).min(SLICE as u64) as usize });
                 }
                 i += 1;
                 continue;
@@ -729,7 +734,7 @@ impl Reading<'_> {
                 bytes += parts[i].size;
                 i += 1;
             }
-            tasks.push(Task::Files(first..i));
+            tasks.add(Task::Files(first..i));
         }
         let grown = |f: &File, p: &PartRef| {
             let s = self.source(p);
@@ -753,9 +758,10 @@ impl Reading<'_> {
                 None
             }
         };
-        let big: Vec<Option<File>> = parts.iter().map(|p| if p.size > SLICE as u64 { open(p) } else { None }).collect();
+        let big: Vec<Option<File>> =
+            heap::gather(parts.iter().map(|p| if p.size > SLICE as u64 { open(p) } else { None }));
         // where reading a part first came to the end of the file
-        let ends: Vec<AtomicU64> = parts.iter().map(|p| AtomicU64::new(p.size)).collect();
+        let ends: Vec<AtomicU64> = heap::gather(parts.iter().map(|p| AtomicU64::new(p.size)));
         let bytes = Apart::new(&mut raw);
         let read = |f: Option<&File>, i: usize, at: u64, n: usize, together: bool| {
             let (p, s) = (&parts[i], self.source(&parts[i]));
@@ -818,7 +824,7 @@ impl Reading<'_> {
                 continue;
             }
             s.read.fetch_add(good, Ordering::Relaxed);
-            there.push(FilePart { offset: p.offset, size: good, file_offset: p.file_offset });
+            there.add(FilePart { offset: p.offset, size: good, file_offset: p.file_offset });
             self.files_done(p);
         }
         let mut words = Vec::new();
@@ -882,12 +888,12 @@ impl Works<'_> {
         let scratch = matches!(memory, Memory::Own(_));
         let (bytes, owner, mut view) = match memory {
             Memory::Own(raw) => (RawBytes::new(raw.ptr(), raw.len()), f.owner(raw, true), None),
-            Memory::There(there) => {
+            Memory::There(there, still) => {
                 let bytes = RawBytes::new(there.data(), there.len());
                 match unread {
                     // the view goes earlier than the rest: whoever needs a piece reads it from the file
                     Some(_) => (bytes, f.owner((), true), Some(f.owner(there, false))),
-                    None => (bytes, f.owner(there, true), None),
+                    None => (bytes, f.owner((there, still), true), None),
                 }
             }
         };
@@ -942,7 +948,7 @@ impl Works<'_> {
             match landing.at {
                 Some(begin) => at += begin,
                 None => {
-                    landing.waiting.push((at, sealed.unwrap_or_else(|| Buffer::copy_of(payload))));
+                    landing.waiting.add((at, sealed.unwrap_or_else(|| Buffer::copy_of(payload))));
                     return Ok(());
                 }
             }

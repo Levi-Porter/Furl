@@ -7,6 +7,7 @@
 use core::arch::x86_64::*;
 
 use crate::base::bytes::ByteReader;
+use crate::base::heap::Roomy;
 use crate::base::{likely, load, store};
 
 const WINDOW: usize = 16; // letters looked at together, 32 bytes
@@ -62,8 +63,8 @@ unsafe fn find_runs(input: &[u8], runs: &mut Vec<u32>) {
         while !is_letter(unit(end - 2)) {
             end -= 2; // the window at the beginning is full of them
         }
-        runs.push((i - done) as u32);
-        runs.push(((end - i) / 2) as u32);
+        runs.add((i - done) as u32);
+        runs.add(((end - i) / 2) as u32);
         i = end;
         done = end;
     }

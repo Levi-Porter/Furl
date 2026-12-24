@@ -9,6 +9,7 @@ use super::zip::{ZipDirectory, ZipFacts, headers_agree, unpack};
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::{Item, MOST_RAW};
 use crate::archive::io::File;
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::Priority;
 use crate::base::{Fault, Res, trace};
 use crate::{ArchiveInfo, Errc, Error, Format, MethodShare, StopToken};
@@ -40,7 +41,7 @@ pub fn open(
     let share = |name: &str| MethodShare { name: name.into(), ..Default::default() };
     let mut shares = [share("Deflate"), share("Stored"), share("Other methods")];
     let mut catalog = Catalog::default();
-    let mut facts = Vec::with_capacity(directory.entries.len());
+    let mut facts = heap::list(directory.entries.len());
     for e in &directory.entries {
         let record = directory.record(e);
         let f = ZipFacts::of(e, record);
@@ -92,10 +93,14 @@ impl ZipArchive {
     /// Encrypted, or packed in ways that are rare in ZIP files.
     fn decode_others(&self, list: &Listing, items: &[u32], request: &Request, outcome: &Outcome) -> Res {
         let Request { target, job, status, limit, .. } = *request;
-        let wanted: HashMap<u32, u32> = items.iter().map(|&i| (self.entry_of[i as usize], i)).collect();
+        let mut wanted: HashMap<u32, u32> = HashMap::new();
+        for &i in items {
+            wanted.make_room();
+            wanted.insert(self.entry_of[i as usize], i);
+        }
         let size_of = |i: u32| list.item(i).size.min(limit.unwrap_or(u64::MAX));
         let bytes: u64 = items.iter().map(|&i| size_of(i)).sum();
-        let taken: Vec<AtomicBool> = self.facts.iter().map(|_| AtomicBool::new(false)).collect();
+        let taken: Vec<AtomicBool> = heap::gather(self.facts.iter().map(|_| AtomicBool::new(false)));
         // each one has to read all headers on its way
         let readers = (bytes >> 23).clamp(1, job.pool.size().min(8) as u64) as usize;
         job.pool.each(readers, Priority::Normal, |_| {
@@ -173,7 +178,7 @@ impl Kind for ZipArchive {
             if f.link {
                 outcome.link(i, Error::new(Errc::Unsupported, "Links are not extracted.", ""))?;
             } else {
-                if f.plain { &mut easy } else { &mut others }.push(i);
+                if f.plain { &mut easy } else { &mut others }.add(i);
             }
         }
         let entry_of = |i: u32| {

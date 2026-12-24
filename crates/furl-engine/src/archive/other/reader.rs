@@ -16,6 +16,7 @@ use super::seven_zip::SevenZip;
 use super::volumes::Volumes;
 use super::zip::crc32;
 use crate::archive::index::path_is_plain;
+use crate::base::heap;
 use crate::base::pool::{attempt, lock, wait};
 use crate::base::{Fault, Res};
 use crate::codec::deflate::{BitSource, Inflater, Portions};
@@ -267,8 +268,9 @@ impl Fetched {
                 if s.given_up {
                     return Err(Fault::Cancelled);
                 }
+                let data = heap::copy_of(data);
                 s.held += data.len();
-                s.data.push_back(data.to_vec());
+                s.data.push_back(data);
                 self.0.ready.notify_one();
                 Ok(())
             }
@@ -428,7 +430,8 @@ impl Reader {
     pub fn open(path: &Path, password: &str, stop: &StopToken, manner: Manner) -> Res<Self> {
         let lib = Library::get()?;
         let file = Arc::new(Volumes::open(path)?);
-        let input = || Input { file: file.clone(), at: Arc::default(), buffer: vec![0; 256 << 10], stop: stop.clone() };
+        let input =
+            || Input { file: file.clone(), at: Arc::default(), buffer: heap::filled(0, 256 << 10), stop: stop.clone() };
         let mut head = [0; 6];
         let known = file.read_at(0, &mut head)?;
         let begins = |with: &[u8]| head[..known].starts_with(with);

@@ -13,6 +13,7 @@ use super::index::Item;
 use super::io::{self, File, FrontToBack, Mapping};
 use super::progress::{Status, reporting};
 use crate::base::hash::HASH_LEAF;
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, attempt, lock};
 use crate::base::{Fault, Handed, Res, topology, trace};
 use crate::*;
@@ -66,9 +67,9 @@ pub struct Listing {
 impl Listing {
     /// Lists the items and counts them. Paths must be plain and unique.
     pub fn new(path: PathBuf, items: Vec<Item>, mut info: ArchiveInfo) -> Self {
-        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        let mut order: Vec<u32> = heap::gather(0..items.len() as u32);
         order.sort_unstable_by(|&a, &b| items[a as usize].path.cmp(&items[b as usize].path));
-        let mut entries = Vec::with_capacity(items.len());
+        let mut entries = heap::list(items.len());
         for &i in &order {
             let f = &items[i as usize];
             entries.push(Entry {
@@ -153,9 +154,9 @@ impl<K: Kind> Contents<K> {
     fn choose(&self, which: &[u32]) -> Res<Vec<u32>> {
         let entries = &self.list.entries;
         if which.is_empty() {
-            return Ok((0..entries.len() as u32).collect());
+            return Ok(heap::gather(0..entries.len() as u32));
         }
-        let mut on = vec![false; entries.len()];
+        let mut on = heap::filled(false, entries.len());
         for &e in which {
             *on.get_mut(e as usize).ok_or(Errc::InvalidArgument)? = true;
             if entries[e as usize].is_folder() {
@@ -170,7 +171,7 @@ impl<K: Kind> Contents<K> {
                 }
             }
         }
-        Ok((0..entries.len() as u32).filter(|&e| on[e as usize]).collect())
+        Ok(heap::gather((0..entries.len() as u32).filter(|&e| on[e as usize])))
     }
 
     fn extract_files(
@@ -187,7 +188,7 @@ impl<K: Kind> Contents<K> {
             options,
             status,
         };
-        target.outs.resize_with(list.items.len(), Out::default);
+        target.outs = heap::gather(list.items.iter().map(|_| Out::default()));
         let mut prefix = options.strip_prefix.clone();
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
@@ -202,13 +203,13 @@ impl<K: Kind> Contents<K> {
             let p = local_path(destination, name);
             if item.folder {
                 folders.insert(p.clone());
-                folder_items.push((p, i));
+                folder_items.add((p, i));
             } else {
                 if let Some(folder) = p.parent() {
                     folders.insert(folder.to_path_buf());
                 }
                 target.outs[i as usize].path = p;
-                files.push(i);
+                files.add(i);
                 stats.bytes_in += item.size;
             }
         }
@@ -261,12 +262,12 @@ impl<K: Kind> Contents<K> {
                     Conflict::Replace => {}
                 }
             }
-            todo.push(i);
+            todo.add(i);
         }
         let target = target;
         let pool = Pool::new(thread_count(options.threads))?;
         // empty files have no content that would bring them into being
-        let empty: Vec<u32> = todo.iter().copied().filter(|&i| !self.kind.has_content(list, i)).collect();
+        let empty: Vec<u32> = heap::gather(todo.iter().copied().filter(|&i| !self.kind.has_content(list, i)));
         let job = Job { pool: &pool, stop, bytes_done: &status.bytes_done };
         pool.each(empty.len(), Priority::Normal, |k| {
             job.check()?;
@@ -306,7 +307,7 @@ impl<K: Kind> Contents<K> {
         status.bytes_total.store(info.bytes_unpacked, Ordering::Relaxed);
         status.files_total.store(info.files, Ordering::Relaxed);
         let pool = Pool::new(thread_count(0))?;
-        let items = (0..list.items.len() as u32).collect();
+        let items = heap::gather(0..list.items.len() as u32);
         let job = Job { pool: &pool, stop, bytes_done: &status.bytes_done };
         self.kind.decode(list, Request { items, target: &Nowhere, job, status, limit: None })?;
         Ok(Stats {
@@ -336,7 +337,8 @@ impl<K: Kind> Contents<K> {
         let list = &self.list;
         let e = list.entries.get(entry as usize).filter(|e| !e.is_folder()).ok_or(Errc::InvalidArgument)?;
         let n = e.size.min(limit);
-        let memory = Memory(Handed::new(vec![0; n as usize]), n);
+        let size = usize::try_from(n).map_err(|_| Fault::NoMemory)?;
+        let memory = Memory(Handed::new(heap::filled(0, size)), n);
         let status = Status::new(Phase::Extracting);
         let (pool, stop) = (Pool::new(thread_count(0))?, StopToken::new());
         let job = Job { pool: &pool, stop: &stop, bytes_done: &status.bytes_done };
@@ -402,6 +404,7 @@ impl Names {
     /// False if somebody has it already.
     fn take(&mut self, p: &Path) -> bool {
         let mut new = false;
+        self.0.make_room();
         self.0.entry(Self::key(p)).or_insert_with(|| {
             new = true;
             2
@@ -468,7 +471,12 @@ impl FileTarget<'_> {
         if self.certain {
             match Mapping::in_parts(&file, item.size) {
                 Ok(m) => mapping = m,
-                Err(e) => self.fail(i, e)?,
+                Err(e) => {
+                    if let Err(e) = self.fail(i, e) {
+                        file.discard();
+                        return Err(e);
+                    }
+                }
             }
             if mapping.is_none() && item.size > HASH_LEAF as u64 {
                 in_order = Some(FrontToBack::new(0));

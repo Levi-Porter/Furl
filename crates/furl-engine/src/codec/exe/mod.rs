@@ -34,6 +34,7 @@ mod tables;
 use code::{ChunkSize, CodeReader, CodeWriter, STREAMS};
 pub use detect::{CodeRange, clip, code_ranges, find_code};
 
+use crate::base::heap::Roomy;
 use crate::base::{Buffer, SLACK};
 
 pub const MAX_BLOCK: usize = 1 << 26; // 64 MB
@@ -75,20 +76,6 @@ pub struct Region {
     pub kind: Kind,
 }
 
-/// Memory with nothing but zeros in it, for things that are fine with that. It costs nothing until it is used, and much
-/// of what is made here seldom is.
-///
-/// # Safety
-/// All zeros must be a value of T.
-unsafe fn zeroed<T>() -> Box<T> {
-    let layout = std::alloc::Layout::new::<T>();
-    let p = std::alloc::alloc_zeroed(layout);
-    if p.is_null() {
-        std::alloc::handle_alloc_error(layout);
-    }
-    Box::from_raw(p.cast())
-}
-
 // Layout of the side stream, frozen like the models: varints throughout, then the coded streams.
 //   number of regions; for each: gap since the end of the last one, size, kind | new image << 4, address
 //   for each chunk of all regions with code: main size, text size
@@ -97,10 +84,10 @@ const NEW_IMAGE: u32 = 1 << 4;
 
 fn put_varint(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
-        out.push(v as u8 | 0x80);
+        out.add(v as u8 | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
+    out.add(v as u8);
 }
 struct VarintReader<'a> {
     data: &'a [u8],
@@ -196,8 +183,8 @@ impl Encoder {
             put_varint(side, starts[i + 1].offset_from(starts[i]) as u32);
         }
         let all = core::slice::from_raw_parts(starts[0], end.offset_from(starts[0]) as usize);
-        side.reserve(all.len() + SLACK);
-        side.extend_from_slice(all);
+        side.make_room(all.len() + SLACK);
+        side.add_all(all);
     }
 }
 
@@ -243,7 +230,7 @@ impl Decoder {
             total += gap as usize + length as usize;
             check(total <= size)?;
             let (kind, new_image) = (Kind::of(kind & 15)?, kind & NEW_IMAGE != 0);
-            self.pieces.push(Piece { gap, size: length, kind, new_image, address });
+            self.pieces.add(Piece { gap, size: length, kind, new_image, address });
         }
         self.chunks.clear();
         for p in self.pieces.iter().filter(|p| p.kind.is_code()) {
@@ -251,7 +238,7 @@ impl Decoder {
             while left != 0 {
                 let (main, text) = (header.get()?, header.get()?);
                 check(text != 0 && text <= left && text as usize <= fields::CHUNK_BYTES && main <= text)?;
-                self.chunks.push(ChunkSize { main: main as u16, text: text as u16 });
+                self.chunks.add(ChunkSize { main: main as u16, text: text as u16 });
                 left -= text;
             }
         }

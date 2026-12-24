@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -467,6 +467,51 @@ fn moving_targets() {
         }
         done.store(true, Relaxed);
     });
+}
+
+/// Somebody waits for a chance to write to a big file. It must not come before the last byte has been read and its checksum
+/// made: then the archive would not be what it says.
+#[test]
+fn a_file_that_somebody_wants_to_change() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("waiting"), Content::new("waiting"));
+    let (file, archive) = (s.join("big.txt"), s.join("a.furl"));
+    let data = c.make(Kind::Text, 20_000_000);
+    for way in [Fast, Balanced, Maximum] {
+        save(&file, &data);
+        let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let was_refused = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let mut refused = false;
+                while !done.load(Relaxed) {
+                    if !begun.load(Relaxed) {
+                        std::thread::yield_now(); // a file that others have open is copied first, and nobody has to wait
+                        continue;
+                    }
+                    let open = fs::File::options().write(true).share_mode(7).open(&file);
+                    match open {
+                        Ok(f) => {
+                            for at in (1_000_000..data.len() as u64).step_by(1_000_000) {
+                                f.seek_write(b"SOMETHING ELSE", at).unwrap();
+                            }
+                            break;
+                        }
+                        Err(_) => refused = true,
+                    }
+                    std::thread::yield_now();
+                }
+                refused
+            });
+            let options = CreateOptions { threads: 4, ..way.options() };
+            let progress = |p: &Progress| begun.store(!p.current.is_empty(), Relaxed);
+            let made = create(&archive, &[input(&file, "")], &options, Some(&progress), &StopToken::new());
+            done.store(true, Relaxed);
+            good(made, &format!("{way:?}: create"));
+            waiting.join().unwrap()
+        });
+        assert!(was_refused || way != Maximum, "{way:?}: nobody was refused, so this says nothing");
+        good(good(open_with(&archive, ""), "open").check(), &format!("{way:?}: test"));
+    }
 }
 
 /// Without its header and index, which hold random numbers and the time of creation.

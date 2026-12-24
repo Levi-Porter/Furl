@@ -404,12 +404,26 @@ fn changing_archives_of_others() {
     all.extend(files([("needed", "new"), ("hard", "old")]));
     expect(&s, &archive, Expected { refused: 1, ..just(&all) }, "a TAR archive of others");
     let before = load(&archive);
-    assert!(before.starts_with(&[for_all, kept].concat()), "a TAR archive of others is not the same");
+    assert!(before.starts_with(&[&for_all[..], &kept].concat()), "a TAR archive of others is not the same");
     let mut gone = UpdateRequest { remove: vec!["needed".into()], ..Default::default() };
     fails(change(&archive, &gone, &CreateOptions::default()), Errc::Unsupported, "a file with another name");
     assert!(load(&archive) == before, "a file with another name: the archive was changed");
     gone.remove.push("hard".into());
     good(change(&archive, &gone, &CreateOptions::default()), "a file with all its names");
+
+    // two headers that count for all entries must not get in front of the same one
+    let gone = UpdateRequest { remove: vec!["x".into()], ..Default::default() };
+    let for_one = tar_part(&[special(b'x', "x", pax(&[("comment", "for one")]))]);
+    let end = tar(&[entry("stays", "5")]);
+    let two = [&for_all[..], &x, &for_one, &for_all, &end].concat();
+    save(&archive, &two);
+    fails(change(&archive, &gone, &CreateOptions::default()), Errc::Unsupported, "two headers for all");
+    assert!(load(&archive) == two, "two headers for all: the archive was changed");
+    // what is said about one goes with it
+    let x = tar_part(&[special(b'L', "././@LongLink", "x\0"), entry("another name", "4")]);
+    save(&archive, [&for_all[..], &x, &for_one, &end].concat());
+    good(change(&archive, &gone, &CreateOptions::default()), "headers for one");
+    assert!(load(&archive) == [&for_all[..], &for_one, &end].concat(), "headers for one: something else has gone");
 }
 
 #[test]
@@ -523,8 +537,13 @@ fn zip_files_with_peculiarities() {
     // UTF-8 although nothing says so
     let euro = old("€.txt".as_bytes(), "3");
     let z = Member { extra, ..old(b"z.txt", "4") };
-    save(&p, zip(&[old(old_name, "1"), old(b"plain.txt", "2"), euro, z]));
-    let want = files([(&in_code_page(old_name)[..], "1"), ("plain.txt", "2"), ("€.txt", "3"), ("ż.txt", "4")]);
+    // the better name is empty
+    let nothing = [&number(0x7075, 2)[..], &number(5, 2), &[1]].concat();
+    let nothing = [nothing, archive::other::crc32(0, "ü.txt".as_bytes()).to_le_bytes().to_vec()].concat();
+    let u = Member { extra: nothing, ..old("ü.txt".as_bytes(), "5") };
+    save(&p, zip(&[old(old_name, "1"), old(b"plain.txt", "2"), euro, z, u]));
+    let mut want = files([(&in_code_page(old_name)[..], "1"), ("plain.txt", "2"), ("€.txt", "3"), ("ż.txt", "4")]);
+    want.insert("ü.txt".into(), "5".into());
     expect(&s, &p, just(&want), "names of all ages");
     // folders and links of other systems
     let of_unix = |name, data, mode: u32| Member { outside: mode << 16, made_by: 3, ..member(name, data) };
@@ -554,6 +573,18 @@ fn zip_files_with_peculiarities() {
     assert!(complaint, "a size that has become zero: not a word");
     same_files(&have, &files([("a.txt", "1")]), "a size that has become zero");
     drop(x);
+    // one that lies nowhere: whoever unpacks it passes over it without a word
+    for place in [1 << 63, 1 << 40] {
+        let what = format!("an entry that lies at {place}");
+        let nowhere = Member { at: Some(place), ..member("nowhere.txt", "?") };
+        save(&p, Zip { large: true, ..Default::default() }.make(&[a.clone(), nowhere, b.clone()]));
+        let x = good(open_with(&p, ""), &what);
+        assert!(x.check().is_err(), "{what}: test");
+        let to = s.fresh();
+        if let Ok(r) = x.extract_all(&to) {
+            assert_eq!(r.skipped.len() + files_in(&to).len(), 3, "{what}: {:?}", r.skipped);
+        }
+    }
     // two entries that share their data, as in archives that are made to blow up
     save(&p, zip(&[member("a.txt", &large), Member { at: Some(0), ..member("b.txt", &large) }]));
     if let Ok(x) = open_with(&p, "") {
@@ -588,6 +619,25 @@ fn zip_files_without_directory() {
         let to = s.fresh();
         fails(a.extract_all(&to), Errc::Corrupt, &format!("{what}: extract"));
         same_files(&files_in(&to), &want, &what);
+    }
+}
+
+/// Of many files with the very same name the last one counts. Finding it must not take longer the more there are of them.
+#[test]
+fn a_hundred_thousand_versions_of_a_file() {
+    const MANY: usize = 100_000;
+    let s = Scratch::new("versions");
+    let data = |i: usize| i.to_string();
+    let in_tar = tar(&(0..MANY).map(|i| entry("a.txt", data(i))).collect::<Vec<_>>());
+    save(s.join("a.zip"), zip(&(0..MANY).map(|i| member("a.txt", data(i))).collect::<Vec<_>>()));
+    save(s.join("a.tar.gz"), gzip(&in_tar));
+    for name in ["a.zip", "a.tar.gz"] {
+        let begin = std::time::Instant::now();
+        let a = good(open_with(s.join(name), ""), name);
+        let took = begin.elapsed().as_secs_f64();
+        assert!(took < 4.0, "{name}: takes {took:.1} seconds to open");
+        assert_eq!(a.entries().len(), 1, "{name}");
+        assert_eq!(good(a.whole(0), name), data(MANY - 1).as_bytes(), "{name}: not the last one");
     }
 }
 

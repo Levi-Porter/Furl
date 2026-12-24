@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::group::FilePart;
 use super::index::Lane;
+use crate::base::heap::{self, Roomy};
 use crate::base::per_thread::PerThread;
 use crate::base::{Buffer, SLACK, load};
 use crate::codec::text::{wide, words};
@@ -227,7 +228,7 @@ impl Survey {
         let (mut open, mut open_size) = (0, 0);
         fn close(cells: &mut Vec<Cell>, open: u64, size: &mut u64) {
             if *size != 0 {
-                cells.push(Cell::new(open, *size));
+                cells.add(Cell::new(open, *size));
             }
             *size = 0;
         }
@@ -256,7 +257,7 @@ impl Survey {
                     if size - n < CELL / 4 {
                         n = size;
                     }
-                    cells.push(Cell::new(offset, n));
+                    cells.add(Cell::new(offset, n));
                     offset += n;
                     size -= n;
                 }
@@ -264,7 +265,7 @@ impl Survey {
         }
         close(&mut cells, open, &mut open_size);
         let begins = |i: usize| cells.partition_point(|c| c.offset < i as u64 * STRETCH) as u32;
-        let first = (0..=raw_size.div_ceil(Self::STRETCH)).map(begins).collect();
+        let first = heap::gather((0..=raw_size.div_ceil(Self::STRETCH)).map(begins));
         let every = if !quick || raw_size <= 8 << 20 {
             1
         } else if raw_size <= 64 << 20 {
@@ -326,7 +327,7 @@ impl Survey {
             let (offset, size, x) = (c.offset as usize, c.size as usize, c.seen());
             (0..size).step_by(Self::SAMPLE).map(move |at| (offset + at, Self::SAMPLE.min(size - at), x))
         };
-        self.cells.iter().filter(|c| c.look().is_text()).flat_map(of_cell).step_by(every).collect()
+        heap::gather(self.cells.iter().filter(|c| c.look().is_text()).flat_map(of_cell).step_by(every))
     }
 }
 

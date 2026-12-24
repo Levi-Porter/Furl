@@ -1,13 +1,14 @@
 //! Walks x86 / x64 code: splits it into heads and operand fields, and puts it back together.
 use std::sync::OnceLock;
 
+use super::Kind;
 use super::coder::*;
 use super::fields::*;
 use super::heads::{MAP_SIZE, TokenMap, shape};
 use super::scan::*;
 use super::start::START;
 use super::tables::*;
-use super::{Kind, zeroed};
+use crate::base::heap::{Roomy, zeroed};
 use crate::base::{Buffer, Plain, load, store};
 
 // One entropy coded stream per model, so that each can be decoded in its own loop: padding, one-byte displacements and
@@ -173,7 +174,7 @@ impl HeadCopy {
             return main;
         }
         self.bytes.clear();
-        self.bytes.resize(MAIN_BEFORE + size + SCAN_AHEAD + 40, 0);
+        self.bytes.stretch(MAIN_BEFORE + size + SCAN_AHEAD + 40, 0);
         let to = self.bytes.as_mut_ptr().add(MAIN_BEFORE);
         core::ptr::copy_nonoverlapping(main.sub(offset), to.sub(offset), offset + size);
         to
@@ -275,7 +276,7 @@ impl Flow {
             after[*after_count] = index as u16;
             *after_count += 1;
             if self.state == PADDED || address % 16 == 0 {
-                functions.push(address);
+                functions.add(address);
             }
         }
         self.state = if end == shape::PADS {
@@ -583,7 +584,7 @@ impl CodeWriter {
             };
             let map = &*self.map;
             let text_size = map.start[map.count];
-            self.chunks.push(ChunkSize { main: main_size as u16, text: text_size });
+            self.chunks.add(ChunkSize { main: main_size as u16, text: text_size });
 
             let heads = self.copy.get(main.add(out), out, main_size);
             let chunk = map.chunk(heads, text.cast_mut(), address);
@@ -610,7 +611,7 @@ impl CodeWriter {
         for (i, &f) in functions.iter().enumerate() {
             let page = (f.wrapping_sub(base) >> 8) as usize;
             if page >= self.pages.len() {
-                self.pages.resize(page + 1, i as u32);
+                self.pages.stretch(page + 1, i as u32);
             }
         }
         let (pages, origin) = (&self.pages[..], self.origin);
@@ -690,7 +691,7 @@ impl Addresses<SymbolSource> for Restore<'_> {
             store(place, raw.wrapping_sub(end));
         } else if target & FUNCTION_TARGET != 0 {
             store(place, target & !FUNCTION_TARGET);
-            self.fixups.push(Fixup { place, end });
+            self.fixups.add(Fixup { place, end });
         } else {
             store(place, target.wrapping_sub(PLAIN_BIAS).wrapping_add(self.origin).wrapping_sub(end));
         }

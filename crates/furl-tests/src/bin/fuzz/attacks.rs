@@ -1,24 +1,28 @@
 //! Attacks by hand, one for every trick that came to mind.
 use std::fs::{self, File};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{panic, ptr, thread};
 
 use furl_engine::archive::container::Header;
 use furl_engine::archive::group::PATIENCE;
 use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Repeat, WORDS};
+use furl_engine::archive::io::{self, Mapping};
 use furl_engine::base::bytes::ByteWriter;
-use furl_engine::base::hash::hash_bytes;
-use furl_engine::base::memory;
+use furl_engine::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
+use furl_engine::base::pool::{Pool, Priority, attempt as attempt_to};
+use furl_engine::base::{SLACK, memory};
 use furl_engine::codec::lz::Sequence;
 use furl_engine::codec::{bwt, lz};
 use furl_engine::*;
+use furl_tests::handmade::{Member, entry, gzip, member, seven_zip, tar, zip};
 use furl_tests::{Content, Kind, Quietly, Rng, change, hard_content, input, make, open_with};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateHardLinkW, CreateSymbolicLinkW, FILE_SHARE_READ, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-    LockFileEx, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    CreateHardLinkW, CreateSymbolicLinkW, FILE_SHARE_READ, GetDiskFreeSpaceExW, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
@@ -30,8 +34,8 @@ use crate::model::{
     Bytes, Matched, Model, Part, block_of, file_item, honestly, lock, piece, sort_block, write, write_sequences,
 };
 use crate::watch::{
-    begin_case, begin_story, check, clear, count, end_case, enough, failures, full, how_to_repeat, names_in, note,
-    numbers_of, options, peak, print_tally, save_file, story,
+    begin_case, begin_story, check, clear, count, end_case, enough, failures, full, how_to_repeat,
+    look_for_carelessness, names_in, note, numbers_of, options, peak, print_tally, save_file, story,
 };
 
 const REFUSED: Expected = Expected { refused: true, good: false, all_steps: false };
@@ -191,6 +195,25 @@ fn lane_nobody_reads() -> Attack {
     let b = &mut m.index.groups[0].blocks[0];
     (b.codec, b.lane) = (Codec::Lz, Lane::Table);
     m.payloads[0][0] = long_run(1000, false);
+    attack(m, REFUSED)
+}
+/// Blocks of nothing whose pieces somebody needs.
+fn blocks_without_content() -> Attack {
+    let mut m = one_file(0);
+    let content = pattern(100);
+    m.index.items.clear();
+    for (codec, lane, transform) in [
+        (Codec::Lz, Lane::Code, CODE),
+        (Codec::Lz, Lane::Text, WORDS),
+        (Codec::Quick, Lane::Stored, CODE),
+        (Codec::Sorted, Lane::Text, REPEATS),
+    ] {
+        let g = &mut m.index.groups[0];
+        g.blocks.push(block_of(codec, lane, vec![piece(g.raw_size, 100, 0, transform)]));
+        m.payloads[0].push(vec![0, 0]);
+        m.index.items.push(file_item(m.index.items.len().to_string(), g.raw_size, &content));
+        g.raw_size += 100;
+    }
     attack(m, REFUSED)
 }
 fn petabyte() -> Attack {
@@ -788,6 +811,57 @@ fn hard_to_pack(desk: &Desk, rng: &mut Rng) {
 
 // ---- when the system fails
 
+/// Everything in a good archive with a file that is larger than what is free on the disk.
+fn small_disk(desk: &Desk, _: &mut Rng) {
+    const PART: u64 = 1024;
+    const GROUP: u64 = 256 << 20;
+    // without a mapping it would fill the disk before it gives up
+    let probe = desk.out.join("probe");
+    let mapped = |f: &io::File| matches!(Mapping::in_parts(f, 1 << 20), Ok(Some(_)));
+    let mappable = io::File::create(&probe, true).is_ok_and(|f| mapped(&f));
+    _ = fs::remove_file(&probe);
+    let folder: Vec<u16> = desk.out.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    let known = unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, ptr::null_mut(), ptr::null_mut()) } != 0;
+    if !mappable || !known {
+        return println!("  this disk is not for it");
+    }
+    // groups of zeros: the first ones are stored, and everything else repeats what is in front of it
+    let size = (free / GROUP + 40) * GROUP;
+    let zeros = vec![0; HASH_LEAF];
+    let mut m = Model::default();
+    let repeats: Vec<Repeat> =
+        (0..(GROUP / PART).ilog2()).map(|k| Repeat { to: PART << k, from: 0, size: PART << k }).collect();
+    let block = block_of(Codec::Stored, Lane::Stored, vec![piece(0, PART as u32, PART as u32, 0)]);
+    for start in (0..size).step_by(GROUP as usize) {
+        let (blocks, repeats) = (vec![block.clone()], repeats.clone());
+        m.index.groups.push(Group { start, raw_size: GROUP, blocks, repeats, ..Default::default() });
+        m.payloads.push(vec![zeros[..PART as usize].to_vec()]);
+    }
+    let checksum = hash_combine(&vec![hash_leaf(&zeros, 0); size as usize / HASH_LEAF], size);
+    m.index.items.push(Item { path: "huge".into(), size, checksum, ..Default::default() });
+    save_file(&desk.archive, &write(&mut m, &mut honestly));
+    drop(m);
+    note("open");
+    let a = open_with(&desk.archive, "");
+    if !check(a.is_ok(), "a good archive does not open") {
+        return;
+    }
+    begin_case();
+    let stop = StopToken::new();
+    let later = stop.clone();
+    // if there is room after all, it must not be used up
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(10));
+        later.stop();
+    });
+    note("extract");
+    let r = a.unwrap().extract(&[], &desk.out, &ExtractOptions::default(), NO_PROGRESS, &stop);
+    end_case();
+    check(code(&r) == Some(Errc::DiskFull), format!("does not say that the disk is full: {}", full(&r)));
+    check(names_in(&desk.out).is_empty(), "leaves something behind");
+}
+
 /// Memory runs out in one place or another. The engine may give up, but it has to say so, and to end.
 fn no_memory(desk: &Desk, rng: &mut Rng) {
     let mut c = Content::new("memory");
@@ -815,22 +889,25 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
     let mut attempt = |what: &str, times: usize, f: &dyn Fn() -> Option<Errc>| {
         // first see how many there are, then let some of them fail
         memory::trim();
-        faults::REQUESTS.store(0, Relaxed);
-        f();
-        let all = faults::REQUESTS.load(Relaxed).max(1);
+        let kinds = [("large", &faults::LARGE), ("little", &faults::LITTLE)];
+        kinds.iter().for_each(|(_, requests)| requests.begin(None, false));
+        check(f().is_none(), format!("{what} fails with all the memory there is"));
+        let all = kinds.map(|(_, requests)| requests.count().max(1));
         let start = Instant::now();
         for _ in 0..times {
-            if enough(start, 0.12) {
+            if enough(start, 0.08) {
                 break;
             }
-            let which = rng.below(all as usize) as i64;
-            begin_story(&format!("{before}; {what}, request {which} of {all} for memory is refused"));
+            let k = usize::from(rng.one_in(3));
+            let (kind, requests) = kinds[k];
+            let (which, forever) = (rng.below(all[k] as usize) as i64, rng.one_in(2));
+            let more = if forever { ", and all that follow" } else { "" };
+            begin_story(&format!("{before}; {what}, {kind} request {which} of {} for memory is refused{more}", all[k]));
             memory::trim(); // or it takes what others have left
             begin_case();
-            faults::REQUESTS.store(0, Relaxed);
-            faults::REFUSED.store(which, Relaxed);
+            requests.begin(Some(which), forever);
             let result = panic::catch_unwind(panic::AssertUnwindSafe(f));
-            faults::REFUSED.store(-1, Relaxed);
+            requests.begin(None, false);
             end_case();
             let Ok(result) = result else {
                 check(false, "a panic gets out");
@@ -842,6 +919,8 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
             let how = if result.is_none() { "succeeds" } else { "gives up" };
             count(format!("no memory, {what}: {how}"));
         }
+        begin_story(&format!("{before}; {what} after that"));
+        check(f().is_none(), format!("{what} does not recover"));
     };
     let threads = options().threads;
     attempt("open", 400, &|| code(&open_with(&desk.archive, "")));
@@ -850,9 +929,22 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
     let o = ExtractOptions { threads, ..Default::default() };
     attempt("extract", 400, &|| code(&opened.extract(&[], &desk.out, &o, NO_PROGRESS, &StopToken::new())));
 
+    // several threads look at what each of them has found
+    let mut stream = c.make(Kind::Table, 12_000_000);
+    stream.extend_from_within(..);
+    let n = stream.len();
+    stream.resize(n + SLACK, 0);
+    let borders: Vec<usize> = (0..n).step_by(1 << 20).chain([n]).collect();
+    attempt("look for distant repeats", 100, &|| {
+        let look = |pool: Pool| unsafe {
+            lz::FarIndex::new(&stream[..n], &borders, lz::Effort::Normal, &pool, Priority::Normal)
+        };
+        attempt_to(|| look(Pool::new(threads)?)).err().map(|e| e.into_error(&desk.archive).code)
+    });
+    drop(stream);
+
     // packing, with something for every lane
     let folder = Inputs::new(desk);
-    let made = desk.more.join("made.furl");
     for (name, kind) in [
         ("book.txt", Kind::Text),
         ("log.txt", Kind::Code),
@@ -866,7 +958,8 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
         save_file(&folder.join(name), &c.make(kind, 1_200_000));
     }
     let inputs = [input(folder.as_path(), "in")];
-    let pack = |level: Level| {
+    let pack = |name: &str, level: Level| {
+        let made = desk.more.join(name);
         let o = CreateOptions { level, threads, ..Default::default() };
         let r = make(&made, &inputs, &o);
         if r.is_err() {
@@ -875,16 +968,23 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
         let a = open_with(&made, "");
         a.as_ref().map_or_else(|e| Some(e.code), |a| code(&a.check()))
     };
-    attempt("create, fast", 100, &|| pack(Level::Fast));
-    attempt("create", 100, &|| pack(Level::Balanced));
+    attempt("create, fast", 100, &|| pack("made.furl", Level::Fast));
+    attempt("create", 100, &|| pack("made.furl", Level::Balanced));
     choose_way(1);
-    attempt("create from large files", 100, &|| pack(Level::Balanced));
+    attempt("create from large files", 100, &|| pack("made.furl", Level::Balanced));
     choose_way(2);
-    attempt("create with much text", 100, &|| pack(Level::Balanced));
+    attempt("create with much text", 100, &|| pack("made.furl", Level::Balanced));
     choose_way(0);
-    let left = names_in(&desk.more).into_iter().filter(|n| n.ends_with(".tmp")).count();
-    check(left == 0, "a temporary file stays behind");
-    _ = fs::remove_file(&made);
+    attempt("create, thorough", 100, &|| pack("made.furl", Level::Maximum));
+    for name in ["made.zip", "made.7z", "made.tar.gz", "made.tar.xz", "made.tar.zst"] {
+        attempt(name, 100, &|| pack(name, Level::Fast));
+    }
+    for name in names_in(&desk.more) {
+        check(!name.ends_with(".tmp"), format!("{name} stays behind"));
+        if name.starts_with("made.") {
+            _ = fs::remove_file(desk.more.join(name));
+        }
+    }
     print_tally();
 }
 
@@ -1044,6 +1144,78 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
     print_tally();
 }
 
+/// Archives with very many files, of others and of our own. All lists that grow with their number are longer here than
+/// what anybody may ask for without being prepared for a refusal.
+fn many_files(desk: &Desk, _: &mut Rng) {
+    const THERE: usize = 100_000;
+    const PACKED: usize = 20_000;
+    let name = |i: usize| format!("{}/a file with the number {i}.txt", i % 100);
+    let use_it = |file: &std::path::Path, files: usize| {
+        begin_case();
+        note("open");
+        let a = open_with(file, "");
+        if !check(a.is_ok(), format!("does not open: {}", full(&a.as_ref().err()))) {
+            return;
+        }
+        let a = a.unwrap();
+        check(a.info().files as usize == files, "has another number of files");
+        note("test");
+        check(a.check().is_ok(), "is damaged");
+        note("extract some");
+        let some: Vec<u32> = (0..a.entries().len() as u32).step_by(997).collect();
+        let r = a.extract(&some, &desk.out, &ExtractOptions::default(), NO_PROGRESS, &StopToken::new());
+        check(r.is_ok(), format!("cannot be extracted: {}", full(&r)));
+        end_case();
+        clear(&desk.out);
+    };
+    let others = |make: fn(String, String) -> Member| (0..THERE).map(|i| make(name(i), i.to_string())).collect();
+    let members: Vec<Member> = others(member);
+    let in_tar = tar(&(0..THERE).map(|i| entry(name(i), i.to_string())).collect::<Vec<_>>());
+    let before = story();
+    for (ending, bytes) in
+        [("zip", zip(&members)), ("7z", seven_zip(&members)), ("tar.gz", gzip(&in_tar)), ("tar", in_tar)]
+    {
+        begin_story(&format!("{before}; {ending} of others"));
+        let file = desk.more.join(format!("many.{ending}"));
+        save_file(&file, &bytes);
+        drop(bytes);
+        use_it(&file, THERE);
+        note("update");
+        let u = UpdateRequest { add: vec![input(desk.more.join("added.txt"), "")], ..Default::default() };
+        let r = change(&file, &u, &CreateOptions { level: Level::Store, ..Default::default() });
+        if check(r.is_ok(), format!("cannot be changed: {}", full(&r))) {
+            use_it(&file, THERE + 1);
+        }
+        fs::remove_file(&file).unwrap();
+    }
+    let folder = Inputs::new(desk);
+    for i in 0..PACKED {
+        let path = folder.join(name(i).replace('/', "\\"));
+        if i < 100 {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        save_file(&path, name(i / 7).as_bytes());
+    }
+    for (ending, level) in [
+        ("furl", Level::Fast),
+        ("furl", Level::Balanced),
+        ("furl", Level::Maximum),
+        ("zip", Level::Fast),
+        ("7z", Level::Fast),
+        ("tar.gz", Level::Fast),
+        ("tar.zst", Level::Fast),
+    ] {
+        begin_story(&format!("{before}; {ending}, {level:?}"));
+        let file = desk.more.join(format!("many.{ending}"));
+        note("create");
+        let r = make(&file, &[input(folder.as_path(), "in")], &CreateOptions { level, ..Default::default() });
+        if check(r.is_ok(), format!("create fails: {}", full(&r))) {
+            use_it(&file, PACKED);
+            fs::remove_file(&file).unwrap();
+        }
+    }
+}
+
 // ---- changes
 
 /// Groups that share their payload would each get one of their own.
@@ -1124,7 +1296,7 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 36] = [
+const ATTACKS: [(&str, How, bool); 39] = [
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1161,6 +1333,9 @@ const ATTACKS: [(&str, How, bool); 36] = [
     ("empty blocks", A(empty_blocks), SLOW),
     ("small groups", H(small_groups), SLOW),
     ("a slow password", A(slow_password), false),
+    ("blocks without content", A(blocks_without_content), false),
+    ("a disk that is too small", H(small_disk), false),
+    ("very many files", H(many_files), SLOW),
 ];
 
 pub fn run() {
@@ -1188,6 +1363,7 @@ pub fn run() {
             }
         }
         clear(&desk.out);
+        look_for_carelessness();
         let how = if failures() == before { "ok" } else { "FAILED" };
         println!("  {name:<40} {how}, {:.1} s, at most {} MB", start.elapsed().as_secs_f64(), peak());
         if o.one.is_some() {

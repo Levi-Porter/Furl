@@ -1,5 +1,5 @@
 //! What is going on, what has gone wrong, and what a single case may take.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Display};
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use furl_engine::base::heap;
 use furl_engine::{Errc, Result};
 use furl_tests::Rng;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -218,6 +219,16 @@ pub fn end_case() {
     }
     let megabytes = PEAK.load(Relaxed) >> 20;
     check(megabytes <= options().memory, format!("took {megabytes} MB of memory"));
+    look_for_carelessness();
+}
+/// If there was no memory for one of these, the program would end.
+pub fn look_for_carelessness() {
+    static KNOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    for place in std::mem::take(&mut *heap::testing::CARELESS.lock().unwrap()) {
+        if KNOWN.lock().unwrap().insert(place.clone()) {
+            fail(format!("asks for much memory and is not prepared for a refusal: {place}"));
+        }
+    }
 }
 /// Megabytes that the last case took.
 pub fn peak() -> usize {

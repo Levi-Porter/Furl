@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use super::classify::{Cell, Survey};
 use super::group::{RawBytes, Repeats};
 use super::index::Repeat;
+use crate::base::heap::{self, Roomy};
 use crate::base::per_thread::PerThread;
 use crate::base::pool::{Pool, Priority};
 use crate::base::{Res, load, log2_floor, trace, unlikely};
@@ -139,7 +140,7 @@ impl RepeatFinder {
     pub const STRETCH: usize = 1 << 20;
 
     pub fn new(raw_size: usize) -> Self {
-        let stretches = (0..raw_size.div_ceil(Self::STRETCH)).map(|_| OnceLock::new()).collect();
+        let stretches = heap::gather((0..raw_size.div_ceil(Self::STRETCH)).map(|_| OnceLock::new()));
         Self { size: raw_size, stretches }
     }
     pub fn stretch_count(&self) -> usize {
@@ -175,7 +176,7 @@ impl RepeatFinder {
                             }
                             let hash = hash_window(p) as u32;
                             if !sparse || hash % 4 == 0 {
-                                found.push(Sample { hash, at: (w.at + k as u64) as u32 });
+                                found.add(Sample { hash, at: (w.at + k as u64) as u32 });
                             }
                         }
                     }
@@ -191,7 +192,7 @@ impl RepeatFinder {
                 bounds[p + 1] += bounds[p];
             }
             let mut next = bounds;
-            let mut samples = vec![Sample { hash: 0, at: 0 }; found.len()];
+            let mut samples = heap::filled(Sample { hash: 0, at: 0 }, found.len());
             for x in &*found {
                 let to = &mut next[part(x)];
                 samples[*to as usize] = *x;
@@ -219,7 +220,7 @@ impl RepeatFinder {
         if raw.len() < 2 * SHORTEST as usize {
             return Ok(result);
         }
-        let stretches: Vec<&Stretch> = self.stretches.iter().filter_map(OnceLock::get).collect();
+        let stretches: Vec<&Stretch> = heap::gather(self.stretches.iter().filter_map(OnceLock::get));
 
         /// For a sample the first place with the same hash.
         #[derive(Clone, Copy)]
@@ -239,7 +240,7 @@ impl RepeatFinder {
             thread_local!(static TABLE: PerThread<Vec<Sample>> = const { PerThread::new() });
             PerThread::with(&TABLE, |table| {
                 table.clear();
-                table.resize(1 << bits, FREE);
+                table.stretch(1 << bits, FREE);
                 let mask = (1usize << bits) - 1;
                 for x in stretches.iter().flat_map(|s| s.part(p)) {
                     let mut at = (x.hash.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize;
@@ -249,7 +250,7 @@ impl RepeatFinder {
                     if table[at].at == !0 {
                         table[at] = *x;
                     } else {
-                        pairs.push(Pair { at: x.at, first: table[at].at });
+                        pairs.add(Pair { at: x.at, first: table[at].at });
                     }
                 }
             });
@@ -257,8 +258,7 @@ impl RepeatFinder {
         })?;
 
         // grow every hit as far as it goes, one stretch at a time; a copy may run on beyond its stretch
-        let mut found: Vec<Repeats> = Vec::new();
-        found.resize_with(self.stretches.len(), Repeats::default);
+        let mut found: Vec<Repeats> = heap::gather(self.stretches.iter().map(|_| Repeats::default()));
         let size = raw.len() as u64;
         pool.each_of(&mut found, Priority::Urgent, |k, found| {
             let data = raw.ptr();
@@ -268,7 +268,7 @@ impl RepeatFinder {
             let mut all: Vec<Pair> = Vec::new();
             for p in &pairs {
                 let from = |at: u64| p.partition_point(|x| u64::from(x.at) < at);
-                all.extend_from_slice(&p[from(begin)..from(end)]);
+                all.add_all(&p[from(begin)..from(end)]);
             }
             all.sort_unstable_by_key(|x| x.at);
             let (mut done, mut hopeless) = (begin, 0);
@@ -296,11 +296,11 @@ impl RepeatFinder {
                     let before = found.left.last().map_or(begin, |x| x.to + x.size);
                     if to + n > before {
                         let to2 = to.max(before);
-                        found.left.push(Repeat { to: to2, from, size: to + n - to2 });
+                        found.left.add(Repeat { to: to2, from, size: to + n - to2 });
                     }
                     continue;
                 }
-                found.taken.push(Repeat { to, from, size: n });
+                found.taken.add(Repeat { to, from, size: n });
                 done = to + n;
             }
             Ok(())
@@ -328,10 +328,10 @@ impl RepeatFinder {
                     continue;
                 }
             }
-            out.push(c);
+            out.add(c);
         }
         for f in &found {
-            result.left.extend_from_slice(&f.left);
+            result.left.add_all(&f.left);
         }
         Ok(result)
     }

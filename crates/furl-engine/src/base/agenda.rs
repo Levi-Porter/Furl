@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::pool::{Pool, Priority, attempt, lock, wait};
 use super::topology::{StayNear, cache_groups, cache_here};
-use super::{Fault, Res, Sent};
+use super::{Fault, Res, Sent, heap};
 
 /// Something that keeps a good part of a cache busy, and that several threads near it can do together.
 pub trait Team<'a>: Send + Sync {
@@ -115,11 +115,11 @@ impl<'a> Agenda<'a> {
     /// them at a time would only make each other wait for the memory. Short tasks come next, they are the end of
     /// something and set memory free, and then the long ones. When nothing else is left, threads join the teams.
     pub fn add_team(&self, team: Arc<dyn Team<'a> + 'a>) {
-        lock(&self.state).teams.push_back(team);
+        heap::enqueue(&mut lock(&self.state).teams, team);
         self.wake.notify_all();
     }
     pub fn add(&self, short: impl FnOnce(&Agenda<'a>) -> Res + Send + 'a) {
-        lock(&self.state).short.push_back(Box::new(short));
+        heap::enqueue(&mut lock(&self.state).short, Box::new(short));
         self.wake.notify_one();
     }
 
@@ -127,11 +127,14 @@ impl<'a> Agenda<'a> {
     fn perform<'s>(&'s self, mut s: Guard<'s, 'a>, f: impl FnOnce() -> Res) -> (Guard<'s, 'a>, bool) {
         s.busy += 1;
         drop(s);
-        let r = attempt(f);
+        let r = attempt(|| {
+            heap::check();
+            f()
+        });
         let good = r.is_ok();
         let mut s = lock(&self.state);
         if let Err(e) = r {
-            s.error.get_or_insert(e);
+            Fault::keep(&mut s.error, e);
         }
         s.busy -= 1;
         if s.busy == 0 || !good {

@@ -5,6 +5,8 @@
 use core::cell::{Cell, RefCell};
 use std::thread::LocalKey;
 
+use super::heap;
+
 /// To be used like this:
 ///
 /// ```ignore
@@ -39,7 +41,7 @@ impl<T: Default> PerThread<T> {
                 let it: *const dyn Emptied = slot;
                 ALL.with_borrow_mut(|all| all.push(it));
             }
-            let mut value = slot.value.take().unwrap_or_default();
+            let mut value = slot.value.take().unwrap_or_else(heap::boxed);
             let r = f(&mut value);
             slot.value.set(Some(value));
             r

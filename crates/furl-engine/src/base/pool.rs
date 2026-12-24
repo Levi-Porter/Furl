@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddre
 
 use super::disk::{DiskFailed, with_disk};
 use super::memory::{self, NoMemory};
-use super::{Apart, Fault, Res, Sent, per_thread};
+use super::{Apart, Fault, Res, Sent, heap, per_thread};
 use crate::{Errc, Error, StopToken};
 
 /// Higher runs first. Long tasks get high priorities so that they do not end up alone at the end of a job.
@@ -41,6 +41,8 @@ fn fault_of(why: Box<dyn Any + Send>) -> Fault {
 /// Calls f() and turns all that can go wrong in it into a `Fault`: no memory, a disk that fails while a file is
 /// read or written as memory, and mistakes in this program.
 pub fn attempt<R>(f: impl FnOnce() -> Res<R>) -> Res<R> {
+    #[cfg(feature = "testing")]
+    let _inside = heap::testing::inside();
     let before = STOP.get();
     let r = catch_unwind(AssertUnwindSafe(|| with_disk(f)));
     STOP.set(before);
@@ -65,12 +67,13 @@ pub fn cancelled() -> bool {
     let stop = STOP.get();
     !stop.is_null() && unsafe { (*stop).load(Ordering::Relaxed) }
 }
-/// Leaves the task if that is so.
+/// Leaves the task if that is so, or if memory has run out.
 #[inline(always)]
 pub fn cancel_point() {
     if cancelled() {
         resume_unwind(Box::new(Stopped));
     }
+    heap::check();
 }
 
 /// A mutex cannot be left in a bad state here: what is done under a lock does not fail.
@@ -115,7 +118,7 @@ impl First {
     }
     pub fn note(&self, r: Res) {
         if let Err(e) = r {
-            lock(&self.0).get_or_insert(e);
+            Fault::keep(&mut lock(&self.0), e);
         }
     }
     pub fn is_some(&self) -> bool {
@@ -143,7 +146,10 @@ impl Loop {
     fn begin_one(&self) -> bool {
         let i = self.next.fetch_add(1, Ordering::Relaxed);
         if i < self.n {
-            self.error.note(attempt(|| unsafe { (*self.body.get())(i) }));
+            self.error.note(attempt(|| {
+                heap::check();
+                unsafe { (*self.body.get())(i) }
+            }));
         }
         i < self.n
     }
@@ -220,6 +226,7 @@ pub struct Pool {
 }
 impl Pool {
     pub fn new(threads: u32) -> Res<Self> {
+        heap::lay_in()?;
         let mut pool = Self { inner: Arc::default(), workers: Vec::new() };
         for _ in 0..threads.max(1) {
             let inner = pool.inner.clone();
@@ -352,6 +359,9 @@ mod tests {
         assert!(matches!(r, Err(Fault::Damaged)));
         let r = pool.each(50, Priority::Normal, |i| if i == 20 { memory::no_memory() } else { Ok(()) });
         assert!(matches!(r, Err(Fault::NoMemory)));
+        // the reason for all the others
+        let r = pool.each(50, Priority::Normal, |i| if i == 49 { Err(Errc::Io.into()) } else { Err(Fault::Damaged) });
+        assert!(matches!(r, Err(Fault::Error(e)) if e.code == Errc::Io));
         assert!(pool.each(50, Priority::Normal, |_| Ok(())).is_ok());
     }
 }

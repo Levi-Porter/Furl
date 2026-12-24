@@ -9,6 +9,7 @@ use super::index::*;
 use crate::base::agenda::{Agenda, Team};
 use crate::base::bytes::ByteReader;
 use crate::base::hash::hash_leaf;
+use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Lease, Stock};
 use crate::base::per_thread::PerThread;
 use crate::base::pool::{Priority, attempt, lock};
@@ -60,7 +61,7 @@ pub fn decode_group(group: &Group, wanted: &[Stretch], ends: Ends, job: Job, cha
         if c.is_hole() || (!d.everything && !d.wanted.touches(c.to, c.size)) {
             continue;
         }
-        copies.push(*c);
+        copies.add(*c);
         if !d.everything {
             d.wanted.add(c.from, c.size);
         }
@@ -271,7 +272,7 @@ impl Decoder<'_> {
         let parts = r.number_up_to(1024.min(n as u64)) as usize;
         good(r.ok() && parts != 0)?;
         let border = |part: usize| n * part / parts;
-        let mut coded = Vec::with_capacity(parts);
+        let mut coded = heap::list(parts);
         for k in 0..parts {
             let symbols = border(k)..border(k + 1);
             let size = r.number_up_to(total as u64) as usize;
@@ -350,7 +351,7 @@ impl Decoder<'_> {
         let size = r.number_up_to(data.len() as u64) as usize;
         let body = r.bytes(if size != 0 { size } else { content } as u64);
         let sides: Vec<&[u8]> =
-            b.pieces.iter().map(|p| if p.transform & CODE != 0 { r.sized() } else { &[][..] }).collect();
+            heap::gather(b.pieces.iter().map(|p| if p.transform & CODE != 0 { r.sized() } else { &[][..] }));
         good(r.ok() && r.at_end())?;
         PerThread::with(&SPACE, |space| {
             let Space { quick: own, plain, room, filter, .. } = space;
@@ -408,7 +409,7 @@ impl Decoder<'_> {
     /// Copies whose sources hold results of other copies have to wait for those. `copies` are sorted by target.
     fn make_copies(&self, copies: &[Repeat]) -> Res {
         let mut rounds: Vec<Vec<usize>> = Vec::new();
-        let mut round = vec![0; copies.len()];
+        let mut round = heap::filled(0, copies.len());
         for (i, c) in copies.iter().enumerate() {
             let made = &copies[..i];
             let first = made.partition_point(|x| x.to + x.size <= c.from);
@@ -416,9 +417,9 @@ impl Decoder<'_> {
             let last = made[first..].iter().take_while(|x| x.to < c.from + c.size).count() + first;
             round[i] = (first..last).map(of).max().unwrap_or(0);
             if rounds.len() <= round[i] {
-                rounds.resize_with(round[i] + 1, Vec::new);
+                rounds.stretch(round[i] + 1, Vec::new());
             }
-            rounds[round[i]].push(i);
+            rounds[round[i]].add(i);
         }
         for list in rounds {
             // tasks of about the same number of bytes, small ones, because finishing a stretch of a file means more work
@@ -427,7 +428,7 @@ impl Decoder<'_> {
             for (k, &i) in list.iter().enumerate() {
                 bytes += copies[i].size;
                 if bytes >= TASK || k + 1 == list.len() {
-                    borders.push(k + 1);
+                    borders.add(k + 1);
                     bytes = 0;
                 }
             }
@@ -482,10 +483,8 @@ impl Decoder<'_> {
         // Large blocks have several parts, which are tasks of their own. Any others are read by the thread that decodes them,
         // so that few are in memory at a time.
         let is_large = |b: &Block| b.content() > 3 << 20;
-        let sorted: Vec<(usize, OnceLock<SortedBlock>)> = (0..blocks.len())
-            .filter(|&i| blocks[i].codec == Codec::Sorted && self.needs(&blocks[i]))
-            .map(|i| (i, OnceLock::new()))
-            .collect();
+        let sorted = (0..blocks.len()).filter(|&i| blocks[i].codec == Codec::Sorted && self.needs(&blocks[i]));
+        let sorted: Vec<(usize, OnceLock<SortedBlock>)> = heap::gather(sorted.map(|i| (i, OnceLock::new())));
         self.job.pool.each(sorted.len(), Priority::Urgent, |i| {
             let (index, slot) = &sorted[i];
             if is_large(&blocks[*index]) {
@@ -511,12 +510,14 @@ impl Decoder<'_> {
         }
         let mut tasks: Vec<(u64, Task)> = Vec::new();
         if blocks.iter().flat_map(|b| &b.pieces).any(|p| p.transform & WORDS != 0 && self.needed(p)) {
-            tasks.push((u64::MAX, Task::Words)); // others will wait for it
+            tasks.add((u64::MAX, Task::Words)); // others will wait for it
         }
         for (i, (index, slot)) in sorted.iter().enumerate() {
             match slot.get() {
-                None => tasks.push((u64::from(blocks[*index].size) * 2, Task::Sorted(i))),
-                Some(x) => tasks.extend(x.coded.iter().enumerate().map(|(k, c)| (c.size as u64 * 2, Task::Part(i, k)))),
+                None => tasks.add((u64::from(blocks[*index].size) * 2, Task::Sorted(i))),
+                Some(x) => {
+                    tasks.add_each(x.coded.iter().enumerate().map(|(k, c)| (c.size as u64 * 2, Task::Part(i, k))))
+                }
             }
         }
         let cost_of = |b: &Block| {
@@ -524,14 +525,14 @@ impl Decoder<'_> {
             (if b.codec == Codec::Stored { size / 32 } else { size }) + b.content() / 64
         };
         for k in 0..code.order.len() {
-            tasks.push((if chained { u64::MAX } else { cost_of(code.block(k)) }, Task::Code(k)));
+            tasks.add((if chained { u64::MAX } else { cost_of(code.block(k)) }, Task::Code(k)));
         }
-        tasks.extend((0..text.order.len()).map(|k| (u64::MAX, Task::Text(k)))); // only made in chains
+        tasks.add_each((0..text.order.len()).map(|k| (u64::MAX, Task::Text(k)))); // only made in chains
         let mut samples_blocks = 0;
         for (i, b) in blocks.iter().enumerate() {
             if matches!(b.codec, Codec::Stored | Codec::Samples | Codec::Quick) && self.needs(b) {
                 samples_blocks += usize::from(b.codec == Codec::Samples);
-                tasks.push((cost_of(b), Task::Other(i)));
+                tasks.add((cost_of(b), Task::Other(i)));
             }
         }
         tasks.sort_by_key(|t| core::cmp::Reverse(t.0));
@@ -713,17 +714,17 @@ impl<'a> LzLane<'a> {
         for (index, block) in d.group.blocks.iter().enumerate() {
             if block.codec == Codec::Lz && block.lane == which {
                 let size = block.content() as usize;
-                blocks.push(LzBlock { index, block, at: total, size, take: d.needs(block), done: OnceLock::new() });
+                blocks.add(LzBlock { index, block, at: total, size, take: d.needs(block), done: OnceLock::new() });
                 total += size;
             }
         }
         let any = blocks.iter().any(|x| x.take);
-        let stream = Handed::new(Buffer::with_size(if any { total } else { 0 }));
+        let stream = Handed::new(Buffer::with_size(if any { total + SLACK } else { 0 }));
         let mut lane = Self { d, blocks, order: Vec::new(), stream, handing_on: Mutex::default() };
         if any && !d.everything {
             lane.follow_references()?;
         }
-        lane.order = (0..lane.blocks.len()).filter(|&i| lane.blocks[i].take).collect();
+        lane.order = heap::gather((0..lane.blocks.len()).filter(|&i| lane.blocks[i].take));
         Ok(lane)
     }
     fn block(&self, k: usize) -> &Block {
@@ -777,7 +778,7 @@ impl<'a> LzLane<'a> {
         for _ in x.block.pieces.iter().filter(|p| p.transform & CODE != 0) {
             let side = r.sized();
             let end = payload.len() - r.left();
-            sides.push(end - side.len()..end);
+            sides.add(end - side.len()..end);
         }
         good(r.ok() && r.at_end())?;
         let to = self.place(x);
@@ -788,7 +789,7 @@ impl<'a> LzLane<'a> {
                 // coming and going, for which all other threads have to wait.
                 let list = &mut space.copies;
                 list.clear();
-                list.reserve(x.size / 8);
+                list.make_room(x.size / 8);
                 let (from, before) = (body.as_ptr(), x.at as u64);
                 good(unsafe { lz::decode(from, size, to, x.size, before, list, &mut open, &mut space.lz) })?;
                 if open {
@@ -804,8 +805,8 @@ impl<'a> LzLane<'a> {
     /// When only some blocks are wanted, their references lead to the others they depend on. Decodes all of them.
     fn follow_references(&mut self) -> Res {
         // blocks that can be referred to: some have nothing in the lane
-        let filled: Vec<usize> = (0..self.blocks.len()).filter(|&i| self.blocks[i].size != 0).collect();
-        let mut fresh: Vec<usize> = (0..self.blocks.len()).filter(|&i| self.blocks[i].take).collect();
+        let filled: Vec<usize> = heap::gather((0..self.blocks.len()).filter(|&i| self.blocks[i].size != 0));
+        let mut fresh: Vec<usize> = heap::gather((0..self.blocks.len()).filter(|&i| self.blocks[i].take));
         while !fresh.is_empty() {
             self.d.job.pool.each(fresh.len(), Priority::Normal, |k| {
                 let x = &self.blocks[fresh[k]];
@@ -829,7 +830,7 @@ impl<'a> LzLane<'a> {
                         let last = filled.partition_point(|&k| self.blocks[k].at < to);
                         for &k in &filled[first..last] {
                             if !core::mem::replace(&mut self.blocks[k].take, true) {
-                                next.push(k);
+                                next.add(k);
                             }
                         }
                     }
@@ -892,7 +893,7 @@ impl<'a> LzLane<'a> {
 pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
     let (&method, rest) = packed.split_first()?;
     if method == 0 {
-        return Some(rest.to_vec());
+        return Some(heap::copy_of(rest));
     }
     let mut r = ByteReader::new(rest);
     let n = r.number_up_to(if method == 1 { bwt::MAX_BLOCK } else { lz::MAX_BLOCK } as u64) as usize;
@@ -920,7 +921,7 @@ pub fn unpack_small(packed: &[u8]) -> Option<Vec<u8>> {
             _ => false,
         }
     };
-    good.then(|| out.to_vec())
+    good.then(|| heap::copy_of(&out))
 }
 
 #[cfg(test)]

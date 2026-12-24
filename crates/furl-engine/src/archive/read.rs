@@ -10,6 +10,7 @@ use super::decode::{Ends, Stretch, decode_group};
 use super::index::{Group, Item, LANES, LiveMap};
 use super::io;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{attempt, lock};
 use crate::base::{Buffer, Fault, Handed, Res, Sent, trace};
 use crate::*;
@@ -34,7 +35,11 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Own>>
         ..Default::default()
     };
     let mut starts = HashSet::new();
-    let twice = items.iter().filter(|f| f.size != 0 && !starts.insert(f.start)).map(|f| f.size).sum::<u64>();
+    let mut is_new = |start: u64| {
+        starts.make_room();
+        starts.insert(start)
+    };
+    let twice = items.iter().filter(|f| f.size != 0 && !is_new(f.start)).map(|f| f.size).sum::<u64>();
     info.bytes_deduplicated = twice;
     let names: [&str; LANES] = ["Stored", "Text", "Tables", "Programs", "Pictures and sound"];
     let mut shares = names.map(|name| MethodShare { name: name.into(), bytes_in: 0, bytes_packed: 0 });
@@ -68,15 +73,18 @@ fn share_out(list: &mut Listing, groups: &[Group]) {
             let ratio = f64::from(b.size) / raw.max(1) as f64;
             for p in &b.pieces {
                 live.each(p.offset, p.size.into(), |at, n| {
-                    spans.push(Span { begin: g.start + at, end: g.start + at + n, ratio });
+                    spans.add(Span { begin: g.start + at, end: g.start + at + n, ratio });
                 });
             }
         }
     }
     spans.sort_unstable_by_key(|s| s.begin);
-    let mut before = vec![0.0];
+    let mut before = heap::list(spans.len() + 1);
+    let mut sum = 0.0;
+    before.push(sum);
     for s in &spans {
-        before.push(before.last().unwrap() + s.ratio * (s.end - s.begin) as f64);
+        sum += s.ratio * (s.end - s.begin) as f64;
+        before.push(sum);
     }
     let packed_until = |at: u64| match spans.partition_point(|s| s.begin <= at) {
         0 => 0.0,
@@ -111,7 +119,7 @@ impl Needed {
     fn grow(&mut self, until: u64, file_size: u64, part_size: u64) {
         while (self.0.len() as u64 * part_size) < until {
             let left = file_size - self.0.len() as u64 * part_size;
-            self.0.push(AtomicU32::new(left.min(part_size).div_ceil(LEAF) as u32));
+            self.0.add(AtomicU32::new(left.min(part_size).div_ceil(LEAF) as u32));
         }
     }
     /// Whether nobody keeps count, because the file has only one part.
@@ -198,10 +206,8 @@ impl Kind for Own {
         wanted.sort_unstable_by_key(|&i| item(i).start);
         let check = limit.is_none();
         let size_of = |f: &Item| f.size.min(limit.unwrap_or(u64::MAX));
-        let mut states: Vec<State> = Vec::new();
-        for &i in &wanted {
-            states.push(State { left: AtomicU64::new(size_of(item(i))), ..Default::default() });
-        }
+        let new = |i: &u32| State { left: AtomicU64::new(size_of(item(*i))), ..Default::default() };
+        let mut states: Vec<State> = heap::gather(wanted.iter().map(new));
         let part_size = io::part_size();
         let mut first = 0;
         for g in &self.c.index.groups {
@@ -220,7 +226,7 @@ impl Kind for Own {
                 let (a, b) = (f.start, f.start + size_of(f));
                 if b > g.start {
                     let (from, to) = (a.max(g.start), b.min(g_end));
-                    parts.push(Part { offset: from - g.start, size: to - from, item_offset: from - a, item: i, state });
+                    parts.add(Part { offset: from - g.start, size: to - from, item_offset: from - a, item: i, state });
                 }
             }
             if parts.is_empty() {
@@ -236,7 +242,8 @@ impl Kind for Own {
                     s.parts.grow(until, f.size, part_size);
                 }
                 // room for as many checksums as there is content, not for as many as a file claims to need
-                s.leaves.resize_with(until.div_ceil(LEAF) as usize, AtomicU64::default);
+                let more = until.div_ceil(LEAF).saturating_sub(s.leaves.len() as u64);
+                s.leaves.add_each((0..more as usize).map(|_| AtomicU64::default()));
             }
             let of_group = OfGroup {
                 own: self,
@@ -297,12 +304,13 @@ struct Left {
 }
 impl Left {
     fn new(parts: &[Part]) -> Self {
-        let mut left = Self { parts: Vec::new(), first: vec![0], leaves: Vec::new() };
+        let mut left = Self { parts: heap::list(parts.len()), first: heap::list(parts.len() + 1), leaves: Vec::new() };
+        left.first.push(0);
         for p in parts {
             left.parts.push(AtomicU64::new(p.size));
             if p.size > LEAF {
                 let sizes = (0..p.size).step_by(HASH_LEAF).map(|at| AtomicU32::new(LEAF.min(p.size - at) as u32));
-                left.leaves.extend(sizes);
+                left.leaves.add_each(sizes);
             }
             left.first.push(left.leaves.len());
         }
@@ -328,7 +336,7 @@ impl OfGroup<'_> {
         let covered: u64 = parts.iter().map(|p| p.size).sum();
         let mut wanted: Vec<Stretch> = Vec::new();
         if covered < g.raw_size {
-            wanted.extend(parts.iter().map(|p| Stretch { offset: p.offset, size: p.size }));
+            wanted.add_each(parts.iter().map(|p| Stretch { offset: p.offset, size: p.size }));
         }
         // Where the group goes: a group that is all one file is decoded straight into that file. To make room for a big file,
         // or to get rid of the one that is in its place, takes a moment, in which the decoding can already begin.
@@ -429,7 +437,7 @@ impl OfGroup<'_> {
                 if s.left.fetch_sub(p.size, Ordering::AcqRel) == p.size {
                     let _span = trace::span("finish file");
                     let f = &self.items[p.item as usize];
-                    let leaves: Vec<u64> = s.leaves.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+                    let leaves: Vec<u64> = heap::gather(s.leaves.iter().map(|x| x.load(Ordering::Relaxed)));
                     let good = !check || hash_combine(&leaves, f.size) == f.checksum;
                     if direct && let Some(early) = lock(&early).take() {
                         enough.store(true, Ordering::Relaxed);

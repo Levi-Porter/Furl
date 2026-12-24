@@ -5,8 +5,7 @@
 //! reused.
 //!
 //! When there is no memory, `take` unwinds with `NoMemory`. The pool and the functions for the outside world turn
-//! that into an ordinary error, see `base::pool::attempt`. Only when not even a few bytes can be had for some
-//! small thing does the program end, as every Rust program does.
+//! that into an ordinary error, see `base::pool::attempt`. `heap` has the same for ordinary lists.
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -23,7 +22,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::{s, w};
 
-use super::{Sent, trace};
+use super::{Sent, heap, trace};
 
 /// Smaller requests go to the normal heap.
 pub const BIG: usize = 64 << 10;
@@ -171,7 +170,8 @@ fn small(bytes: usize) -> Layout {
 #[inline(never)]
 pub fn take(bytes: usize) -> *mut u8 {
     if bytes < BIG {
-        let p = if refused(bytes) { null_mut() } else { unsafe { std::alloc::alloc(small(bytes)) } };
+        let ask = || unsafe { std::alloc::alloc(small(bytes)) };
+        let p = if refused(bytes) { null_mut() } else { heap::prepared(ask) };
         return if p.is_null() { no_memory() } else { p };
     }
     if bytes > isize::MAX as usize / 2 {
@@ -206,7 +206,7 @@ pub fn take(bytes: usize) -> *mut u8 {
     if p.is_null() {
         p = fresh(size);
         if p.is_null() {
-            trim();
+            make_way();
             p = fresh(size);
         }
         if p.is_null() {
@@ -267,6 +267,17 @@ pub unsafe fn release(piece: *mut u8) {
 pub fn trim() {
     for piece in drain() {
         unsafe { release(piece.get()) };
+    }
+}
+
+/// The same for when there is none left: this needs none itself.
+pub fn make_way() {
+    // whoever has the lock may be the one that asks for this
+    while let Ok(mut s) = STORE.try_lock() {
+        let Some((size, block)) = s.free.pop() else { return };
+        s.usage.kept -= size;
+        drop(s);
+        unsafe { each_piece(block.get(), |piece| release(piece)) };
     }
 }
 
@@ -435,7 +446,7 @@ impl<T: Default> Stock<T> {
             s.1 = s.1.saturating_sub(1);
             s.0.pop() // the last one returned is the one most likely in the cache
         };
-        Lease { from: self, what: Some(there.unwrap_or_default()) }
+        Lease { from: self, what: Some(there.unwrap_or_else(heap::boxed)) }
     }
 }
 pub struct Lease<'a, T> {

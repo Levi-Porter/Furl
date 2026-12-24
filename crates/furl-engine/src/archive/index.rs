@@ -7,6 +7,7 @@ use super::group::RawBytes;
 use crate::Level;
 use crate::base::Buffer;
 use crate::base::bytes::{ByteReader, ByteWriter};
+use crate::base::heap::{self, Roomy};
 use crate::codec::{bwt, lz, quick, samples};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -134,7 +135,7 @@ impl LiveMap {
     }
     fn add(&mut self, begin: u64, end: u64) {
         if end > begin {
-            self.segments.push(Segment { live: self.size, raw: begin, size: end - begin });
+            self.segments.add(Segment { live: self.size, raw: begin, size: end - begin });
             self.size += end - begin;
         }
     }
@@ -333,7 +334,7 @@ impl Index {
             let same = p.iter().zip(before).take_while(|(a, b)| a == b).count();
             out.number(same as u64);
             out.number((p.len() - same) as u64);
-            text.extend_from_slice(&p[same..]);
+            text.add_all(&p[same..]);
             before = p;
         }
         out.sized(&text);
@@ -390,7 +391,7 @@ impl Index {
             check(g.start >= stream_end && g.at >= payloads)?;
             stream_end = g.start + g.raw_size;
             payloads = g.at + g.size;
-            g.blocks.resize_with(r.number_up_to(r.left() as u64 / 7) as usize, Block::default);
+            g.blocks.stretch(r.number_up_to(r.left() as u64 / 7) as usize, Block::default());
             for b in &mut g.blocks {
                 let v = usize::from(r.byte());
                 b.codec = *Codec::ALL.get(v & 15)?;
@@ -409,7 +410,7 @@ impl Index {
             let mut room = r.left() as u64 / 3;
             for b in &mut g.blocks {
                 let count = r.number_up_to(room);
-                b.pieces.resize(count as usize, Piece::default());
+                b.pieces.stretch(count as usize, Piece::default());
                 room -= count;
             }
             // Offsets were written relative to the end of the piece before, which needs the sizes: they follow.
@@ -464,7 +465,7 @@ impl Index {
                 })?;
             }
             check(dictionaries <= 1)?;
-            g.repeats.resize(r.number_up_to(r.left() as u64 / 3) as usize, Repeat::default());
+            g.repeats.stretch(r.number_up_to(r.left() as u64 / 3) as usize, Repeat::default());
             let mut done = 0;
             for c in &mut g.repeats {
                 c.to = done + r.number_up_to(g.raw_size - done);
@@ -474,7 +475,7 @@ impl Index {
                 done = c.to + c.size;
             }
             check(r.ok() && pieces_fit(&g))?;
-            self.groups.push(g);
+            self.groups.add(g);
         }
         check(r.ok() && r.at_end())
     }
@@ -483,8 +484,8 @@ impl Index {
         let check = |b: bool| b.then_some(());
         let stream_end = self.groups.last().map_or(0, |g| g.start + g.raw_size);
         let mut r = ByteReader::new(data);
-        self.items.resize_with(r.number_up_to(r.left() as u64 / 4) as usize, Item::default);
-        let mut spans = vec![(0usize, 0usize); self.items.len()];
+        self.items.stretch(r.number_up_to(r.left() as u64 / 4) as usize, Item::default());
+        let mut spans = heap::filled((0usize, 0usize), self.items.len());
         for (same, more) in &mut spans {
             *same = r.number_up_to(1 << 20) as usize;
             *more = r.number_up_to(1 << 20) as usize;
@@ -498,7 +499,7 @@ impl Index {
             let (rest, after) = text.split_at_checked(more)?;
             text = after;
             path.truncate(same);
-            path.extend_from_slice(rest);
+            path.add_all(rest);
             letters += path.len() as u64;
             check(letters <= most_letters(packed))?;
             // version 1.1 kept halves of characters, which some programs leave in names
@@ -548,7 +549,7 @@ impl Index {
 /// The pieces of a group must cover its live bytes exactly once.
 fn pieces_fit(g: &Group) -> bool {
     let pieces = g.blocks.iter().flat_map(|b| &b.pieces);
-    let mut all: Vec<(u64, u64)> = pieces.map(|p| (p.offset, p.offset + u64::from(p.size))).collect();
+    let mut all: Vec<(u64, u64)> = heap::gather(pieces.map(|p| (p.offset, p.offset + u64::from(p.size))));
     all.sort_unstable();
     let mut at = 0;
     for (begin, end) in all {

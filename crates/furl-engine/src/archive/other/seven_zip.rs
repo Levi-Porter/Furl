@@ -19,6 +19,7 @@ use super::Receiver;
 use super::library::{KIND_MASK, LINK, wide_at};
 use super::volumes::Volumes;
 use crate::archive::io::{self, File};
+use crate::base::heap;
 use crate::base::pool::{attempt, lock};
 use crate::base::{Fault, Res};
 use crate::{Errc, Error, StopToken};
@@ -752,7 +753,7 @@ impl SevenZip {
             let mut v = Value::new();
             if unsafe { (table.property)(a, i, id, &mut v) } == S_OK { v } else { Value::new() }
         };
-        let mut items = Vec::with_capacity(count as usize);
+        let mut items = heap::list(count as usize);
         for i in 0..count {
             let attributes = property(i, ATTRIBUTES).number().unwrap_or(0) as u32;
             let mode = property(i, UNIX_MODE).number().map_or(attributes >> 16, |mode| mode as u32);

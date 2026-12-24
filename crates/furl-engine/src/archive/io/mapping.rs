@@ -18,6 +18,7 @@ use windows_sys::core::{s, w};
 use super::File;
 use crate::Result;
 use crate::base::disk::with_disk;
+use crate::base::heap;
 use crate::base::{SLACK, trace};
 
 static NEVER_MAP: AtomicBool = AtomicBool::new(false);
@@ -150,7 +151,7 @@ impl Mapping {
         }
         let Some(section) = Self::section_of(file, size)? else { return Ok(None) };
         let handle = section.as_raw_handle();
-        let mut gone: Vec<AtomicBool> = (0..size.div_ceil(part)).map(|_| AtomicBool::new(false)).collect();
+        let mut gone: Vec<AtomicBool> = heap::gather((0..size.div_ceil(part)).map(|_| AtomicBool::new(false)));
         let mut view = unsafe { map_side_by_side(handle, size, part) };
         if view.is_null() {
             gone.clear();

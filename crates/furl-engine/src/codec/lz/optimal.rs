@@ -10,6 +10,7 @@ use core::hint::select_unpredictable;
 use super::models::{MIN_MATCH, length_class};
 use super::parse::{BIT, SequenceSink, common_length, estimate_literal_prices, log2_16};
 use super::{Effort, FarMatch, MAX_DISTANCE, Parsing, Sequence};
+use crate::base::heap::Roomy;
 use crate::base::pool::cancel_point;
 use crate::base::{likely, load, log2_floor, unlikely};
 
@@ -1161,7 +1162,7 @@ impl<R: Rules> OptimalParser<'_, R> {
         let distance = self.open_back.wrapping_neg() as u32;
         (*self.stage).prices.count::<R>(self.after_repeat, self.run, way, self.open_len, distance);
         self.after_repeat = way < FRESH;
-        self.out.push(Sequence { literals: self.run, length: self.open_len, distance });
+        self.out.add(Sequence { literals: self.run, length: self.open_len, distance });
         self.emitted = after(self.emitted, self.open_back, way);
     }
 }

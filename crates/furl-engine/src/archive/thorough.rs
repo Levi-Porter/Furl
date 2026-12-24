@@ -11,6 +11,7 @@ use super::pieces::*;
 use crate::Level;
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
+use crate::base::heap::{self, Roomy};
 use crate::base::memory::Stock;
 use crate::base::pool::Priority;
 use crate::base::{Apart, Buffer, Res, SLACK, trace};
@@ -252,7 +253,7 @@ impl<'a> Coder<'a> {
                 || (jobs.len() <= target && jobs.len() < count)
                 || jobs.last().is_some_and(|j| j.symbols + n > bwt::MAX_BLOCK)
             {
-                jobs.push(SortJob { works: i..i, symbols: 0, part });
+                jobs.add(SortJob { works: i..i, symbols: 0, part });
             }
             let job = jobs.last_mut().unwrap();
             job.works.end = i + 1;
@@ -267,7 +268,7 @@ impl<'a> Coder<'a> {
         job.check()?;
         let (mut text, mut sorted) = (self.buffers.take(), self.buffers.take());
         text.resize(s.symbols + SLACK);
-        let mut pieces = Vec::with_capacity(works.len());
+        let mut pieces = heap::list(works.len());
         let (mut bytes, mut n) = (0, 0);
         {
             let _span = trace::span("join");
@@ -276,7 +277,7 @@ impl<'a> Coder<'a> {
                 text[n..n + data.len()].copy_from_slice(data);
                 n += data.len();
                 bytes += u64::from(w.piece.size);
-                pieces.push(w.piece);
+                pieces.add(w.piece);
                 w.release();
             }
         }
@@ -334,7 +335,7 @@ impl<'a> Coder<'a> {
         self.prepare_to_sort(&mut works, lane)?;
         let block = if lane == Lane::Table { self.t.table_block } else { self.t.text_block };
         let jobs = Self::pack(&works, block, self.t.sorted_part);
-        let mut order: Vec<usize> = (0..jobs.len()).collect();
+        let mut order: Vec<usize> = heap::gather(0..jobs.len());
         order.sort_by_key(|&i| core::cmp::Reverse(jobs[i].symbols));
         // A few threads for every block and fewer blocks at a time: less memory, which costs as much as the sorting.
         let threads = job.pool.size();
@@ -363,14 +364,14 @@ impl<'a> Coder<'a> {
     fn choose_ways(prices: &[Price]) -> Vec<bool> {
         // the lowest total up to here for both ways, and which way the piece before went then
         let (mut sorted, mut matched) = (0f32, 0f32);
-        let mut before = Vec::with_capacity(prices.len());
+        let mut before = heap::list(prices.len());
         for p in prices {
-            before.push([matched + CHANGE_OF_WAY < sorted, matched <= sorted + CHANGE_OF_WAY]);
+            before.add([matched + CHANGE_OF_WAY < sorted, matched <= sorted + CHANGE_OF_WAY]);
             let (s, m) = (sorted.min(matched + CHANGE_OF_WAY), matched.min(sorted + CHANGE_OF_WAY));
             sorted = s + p.sorted;
             matched = m + p.matched;
         }
-        let mut ways = vec![false; prices.len()];
+        let mut ways = heap::filled(false, prices.len());
         let mut way = matched < sorted;
         for (to, before) in ways.iter_mut().zip(before).rev() {
             *to = way;
@@ -403,7 +404,7 @@ impl<'a> Coder<'a> {
     fn text_lane(&self, mut works: Vec<Work>, words: &Dictionary) -> Res {
         // Replace the words, then see on a sample what sorting and LZ make of the piece. Sorting is best for prose and
         // markup; LZ for data tables, generated files and code that keeps repeating its neighbours.
-        let mut prices = vec![Price::default(); works.len()];
+        let mut prices = heap::filled(Price::default(), works.len());
         self.buffers.expect(works.len());
         self.trial_space.expect(works.len());
         let pieces = Apart::new(&mut works);
@@ -429,7 +430,7 @@ impl<'a> Coder<'a> {
         })?;
         let (mut sorted, mut matched) = (Vec::new(), Vec::new());
         for (w, by_matches) in works.into_iter().zip(Self::choose_ways(&prices)) {
-            if by_matches { &mut matched } else { &mut sorted }.push(w);
+            if by_matches { &mut matched } else { &mut sorted }.add(w);
         }
         std::thread::scope(|scope| {
             let aside = Aside::new(scope, || self.lz_stream(matched, Lane::Text))?;
@@ -470,7 +471,7 @@ impl<'a> Coder<'a> {
         for w in &mut works {
             let size = w.data().len();
             w.piece.coded = size as u32;
-            starts.push(starts.last().unwrap() + size);
+            starts.add(starts.last().unwrap() + size);
         }
         let total = *starts.last().unwrap();
         let mut stream = Buffer::<u8>::with_size(total);
@@ -490,8 +491,8 @@ impl<'a> Coder<'a> {
             let last = i + 1 == works.len();
             let next = if last { 0 } else { starts[i + 2] - starts[i + 1] };
             if last || size + next / 2 > most(i).min(most(i + 1)) || size + next > lz::MAX_BLOCK {
-                borders.push(starts[i + 1]);
-                first.push(i + 1);
+                borders.add(starts[i + 1]);
+                first.add(i + 1);
             }
         }
         let far = {
@@ -526,7 +527,7 @@ impl<'a> Coder<'a> {
                 w.side = Vec::new();
             }
             let payload = matched_payload(&stream[begin..end], &coded[..packed], &sides);
-            let block = Pieces::finish(Codec::Lz, lane, own.iter().map(|w| w.piece).collect(), &payload);
+            let block = Pieces::finish(Codec::Lz, lane, heap::gather(own.iter().map(|w| w.piece)), &payload);
             job.done(bytes);
             sequence.put(slot, b, block, payload)
         })
@@ -590,7 +591,7 @@ impl<'a> Coder<'a> {
                 if x.fate != Fate::Matched {
                     w.regions.clear();
                 }
-                to.push(core::mem::take(w));
+                to.add(core::mem::take(w));
             }
         }
         Ok(out)
@@ -605,13 +606,13 @@ impl<'a> Coder<'a> {
         let mut size = 0;
         for (i, w) in works.iter().enumerate() {
             if size != 0 && size + w.piece.size as usize > 4 * M {
-                borders.push(i);
+                borders.add(i);
                 size = 0;
             }
             size += w.piece.size as usize;
         }
         if size != 0 {
-            borders.push(works.len());
+            borders.add(works.len());
         }
         let n = borders.len() - 1;
         sequence.expect(Slot::Stored, n)?;
@@ -630,7 +631,7 @@ impl<'a> Coder<'a> {
                 w.piece.coded = w.piece.size;
                 w.piece.transform = 0;
             }
-            let pieces: Vec<Piece> = own.iter().map(|w| w.piece).collect();
+            let pieces: Vec<Piece> = heap::gather(own.iter().map(|w| w.piece));
             let block = Pieces::finish(Codec::Stored, Lane::Stored, pieces, &payload);
             job.done(bytes as u64);
             sequence.put(Slot::Stored, b, block, payload)

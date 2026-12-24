@@ -3,10 +3,10 @@
 //! pages of mapped files cannot be read or written.
 use std::ffi::{CStr, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use furl_engine::base::memory;
+use furl_engine::base::{heap, memory};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_CRC, ERROR_DISK_FULL, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_READY, ERROR_SHARING_VIOLATION,
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, HANDLE, HMODULE, INVALID_HANDLE_VALUE, SetLastError,
@@ -245,16 +245,45 @@ unsafe extern "system" fn as_page_error(e: *mut EXCEPTION_POINTERS) -> i32 {
 
 // ---- memory
 
-/// Big requests for memory since the count began, and the one that is refused.
-pub static REQUESTS: AtomicI64 = AtomicI64::new(0);
-pub static REFUSED: AtomicI64 = AtomicI64::new(-1);
+/// Requests for memory since the count began, and the one that is refused, perhaps with all that follow.
+pub struct Requests {
+    count: AtomicI64,
+    refused: AtomicI64,
+    forever: AtomicBool,
+}
+impl Requests {
+    const fn new() -> Self {
+        Self { count: AtomicI64::new(0), refused: AtomicI64::new(-1), forever: AtomicBool::new(false) }
+    }
+    pub fn begin(&self, refused: Option<i64>, forever: bool) {
+        self.refused.store(-1, Relaxed);
+        self.count.store(0, Relaxed);
+        self.forever.store(forever, Relaxed);
+        self.refused.store(refused.unwrap_or(-1), Relaxed);
+    }
+    pub fn count(&self) -> i64 {
+        self.count.load(Relaxed)
+    }
+    fn next(&self) -> bool {
+        let (n, at) = (self.count.fetch_add(1, Relaxed), self.refused.load(Relaxed));
+        n == at || (at >= 0 && n > at && self.forever.load(Relaxed))
+    }
+}
+/// For blocks, and lists that can become large: whoever asks has to deal with a refusal.
+pub static LARGE: Requests = Requests::new();
+/// For all the little things.
+pub static LITTLE: Requests = Requests::new();
 fn refuse(_bytes: usize) -> bool {
-    REQUESTS.fetch_add(1, Relaxed) == REFUSED.load(Relaxed)
+    LARGE.next()
+}
+fn refuse_in_heap(_bytes: usize, prepared: bool) -> bool {
+    if prepared { LARGE.next() } else { LITTLE.next() }
 }
 
 /// Before the engine asks for functions by name.
 pub fn install() {
     _ = memory::REFUSE.set(refuse);
+    _ = heap::testing::REFUSE.set(refuse_in_heap);
     unsafe {
         lead_all();
         _ = MAP.set(original("MapViewOfFile"));

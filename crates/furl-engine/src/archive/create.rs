@@ -12,6 +12,7 @@ use super::io::{self, File, Found};
 use super::other;
 use super::progress::{Status, reporting};
 use super::writer::Writer;
+use crate::base::heap::{self, RoomyTable};
 use crate::base::pool::{Pool, Priority, attempt};
 use crate::base::{Res, trace};
 use crate::*;
@@ -24,6 +25,7 @@ fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
     let mut owner: HashMap<String, usize> = HashMap::new();
     for folders in [true, false] {
         for (i, f) in found.iter().enumerate().filter(|(_, f)| f.folder == folders) {
+            owner.make_room();
             owner.entry(io::lower(&f.name)).or_insert(i);
         }
     }
@@ -41,7 +43,7 @@ fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
     };
     let mut seen: HashMap<(String, Vec<u16>), usize> = HashMap::new(); // files whose name others want as well
     let mut next: HashMap<String, u32> = HashMap::new(); // number to try for such a name
-    let mut gone = vec![false; found.len()];
+    let mut gone = heap::filled(false, found.len());
     for i in 0..found.len() {
         let key = io::lower(&found[i].name);
         let first = owner[&key];
@@ -52,6 +54,8 @@ fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
             gone[i] = true;
             continue;
         }
+        seen.make_room();
+        next.make_room();
         let known = match seen.entry((key.clone(), native_lower(&found[i]))) {
             Place::Occupied(x) => Some(*x.get()),
             Place::Vacant(x) => {
@@ -68,6 +72,7 @@ fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
             let name = io::numbered(&found[i].name, *number);
             *number += 1;
             let key = io::lower(&name);
+            owner.make_room();
             if !old.contains(&key)
                 && let Place::Vacant(x) = owner.entry(key)
             {
@@ -86,8 +91,8 @@ fn make_unique(found: &mut Vec<Found>, old: &HashSet<String>) {
 fn leave_out_unreadable(
     found: &mut Vec<Found>, names: &HashSet<String>, pool: &Pool, skipped: &mut Vec<Skipped>,
 ) -> Res<HashSet<PathBuf>> {
-    let mut problems: Vec<Option<Error>> = vec![None; found.len()];
-    let replaces: Vec<bool> = found.iter().map(|f| !f.folder && names.contains(&io::lower(&f.name))).collect();
+    let mut problems: Vec<Option<Error>> = heap::filled(None, found.len());
+    let replaces = heap::gather(found.iter().map(|f| !f.folder && names.contains(&io::lower(&f.name))));
     pool.each_of(&mut problems, Priority::Normal, |i, problem| {
         if replaces[i] {
             *problem = File::open(&found[i].source).err();
@@ -103,6 +108,7 @@ fn leave_out_unreadable(
             return false;
         }
         if replaces {
+            replacing.make_room();
             replacing.insert(f.source.clone());
         }
         true
@@ -128,8 +134,10 @@ impl Going {
         let mut same = HashSet::new();
         for f in found {
             if names.contains(&f.name) {
+                same.make_room();
                 same.insert(f.name.clone());
             } else {
+                gone.make_room();
                 gone.entry(io::lower(&f.name)).or_insert(false); // but not what is below
             }
         }
@@ -239,7 +247,10 @@ impl Work<'_> {
         // names, and files whose old version is to go
         let (mut used, mut replacing) = (HashSet::new(), HashSet::new());
         if let Some(old) = &old {
-            used.extend(old.index.items.iter().map(|i| io::lower(&i.path)));
+            for i in &old.index.items {
+                used.make_room();
+                used.insert(io::lower(&i.path));
+            }
         }
         make_unique(&mut found, &used);
         if request.is_some() {
@@ -302,9 +313,12 @@ impl Work<'_> {
             }
             format = info.format;
             for (item, name) in list.items.iter().zip(&old.kind.originals().names) {
+                names.make_room();
                 names.insert(if name.is_empty() { item.path.clone() } else { name.clone() });
-                used.insert(io::lower(&item.path));
-                used.insert(io::lower(name));
+                for name in [&item.path, name] {
+                    used.make_room();
+                    used.insert(io::lower(name));
+                }
             }
             status.bytes_total.fetch_add(info.bytes_unpacked, Ordering::Relaxed);
         }

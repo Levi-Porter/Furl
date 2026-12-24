@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::index::Repeat;
 use crate::StopToken;
 use crate::base::bytes::ByteWriter;
+use crate::base::heap;
 use crate::base::memory::{Arena, Stock};
 use crate::base::pool::{Pool, works_for};
 use crate::base::{Buffer, Fault, Res, SLACK};
@@ -144,7 +145,8 @@ pub struct Repeats {
 
 /// Small metadata is packed with whatever codec suits it best. The first byte of the result names it.
 pub fn pack_small(data: &[u8]) -> Vec<u8> {
-    let mut best = vec![0];
+    let mut best = heap::list(data.len() + 1);
+    best.push(0);
     best.extend_from_slice(data);
     let n = data.len();
     if !(16..=bwt::MAX_BLOCK).contains(&n) {

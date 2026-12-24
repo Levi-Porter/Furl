@@ -16,6 +16,7 @@ use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_
 use super::names::{native, wildcard_match};
 use super::{error_of, last_error, ticks};
 use crate::base::agenda::Agenda;
+use crate::base::heap::Roomy;
 use crate::base::pool::{Pool, lock};
 use crate::base::{Fault, Res};
 use crate::{Input, Skipped};
@@ -131,13 +132,13 @@ impl Scan<'_> {
                         x.modified = ticks(own.ftLastWriteTime);
                     }
                     let (path, name) = (x.source.clone(), x.name.clone());
-                    l.folders.push(Arc::new(Folder { path, name, listing: OnceLock::new() }));
+                    l.folders.add(Arc::new(Folder { path, name, listing: OnceLock::new() }));
                 }
                 if !self.note(&x) {
                     l.folders.clear();
                     return l;
                 }
-                l.entries.push(x);
+                l.entries.add(x);
             }
             if unsafe { FindNextFileW(search.0, &mut d) } == 0 {
                 break;
@@ -169,8 +170,8 @@ fn collect(folder: Arc<Folder>, found: &mut Vec<Found>, skipped: &mut Vec<Skippe
     while let Some(folder) = open.pop() {
         let Some(listing) = Arc::into_inner(folder).and_then(|f| f.listing.into_inner()) else { continue };
         skipped.extend(listing.problem);
-        found.extend(listing.entries);
-        open.extend(listing.folders.into_iter().rev());
+        found.add_each(listing.entries);
+        open.add_each(listing.folders.into_iter().rev());
     }
 }
 

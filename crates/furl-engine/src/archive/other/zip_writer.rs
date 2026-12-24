@@ -12,6 +12,7 @@ use super::zip::*;
 use crate::archive::classify::{Look, look_at};
 use crate::archive::io::{File, Found};
 use crate::archive::progress::Status;
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Fault, Res, SLACK};
 use crate::{Errc, Error, Level, Skipped, StopToken};
@@ -30,7 +31,7 @@ impl Bytes {
         self.put(&v.to_le_bytes())
     }
     fn put(&mut self, b: &[u8]) -> &mut Self {
-        self.0.extend_from_slice(b);
+        self.0.add_all(b);
         self
     }
     /// An extra field.
@@ -176,7 +177,7 @@ impl<'a> ZipWriter<'a> {
     pub fn copy(&self, from: &File, entry: &ZipEntry, record: Record, counts: bool) -> Res {
         let mut p = lock(&self.progress);
         let place = p.at;
-        let mut buffer = vec![0; (entry.end - entry.at).min(4 << 20) as usize];
+        let mut buffer = heap::filled(0, (entry.end - entry.at).min(4 << 20) as usize);
         let mut at = entry.at;
         while at < entry.end {
             if self.stop.stopped() {
@@ -208,7 +209,7 @@ impl<'a> ZipWriter<'a> {
         let extra = u16::try_from(b.0.len() - begin).map_err(|_| Fault::Damaged)?;
         b.0[30..32].copy_from_slice(&extra.to_le_bytes());
         b.put(record.comment());
-        p.directory.extend_from_slice(&b.0);
+        p.directory.add_all(&b.0);
         p.count += 1;
         if counts {
             self.status.bytes_done.fetch_add(entry.size, Ordering::Relaxed);
@@ -247,7 +248,7 @@ impl<'a> ZipWriter<'a> {
             }
             job.packed += data.len() as u64;
             if !job.begun {
-                job.waiting.push(data.to_vec());
+                job.waiting.add(heap::copy_of(data));
                 if !turns.hold(job.number, data.len() as u64)? {
                     return Ok(());
                 }
@@ -269,14 +270,22 @@ impl<'a> ZipWriter<'a> {
             self.status.bytes_packed.store(p.at, Ordering::Relaxed);
             Ok(())
         };
-        let mut buffer = vec![0; STEP.min(now as usize + 1) + SLACK];
-        let step = buffer.len() - SLACK;
-        // Returns fewer bytes only at the end.
+        // Returns fewer bytes than there is room for only at the end.
         let read = |at: u64, buffer: &mut [u8]| {
-            if self.stop.stopped() { Err(Fault::Cancelled) } else { Ok(file.read_at(at, &mut buffer[..step])) }
+            let n = buffer.len() - SLACK;
+            if self.stop.stopped() { Err(Fault::Cancelled) } else { Ok(file.read_at(at, &mut buffer[..n])) }
         };
         let done = |n: usize| self.status.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
-        let mut n = match read(0, &mut buffer)? {
+        let mut step = STEP.min(now as usize + 1);
+        let mut buffer = heap::filled(0, step + SLACK);
+        let mut first = read(0, &mut buffer)?;
+        if step < STEP && matches!(first, Ok(n) if n == step) {
+            // it has grown since
+            step = STEP;
+            buffer.stretch(step + SLACK, 0);
+            first = read(0, &mut buffer)?;
+        }
+        let mut n = match first {
             Ok(n) => n,
             Err(e) => return leave_out(job, e),
         };
@@ -379,7 +388,7 @@ impl<'a> ZipWriter<'a> {
         let done = || self.status.files_done.fetch_add(1, Ordering::Relaxed);
         if let Some(reason) = job.error {
             job.waiting.iter().for_each(|w| turns.let_go(w.len()));
-            lock(skipped).push(Skipped { path: f.source.clone(), reason });
+            lock(skipped).add(Skipped { path: f.source.clone(), reason });
             self.status.bytes_done.fetch_add(f.size, Ordering::Relaxed);
             done();
             return Ok(());
@@ -429,7 +438,7 @@ impl<'a> ZipWriter<'a> {
         b.u16(fields.0.len() as u16).u16(0).u16(0).u16(0);
         b.u32(f.attributes & 0x37 | if f.folder { FILE_ATTRIBUTE_DIRECTORY } else { 0 }).u32(at);
         b.put(name.as_bytes()).put(&fields.0);
-        p.directory.extend_from_slice(&b.0);
+        p.directory.add_all(&b.0);
         p.count += 1;
         self.status.bytes_packed.store(p.at, Ordering::Relaxed);
         if !f.folder {

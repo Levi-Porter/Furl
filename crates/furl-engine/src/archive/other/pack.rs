@@ -9,6 +9,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use super::library::*;
 use super::zip::crc32;
 use crate::archive::progress::Status;
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{Pool, Priority};
 use crate::base::{Fault, Res, trace};
 use crate::codec::deflate::{BitSource, Inflater, Whole};
@@ -60,14 +61,24 @@ pub struct Written {
     pub a: *mut Handle,
     pub entry: *mut EntryHandle,
     /// The library knows its address.
-    #[allow(clippy::box_collection)]
-    out: Box<Vec<u8>>,
+    out: Box<Collected>,
     open: bool,
+}
+#[derive(Default)]
+struct Collected {
+    data: Vec<u8>,
+    no_memory: bool,
 }
 // Used by one thread at a time.
 unsafe impl Send for Written {}
 unsafe extern "C" fn collect(_: *mut Handle, this: *mut c_void, data: *const c_void, n: usize) -> i64 {
-    (*this.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(data.cast(), n));
+    let out = &mut *this.cast::<Collected>();
+    // nothing unwinds through the library
+    if n > out.data.capacity() - out.data.len() && heap::prepared(|| out.data.try_reserve(n)).is_err() {
+        out.no_memory = true;
+        return -1;
+    }
+    out.data.extend_from_slice(core::slice::from_raw_parts(data.cast(), n));
     n as i64
 }
 impl Written {
@@ -86,13 +97,16 @@ impl Written {
             (self.lib.write_set_bytes_per_block)(self.a, block);
             (self.lib.write_set_bytes_in_last_block)(self.a, 1);
             self.open = true;
-            let to: *mut Vec<u8> = &mut *self.out;
+            let to: *mut Collected = &mut *self.out;
             self.check((self.lib.write_open)(self.a, to.cast(), None, collect, None))
         }
     }
     pub fn check(&self, r: i32) -> Res {
         if r >= WARN {
             return Ok(());
+        }
+        if self.out.no_memory {
+            return Err(Fault::NoMemory);
         }
         let said = unsafe { text_at((self.lib.error_string)(self.a)) }.unwrap_or(b"");
         Err(Error::new(Errc::Io, String::from_utf8_lossy(said), "").into())
@@ -128,9 +142,9 @@ impl Written {
         self.pass_on(out)
     }
     fn pass_on(&mut self, out: Out) -> Res {
-        if !self.out.is_empty() {
-            out(&self.out)?;
-            self.out.clear();
+        if !self.out.data.is_empty() {
+            out(&self.out.data)?;
+            self.out.data.clear();
         }
         Ok(())
     }
@@ -180,10 +194,10 @@ impl Filter {
 
 /// Sends data through one of the library's filters.
 fn filtered(add: Option<Support>, options: &str, data: &[u8], stop: &StopToken) -> Res<Vec<u8>> {
-    let mut all = Vec::with_capacity(data.len() / 3 + 100);
+    let mut all = heap::list(data.len() / 3 + 100);
     let mut filter = Filter::new(add, options)?;
     let mut out = |x: &[u8]| {
-        all.extend_from_slice(x);
+        all.add_all(x);
         Ok(())
     };
     filter.put(data, stop, &mut out)?;
@@ -264,10 +278,10 @@ fn look_into(xz: &[u8]) -> Option<XzBlock<'_>> {
 
 fn put_number(b: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
-        b.push(v as u8 | 0x80);
+        b.add(v as u8 | 0x80);
         v >>= 7;
     }
-    b.push(v as u8);
+    b.add(v as u8);
 }
 fn fill_up(b: &mut Vec<u8>) {
     b.resize(b.len().next_multiple_of(4), 0);
@@ -284,6 +298,7 @@ fn with_sizes(x: &XzBlock, size: u64) -> (Vec<u8>, u64) {
     let check = crc32(0, &b);
     b.extend_from_slice(&check.to_le_bytes());
     let bare = b.len() + x.lzma2.len() + x.check.len();
+    b.make_room_exactly(x.lzma2.len() + 4 + x.check.len());
     b.extend_from_slice(x.lzma2);
     fill_up(&mut b);
     b.extend_from_slice(x.check);
@@ -297,6 +312,7 @@ fn xz_end(blocks: &[(u64, u64)], header: &[u8]) -> Vec<u8> {
         put_number(&mut b, *bare);
         put_number(&mut b, *size);
     }
+    b.make_room_exactly(32);
     fill_up(&mut b);
     let check = crc32(0, &b);
     b.extend_from_slice(&check.to_le_bytes());
@@ -336,7 +352,7 @@ pub fn pack_part(method: Method, level: Level, data: &[u8], stop: &StopToken) ->
                 return Ok(out);
             }
             let x = look_into(&out).filter(|x| x.dictionary == dictionary(level)).ok_or_else(surprised)?;
-            Ok(x.lzma2.to_vec())
+            Ok(heap::copy_of(x.lzma2))
         }
     }
 }
@@ -408,9 +424,9 @@ impl<'a> ParallelPacker<'a> {
             let p = &mut self.parts[self.at];
             let n = (self.part_size - p.data.len()).min(data.len());
             if p.data.capacity() < self.part_size && p.data.len() + n > MEGA {
-                p.data.reserve_exact(self.part_size - p.data.len());
+                p.data.make_room_exactly(self.part_size - p.data.len());
             }
-            p.data.extend_from_slice(data.split_off(..n).unwrap());
+            p.data.add_all(data.split_off(..n).unwrap());
             p.content = content;
             if p.data.len() == self.part_size {
                 self.at += 1;
@@ -449,7 +465,7 @@ impl<'a> ParallelPacker<'a> {
                 let size = p.data.len() as u64;
                 let (block, bare) = with_sizes(&x, size);
                 out(&block)?;
-                self.blocks.push((bare, size));
+                self.blocks.add((bare, size));
             } else {
                 out(&p.out)?;
             }

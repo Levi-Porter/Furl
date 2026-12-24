@@ -9,6 +9,7 @@ use super::seven_zip::{Opened, SevenZip};
 use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::{Item, MOST_RAW};
+use crate::base::heap::{self, Roomy};
 use crate::base::{Fault, Res};
 use crate::{ArchiveInfo, Errc, Error, Format, StopToken};
 
@@ -81,7 +82,7 @@ pub fn open(
         password: password.into(),
         position: opened.position.clone(),
         opened: Mutex::new(opened),
-        links: entry_of.iter().map(|&k| all[k as usize].link).collect(),
+        links: heap::gather(entry_of.iter().map(|&k| all[k as usize].link)),
         entry_of,
     };
     Ok(Contents { list, kind })
@@ -178,7 +179,7 @@ impl BorrowedArchive {
             }
         }
         let mut entries: Vec<u32> =
-            wanted.iter().zip(&self.entry_of).filter(|(wanted, _)| **wanted).map(|(_, &e)| e).collect();
+            heap::gather(wanted.iter().zip(&self.entry_of).filter(|(wanted, _)| **wanted).map(|(_, &e)| e));
         entries.sort_unstable();
         let mut pass = Pass { a: self, list, to: receiver, got: 0, ended: 0 };
         if !entries.is_empty() {
@@ -197,7 +198,8 @@ struct Unpacking<'a> {
     others: &'a Handover<'a>,
     small: Vec<u8>,
     got: u64,
-    ended: usize,
+    /// By entry. The library passes over some of them without a word.
+    missing: Vec<bool>,
     enough: bool,
 }
 impl Unpacking<'_> {
@@ -223,7 +225,7 @@ impl Receiver for Unpacking<'_> {
             data = &data[..most.saturating_sub(offset) as usize];
         }
         if most <= SMALL {
-            self.small.extend_from_slice(data);
+            self.small.add_all(data);
         } else if !data.is_empty() {
             // the target copies it, as nobody is sure of sizes here
             unsafe { target.write(i, offset, data) }?;
@@ -242,7 +244,7 @@ impl Receiver for Unpacking<'_> {
     }
     fn end(&mut self, entry: u32, why: Option<&Error>) -> Res {
         let i = self.a.item(entry);
-        self.ended += 1;
+        self.missing[entry as usize] = false;
         if let Some(why) = why
             && why.code == Errc::Unsupported
         {
@@ -273,22 +275,24 @@ impl Kind for BorrowedArchive {
             if self.links[i as usize] {
                 outcome.link(i, Error::new(Errc::Unsupported, "Links are not extracted.", ""))?;
             } else {
-                entries.push(self.entry_of[i as usize]);
+                entries.add(self.entry_of[i as usize]);
             }
         }
         if !entries.is_empty() {
             entries.sort_unstable();
+            let mut missing = heap::filled(false, self.catalog.belongs.len());
+            entries.iter().for_each(|&e| missing[e as usize] = true);
             let unpack = |others: &Handover| {
                 let (outcome, request) = (&outcome, &request);
-                let (small, got, ended, enough) = (Vec::new(), 0, 0, false);
-                let mut to = Unpacking { a: self, list, request, outcome, others, small, got, ended, enough };
+                let (small, got, enough) = (Vec::new(), 0, false);
+                let mut to = Unpacking { a: self, list, request, outcome, others, small, got, missing, enough };
                 match self.unpack(&entries, &mut to, request.job.stop) {
                     Err(_) if to.enough => return Ok(()),
                     Ok(()) | Err(Fault::Damaged) => {}
                     Err(fault) => return Err(fault),
                 }
-                // whatever has not come by now is lost
-                entries[to.ended..].iter().try_for_each(|&e| outcome.close(self.item(e), false))
+                let mut lost = entries.iter().filter(|&&e| to.missing[e as usize]);
+                lost.try_for_each(|&e| outcome.close(self.item(e), false))
             };
             let write = |p: &Parcel| {
                 for &i in &p.items {

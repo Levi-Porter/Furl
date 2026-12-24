@@ -2,6 +2,7 @@
 use core::arch::x86_64::*;
 
 use super::{Effort, FarMatch, MAX_DISTANCE, Parsing, Sequence, optimal};
+use crate::base::heap::Roomy;
 use crate::base::{likely, load, log2_floor, unlikely};
 use crate::codec::quick;
 use crate::codec::quick::search::{Finder, Sink, search};
@@ -135,7 +136,7 @@ unsafe fn parse_fast(
             m = next;
             i += 1;
         }
-        out.push(Sequence { literals: i - done, length: m.len, distance: m.distance });
+        out.add(Sequence { literals: i - done, length: m.len, distance: m.distance });
         if m.distance != rep[0] {
             rep = [m.distance, rep[0]];
         }

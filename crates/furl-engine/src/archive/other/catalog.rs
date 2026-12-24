@@ -17,6 +17,7 @@ use crate::archive::contents::{Listing, Target, not_good};
 use crate::archive::index::Item;
 use crate::archive::io;
 use crate::archive::progress::Status;
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, lock, wait};
 use crate::base::{Fault, Res};
 use crate::{Error, MethodShare, extension_length};
@@ -55,7 +56,7 @@ impl Catalog {
         item.path = plain_path(&tidy);
         if item.path.is_empty() {
             if item.folder {
-                self.belongs.push(Belongs::Nowhere); // "./" and the like
+                self.belongs.add(Belongs::Nowhere); // "./" and the like
                 return;
             }
             item.path = "unnamed".into();
@@ -65,12 +66,12 @@ impl Catalog {
         } else if item.path == tidy {
             tidy.clear();
         }
-        self.originals.names.push(tidy);
-        self.originals.attributes.push(item.attributes);
+        self.originals.names.add(tidy);
+        self.originals.attributes.add(item.attributes);
         item.attributes &= FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-        self.belongs.push(Belongs::To(self.items.len() as u32));
-        self.items.push(item);
-        self.packed.push(packed);
+        self.belongs.add(Belongs::To(self.items.len() as u32));
+        self.items.add(item);
+        self.packed.add(packed);
     }
 
     /// Settles which of them stay and what they are called.
@@ -81,9 +82,10 @@ impl Catalog {
         // Of files with the very same name the last one counts: that is how archives on tapes are kept up to date. Names that
         // only become the same because of what Windows does not take are not meant.
         let mut last: HashMap<&str, usize> = HashMap::new();
-        let mut later: Vec<Option<usize>> = vec![None; n]; // what replaces it
+        let mut later: Vec<Option<usize>> = heap::filled(None, n); // what replaces it
         for i in (0..n).filter(|&i| !items[i].folder) {
             let name = if names[i].is_empty() { &items[i].path } else { &names[i] };
+            last.make_room();
             if let Some(before) = last.insert(name, i) {
                 later[before] = Some(i);
             }
@@ -97,6 +99,7 @@ impl Catalog {
                 if c == b'/'
                     && let Some(folders) = &mut parents
                 {
+                    folders.make_room();
                     folders.insert(n);
                 }
                 n = (n ^ u64::from(c)).wrapping_mul(0x100_0000_01b3);
@@ -106,12 +109,13 @@ impl Catalog {
         for i in (0..n).filter(|&i| later[i].is_none()) {
             let x = number(&io::lower(&items[i].path), Some(&mut folders));
             if items[i].folder {
+                folders.make_room();
                 folders.insert(x);
             }
         }
         let mut listed: HashMap<String, u32> = HashMap::new(); // folders
         let mut files: HashMap<String, u32> = HashMap::new(); // with the number that the next one like it may get
-        let mut moved = vec![0u32; n];
+        let mut moved = heap::filled(0u32, n);
         for (i, ((mut item, mut name), (attributes, packed))) in
             items.into_iter().zip(names).zip(attributes.into_iter().zip(packed)).enumerate()
         {
@@ -120,6 +124,8 @@ impl Catalog {
             }
             let k = self.items.len() as u32;
             let key = io::lower(&item.path);
+            listed.make_room();
+            files.make_room();
             if item.folder {
                 match listed.entry(key) {
                     Entry::Occupied(x) => {
@@ -140,6 +146,7 @@ impl Catalog {
                         let other = io::numbered(&item.path, *next);
                         *next += 1;
                         let key = io::lower(&other);
+                        files.make_room();
                         if !folders.contains(&number(&key, None))
                             && let Entry::Vacant(x) = files.entry(key)
                         {
@@ -157,29 +164,26 @@ impl Catalog {
                 name.clear();
             }
             moved[i] = k;
-            self.items.push(item);
-            self.originals.names.push(name);
-            self.originals.attributes.push(attributes);
-            self.packed.push(packed);
+            self.items.add(item);
+            self.originals.names.add(name);
+            self.originals.attributes.add(attributes);
+            self.packed.add(packed);
+        }
+        for i in (0..n).rev() {
+            if let Some(next) = later[i] {
+                moved[i] = moved[next];
+            }
         }
         for belongs in &mut self.belongs {
             if let Belongs::To(i) = *belongs {
-                let mut i = i as usize;
-                *belongs = match later[i] {
-                    None => Belongs::To(moved[i]),
-                    Some(_) => {
-                        while let Some(next) = later[i] {
-                            i = next;
-                        }
-                        Belongs::ReplacedBy(moved[i])
-                    }
-                };
+                let i = i as usize;
+                *belongs = if later[i].is_none() { Belongs::To(moved[i]) } else { Belongs::ReplacedBy(moved[i]) };
             }
         }
     }
     /// The entry of every item; for folders the last one of several.
     pub fn entries(&self) -> Vec<u32> {
-        let mut entries = vec![0; self.items.len()];
+        let mut entries = heap::filled(0, self.items.len());
         for (k, belongs) in self.belongs.iter().enumerate() {
             if let Some(i) = belongs.item() {
                 entries[i] = k as u32;
@@ -321,7 +325,7 @@ impl<'a> Handover<'a> {
                 return Err(Fault::Cancelled);
             }
             self.held.fetch_add(p.data.len(), Ordering::Relaxed);
-            s.waiting.push_back(p);
+            heap::enqueue(&mut s.waiting, p);
         }
         self.moved.notify_one();
         while self.held.load(Ordering::Relaxed) > Self::MOST {

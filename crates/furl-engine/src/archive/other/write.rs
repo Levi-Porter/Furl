@@ -18,6 +18,7 @@ use crate::archive::contents::Listing;
 use crate::archive::create::Going;
 use crate::archive::io::{self, File, Found, NewFile};
 use crate::archive::progress::Status;
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::pool::{Pool, Priority, lock};
 use crate::base::{Fault, Res};
 use crate::{CreateOptions, Errc, Error, Format, Level, Phase, Skipped, StopToken};
@@ -229,7 +230,7 @@ fn add_files(out: &mut dyn Writer, found: &[Found], task: &Task) -> Res {
         | FILE_ATTRIBUTE_ARCHIVE;
     let Task { status, stop, .. } = *task;
     let leave_out = |f: &Found, reason: Error| {
-        lock(&task.skipped).push(Skipped { path: f.source.clone(), reason });
+        lock(&task.skipped).add(Skipped { path: f.source.clone(), reason });
         status.files_done.fetch_add(1, Ordering::Relaxed);
         status.bytes_done.fetch_add(f.size, Ordering::Relaxed);
     };
@@ -249,14 +250,14 @@ fn add_files(out: &mut dyn Writer, found: &[Found], task: &Task) -> Res {
             .count();
         let some = rest.split_off(..n).unwrap();
         // None: to be read below, because it is large or has grown
-        let mut ahead: Vec<Option<Result<Vec<u8>, Error>>> = some.iter().map(|_| None).collect();
+        let mut ahead: Vec<Option<Result<Vec<u8>, Error>>> = heap::gather(some.iter().map(|_| None));
         task.pool.each_of(&mut ahead, Priority::Normal, |k, to| {
             let f = &some[k];
             if f.folder || f.size > SMALL || stop.stopped() {
                 return Ok(());
             }
             let read = || {
-                let mut data = vec![0; f.size as usize + 1];
+                let mut data = heap::filled(0, f.size as usize + 1);
                 let n = File::open(&f.source)?.read_at(0, &mut data)?;
                 data.truncate(n);
                 Ok(data)
@@ -293,7 +294,7 @@ fn add_files(out: &mut dyn Writer, found: &[Found], task: &Task) -> Res {
                         continue;
                     }
                 };
-                buffer.resize(STEP, 0);
+                buffer.stretch(STEP, 0);
                 out.begin(&new(size))?;
                 let mut at = 0;
                 while at < size {
@@ -391,7 +392,7 @@ impl Written {
             }
             stays
         };
-        list.items.iter().zip(names).map(stays).collect()
+        heap::gather(list.items.iter().zip(names).map(stays))
     }
 }
 
@@ -470,7 +471,7 @@ pub fn write(mut task: Task) -> Res<Written> {
             let name = f.name.rsplit('/').next().unwrap_or("");
             io::lower(name.rfind('.').filter(|&dot| dot != 0).map_or("", |dot| &name[dot..]))
         };
-        task.found.sort_by_cached_key(extension);
+        heap::sort_by_key(&mut task.found, extension);
         let (level, password) = (task.options.level, &task.options.password);
         let mut out = SevenZipWriter::new(new.file(), level, password, task.pool, task.status, task.stop)?;
         if let Some((listed, going)) = &listed {
@@ -491,7 +492,11 @@ pub fn write(mut task: Task) -> Res<Written> {
     }
     drop(listed); // or nobody could replace it
     w.skipped = core::mem::take(&mut lock(&task.skipped));
-    let missing: HashSet<&Path> = w.skipped[known..].iter().map(|s| s.path.as_path()).collect();
+    let mut missing: HashSet<&Path> = HashSet::new();
+    for s in &w.skipped[known..] {
+        missing.make_room();
+        missing.insert(&s.path);
+    }
     let (mut bytes, mut files, mut folders) = (0, 0, 0);
     for f in task.found.iter().filter(|f| !missing.contains(f.source.as_path())) {
         bytes += f.size;

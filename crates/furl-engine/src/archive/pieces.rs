@@ -13,6 +13,7 @@ use super::group::{BlockSink, FilePart, Job, Owner, RawBytes, pack_small};
 use super::index::{Block, Codec, Lane, LiveMap, Piece, Repeat};
 use crate::base::bytes::ByteWriter;
 use crate::base::hash::hash_leaf;
+use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Arena, Stock, outside};
 use crate::base::pool::{Pool, Priority, lock};
 use crate::base::{Buffer, Res, trace};
@@ -181,9 +182,9 @@ impl<'a> Sequence<'a> {
             let Some((mut block, payload)) = list[s.next].take() else { break };
             s.next += 1;
             block.at = s.size;
-            ready.push(Ready { number: s.blocks.len(), at: s.size, payload });
+            ready.add(Ready { number: s.blocks.len(), at: s.size, payload });
             s.size += u64::from(block.size);
-            s.blocks.push(block);
+            s.blocks.add(block);
         }
         let bytes = s.size - before;
         drop(guard);
@@ -270,7 +271,7 @@ impl<'a> Pieces<'a> {
                     last.size += size;
                     last.prose += prose;
                 }
-                _ => out.push(Extent { offset, size, look, prose }),
+                _ => out.add(Extent { offset, size, look, prose }),
             }
         }
         out
@@ -320,7 +321,7 @@ impl<'a> Pieces<'a> {
         };
         for i in 0..parts {
             let (a, b) = (e.size * i / parts, e.size * (i + 1) / parts);
-            out.push(Work {
+            out.add(Work {
                 piece: Piece { offset: e.offset + a, size: (b - a) as u32, ..Default::default() },
                 look: e.look,
                 separators: e.prose * 4 > e.size * 3,
@@ -332,17 +333,16 @@ impl<'a> Pieces<'a> {
     /// Cuts binary data where big files begin and end: neighbours rarely have the same alignment.
     pub fn end_at_files(&self, extents: &[Extent]) -> Vec<Extent> {
         const BIG: u64 = 256 << 10;
-        let borders: Vec<u64> = (self.files.iter().filter(|f| f.size >= BIG))
+        let mut borders = (self.files.iter().filter(|f| f.size >= BIG))
             .flat_map(|f| [self.live.live_at(f.offset), self.live.live_at(f.offset + f.size)])
-            .collect();
-        let mut borders = borders.into_iter().peekable();
+            .peekable();
         let mut out = Vec::new();
         for e in extents {
             let (mut at, end) = (e.offset, e.offset + e.size);
             while at < end {
                 while borders.next_if(|&b| b <= at).is_some() {}
                 let stop = borders.peek().map_or(end, |&b| b.min(end));
-                out.push(Extent { offset: at, size: stop - at, look: e.look, prose: 0 });
+                out.add(Extent { offset: at, size: stop - at, look: e.look, prose: 0 });
                 at = stop;
             }
         }
@@ -424,9 +424,9 @@ impl<'a> Pieces<'a> {
                 p.small = true;
             }
             if p.asked {
-                asked.push(parties.len());
+                asked.add(parties.len());
             }
-            parties.push(p);
+            parties.add(p);
         }
         if let Some(certain) = certain {
             certain(&parties, works)?;
@@ -449,7 +449,7 @@ impl<'a> Pieces<'a> {
             let mut room = Buffer::new();
             Ok(f(w, sample(w, &mut room), &mut TrialSpace::default()))
         }
-        let mut trials = vec![Trial::default(); asked.len()];
+        let mut trials = heap::filled(Trial::default(), asked.len());
         if effort != lz::Effort::Quick {
             self.job.pool.each_of(&mut trials, Priority::Urgent, |k, t| {
                 *t = answer(&self.job, arenas, middle(k), &sample, |w, bytes, space| {
@@ -477,7 +477,7 @@ impl<'a> Pieces<'a> {
                         Way::Matches => true,
                     };
                     if useful {
-                        list.push((way, k, WHOLE));
+                        list.add((way, k, WHOLE));
                     }
                 }
             }
@@ -597,7 +597,7 @@ pub fn sorted_payload(symbols: &[u8], starts: &[u32], parts: &[&[u8]]) -> Buffer
     let mut all = vec![head.data()];
     for (k, part) in parts.iter().enumerate() {
         let plain = &symbols[part_begin(n, k, parts.len())..part_begin(n, k + 1, parts.len())];
-        all.push(if part.is_empty() { plain } else { part });
+        all.add(if part.is_empty() { plain } else { part });
     }
     joined(&all)
 }

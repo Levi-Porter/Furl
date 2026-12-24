@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::thread::ThreadId;
 
 use super::{Effort, FarMatch, HINT_REACH, MAX_BLOCK, MAX_DISTANCE};
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{Pool, Priority, lock};
 use crate::base::trace::span;
 use crate::base::{Buffer, Res, Sent, load, log2_floor, store, unlikely};
@@ -239,11 +240,16 @@ impl Scratches {
         let me = std::thread::current().id();
         let mine = lock(&self.0).iter_mut().find(|x| x.0 == me).and_then(|x| x.1.take());
         let mut mine = mine.unwrap_or_else(Scratch::new);
-        f(&mut mine);
+        // others look at what is in there, whatever becomes of this task
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut mine)));
         let mut all = lock(&self.0);
         match all.iter_mut().find(|x| x.0 == me) {
             Some(x) => x.1 = Some(mine),
             None => all.push((me, Some(mine))),
+        }
+        drop(all);
+        if let Err(why) = r {
+            std::panic::resume_unwind(why);
         }
     }
 }
@@ -546,7 +552,7 @@ impl FarIndex {
             let parts = size.div_ceil(1 << CHUNK_BITS);
             for i in 0..parts {
                 let (begin, end) = (w[0] + size * i / parts, w[0] + size * (i + 1) / parts);
-                chunks.push(Chunk { begin, end, block: b as u32, memory: Sent(core::ptr::null()) });
+                chunks.add(Chunk { begin, end, block: b as u32, memory: Sent(core::ptr::null()) });
             }
         }
         // the smaller the rows, the more samples; some four thousand of them are a good number for a partition
@@ -561,18 +567,18 @@ impl FarIndex {
                 scratch.with(|s| sample(stream.as_ptr(), stream.len(), c, partition_bits, s));
                 Ok(())
             })?;
-            let mut finds =
-                vec![Finds { matches: core::ptr::null(), first: core::ptr::null() }; (1 << partition_bits) / GROUP];
+            let nothing = Finds { matches: core::ptr::null(), first: core::ptr::null() };
+            let mut finds = heap::filled(nothing, (1 << partition_bits) / GROUP);
             pool.each_of(&mut finds, priority, |g, out| {
                 let _span = span("far match");
                 scratch.with(|s| *out = find_repeats(&chunks, borders, partition_bits, g, near, s));
                 Ok(())
             })?;
-            index.finds.extend(finds);
+            index.finds.add_each(finds);
             for (_, s) in scratch.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                index._memory.extend(s.into_iter().flat_map(|s| s.finds.all));
+                index._memory.add_each(s.into_iter().flat_map(|s| s.finds.all));
             }
-            index.ends.push(index.finds.len());
+            index.ends.add(index.finds.len());
             Ok(())
         };
         if effort == Effort::Fast {

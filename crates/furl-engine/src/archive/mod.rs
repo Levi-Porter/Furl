@@ -2,6 +2,7 @@
 use std::path::Path;
 
 use crate::base::Fault;
+use crate::base::heap;
 use crate::base::pool::attempt;
 use crate::{Archive, Errc, Result, StopToken};
 
@@ -27,6 +28,7 @@ pub mod writer;
 /// Reads the list of what is in an archive of any kind.
 pub fn open(path: &Path, password: &str, stop: &StopToken) -> Result<Box<dyn Archive>> {
     let open = || {
+        heap::lay_in()?;
         if stop.stopped() {
             return Err(Fault::Cancelled);
         }

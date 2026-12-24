@@ -13,6 +13,7 @@ use crate::archive::crypto::SevenZipCipher;
 use crate::archive::io::File;
 use crate::archive::progress::Status;
 use crate::base::Res;
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::Pool;
 use crate::{Errc, Error, Level, StopToken};
 
@@ -40,10 +41,10 @@ const START_SIZE: u64 = 32;
 struct Out(Vec<u8>);
 impl Out {
     fn byte(&mut self, v: u8) {
-        self.0.push(v);
+        self.0.add(v);
     }
     fn put(&mut self, b: &[u8]) {
-        self.0.extend_from_slice(b);
+        self.0.add_all(b);
     }
     /// The first byte tells with its upper bits how many more there are.
     fn number(&mut self, v: u64) {
@@ -109,7 +110,7 @@ impl Store<'_> {
             return self.store(data);
         }
         // that takes whole blocks only
-        self.rest.extend_from_slice(data);
+        self.rest.add_all(data);
         self.encrypt(self.rest.len() / BLOCK * BLOCK)
     }
     fn encrypt(&mut self, n: usize) -> Res {
@@ -176,7 +177,7 @@ impl<'a> SevenZipWriter<'a> {
             packer.finish(&mut |data| self.out.write(data))?;
         }
         let solid = self.out.cut()?;
-        self.solids.push(solid);
+        self.solids.add(solid);
         Ok(())
     }
     /// How something is packed. With two methods the first one gets what the second one has decrypted.
@@ -248,9 +249,9 @@ impl<'a> SevenZipWriter<'a> {
         }
         o.byte(FILES);
         o.number(items.len() as u64);
-        let none: Vec<bool> = items.iter().map(|x| x.size == 0).collect();
-        let empty: Vec<bool> = items.iter().filter(|x| x.size == 0).map(|x| !x.folder).collect();
-        let timed: Vec<bool> = items.iter().map(|x| x.modified != 0).collect();
+        let none: Vec<bool> = heap::gather(items.iter().map(|x| x.size == 0));
+        let empty: Vec<bool> = heap::gather(items.iter().filter(|x| x.size == 0).map(|x| !x.folder));
+        let timed: Vec<bool> = heap::gather(items.iter().map(|x| x.modified != 0));
         for (id, bits) in [(NO_STREAM, none), (NO_CONTENT, empty)] {
             if bits.contains(&true) {
                 let mut p = Out::default();
@@ -319,7 +320,7 @@ impl<'a> SevenZipWriter<'a> {
 }
 impl Writer for SevenZipWriter<'_> {
     fn begin(&mut self, new: &New) -> Res {
-        self.items.push(Item {
+        self.items.add(Item {
             name: new.name.into(),
             size: 0,
             modified: new.modified,

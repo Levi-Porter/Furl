@@ -9,6 +9,7 @@ use super::volumes::Volumes;
 use crate::archive::contents::{Contents, Kind, Listing, Request};
 use crate::archive::index::{Item, MOST_RAW};
 use crate::archive::io::File;
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::{Fault, Res};
 use crate::{ArchiveInfo, Errc, Error, Format, StopToken, format_of};
 
@@ -98,6 +99,8 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
             return Err(Error::new(Errc::PasswordRequired, "", path).into());
         }
         let folder = r.is_folder();
+        a.links.make_room();
+        a.twins.make_room();
         let mut item = Item { folder, modified: r.modified(), attributes: r.attributes(), ..Default::default() };
         let entry = a.catalog.belongs.len() as u32;
         let found = r.name();
@@ -109,11 +112,13 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
         if r.is_single_file() {
             name = name_without_ending(path);
         }
+        by_name.make_room();
         let mut remember = |content| by_name.insert(tidy_name(&name, false), (entry, content));
         if folder {
         } else if let Some(twin) = r.twin() {
             let first = by_name.get(&tidy_name(&twin, false)).copied();
             if let Some((first, _)) = first {
+                a.needs.make_room();
                 a.needs.insert(entry, first);
             }
             let content = first.and_then(|f| f.1);
@@ -151,12 +156,12 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
         if item.size > MOST_RAW {
             return Err(Error::new(Errc::Corrupt, "", path).into());
         }
-        a.sizes.push(item.size);
-        a.begins.push(r.begin());
+        a.sizes.add(item.size);
+        a.begins.add(r.begin());
         // in TAR archives a backslash is a letter like any other
         a.catalog.add(&name, !is_tar(r.format()), item, 0);
     }
-    a.begins.push(r.begin());
+    a.begins.add(r.begin());
     let corrupt = || Some(Error::new(Errc::Corrupt, "", path));
     if r.is_damaged() && a.damage.is_none() {
         a.damage = corrupt();
@@ -167,7 +172,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
             return Ok(Err(Manner { one_file: true, ..manner }));
         }
         a.catalog.add(&name_without_ending(path), false, Item::default(), 0);
-        a.sizes.push(0);
+        a.sizes.add(0);
     }
     info.format = r.format();
     info.format_name = r.format_name();
@@ -184,7 +189,7 @@ fn read_list(path: &Path, password: &str, stop: &StopToken, no_directory: bool, 
         info.can_change = false;
     }
     a.catalog.finish();
-    a.links_among = vec![false; a.catalog.items.len()];
+    a.links_among = heap::filled(false, a.catalog.items.len());
     for &entry in a.links.keys() {
         if let Some(i) = a.catalog.belongs[entry as usize].item() {
             a.links_among[i] = true;
@@ -207,14 +212,11 @@ impl WindowsArchive {
     ) -> Res {
         let refuse = |detail: &str| Fault::from(Error::new(Errc::Unsupported, detail, &self.path));
         let belongs = &self.catalog.belongs;
-        let mut stays: Vec<bool> = belongs
-            .iter()
-            .map(|b| match b {
-                Belongs::To(i) => wanted[*i as usize],
-                Belongs::Nowhere => true,
-                Belongs::ReplacedBy(_) => false,
-            })
-            .collect();
+        let mut stays: Vec<bool> = heap::gather(belongs.iter().map(|b| match b {
+            Belongs::To(i) => wanted[*i as usize],
+            Belongs::Nowhere => true,
+            Belongs::ReplacedBy(_) => false,
+        }));
         // Further names of a file only say which one it is. That has to come before them.
         for e in (0..belongs.len()).rev() {
             let Some(&first) = self.needs.get(&(e as u32)) else { continue };
@@ -237,9 +239,9 @@ impl WindowsArchive {
             return Err(Fault::Damaged);
         }
         let (mut e, count) = (0, belongs.len());
-        // In front of an entry there can be a header that counts for all that follow, and stays if the entry goes: `look` is
-        // where the next one may be, `until` where the last one ends.
-        let (mut look, mut until) = (0, 0);
+        // In front of an entry there can be headers that say more about it, and go with it, or about all that follow, and
+        // stay. `look` is where the next one may be, `until` where the last one ends.
+        let (mut look, mut until, mut keep) = (0, 0, false);
         let mut after_global = false;
         let mut header: Vec<u8> = Vec::new();
         r.content(|mut at, mut data| {
@@ -254,25 +256,32 @@ impl WindowsArchive {
                 let mut n = up_to(self.begins[e + 1]);
                 if at < until {
                     n = n.min(up_to(until));
-                    put(&data[..n])?;
+                    if keep {
+                        put(&data[..n])?;
+                    }
                 } else if at < look + TAR_BLOCK as u64 {
                     n = n.min(up_to(look + TAR_BLOCK as u64));
-                    header.extend_from_slice(&data[..n]);
+                    header.add_all(&data[..n]);
                     if header.len() == TAR_BLOCK {
                         look = 0;
-                        let global = header[156] == b'g';
+                        let kind = header[156];
+                        let global = kind == b'g';
                         if global && after_global {
-                            // not everybody takes two of them in a row
+                            // not everybody takes two of them for the same entry
                             return Err(refuse("This archive cannot be changed in this way."));
                         }
-                        if global || stays[e] {
+                        keep = global || stays[e];
+                        if keep {
                             put(&header)?;
-                            after_global = global;
                         }
-                        if global {
+                        if b"gxXKLNVA".contains(&kind) {
                             let size = tar_size(header[124..136].try_into().unwrap());
-                            until = at + n as u64 + size.next_multiple_of(TAR_BLOCK as u64);
+                            let size = size.checked_next_multiple_of(TAR_BLOCK as u64).unwrap_or(u64::MAX);
+                            until = (at + n as u64).saturating_add(size);
                             look = until;
+                            after_global |= global;
+                        } else if keep {
+                            after_global = false;
                         }
                         header.clear();
                     }
@@ -283,7 +292,7 @@ impl WindowsArchive {
                 data = &data[n..];
                 if at == self.begins[e + 1] {
                     e += 1;
-                    look = at;
+                    (look, until) = (at, 0);
                 }
             }
             Ok(true)
@@ -295,7 +304,7 @@ impl WindowsArchive {
     pub fn walk(&self, list: &Listing, wanted: &[bool], receiver: &mut dyn Receiver, stop: &StopToken) -> Res {
         let good = |b: bool| if b { Ok(()) } else { Err(Fault::Damaged) };
         let mut r = self.reader(stop)?;
-        let mut left = wanted.to_vec();
+        let mut left = heap::copy_of(wanted);
         for belongs in &self.catalog.belongs {
             good(r.next()?)?;
             let Belongs::To(i) = *belongs else { continue };
@@ -342,9 +351,9 @@ impl WindowsArchive {
             let mut to: Vec<u32> = Vec::new();
             let mut add = |e: u32| {
                 if let Belongs::To(i) = belongs[e as usize]
-                    && wanted[i as usize]
+                    && core::mem::replace(&mut wanted[i as usize], false)
                 {
-                    to.push(i);
+                    to.add(i);
                 }
             };
             add(entry);
@@ -376,7 +385,7 @@ impl WindowsArchive {
                 if end > at {
                     let part = &data[..(end - at) as usize];
                     if small {
-                        data_of_small.extend_from_slice(part);
+                        data_of_small.add_all(part);
                     } else {
                         for &i in &to {
                             // the target copies it, as nobody is sure of sizes here
@@ -405,7 +414,6 @@ impl WindowsArchive {
                     for b in &belongs[entry as usize + 1..] {
                         if let Belongs::To(i) = *b
                             && core::mem::replace(&mut wanted[i as usize], false)
-                            && !to.contains(&i)
                         {
                             outcome.refuse(i, (*e).clone())?;
                         }
@@ -421,6 +429,8 @@ impl WindowsArchive {
                 to.iter().try_for_each(|&i| outcome.close(i, good))?;
             }
         }
+        let mut lost = (0u32..).zip(&wanted).filter(|x| *x.1);
+        lost.try_for_each(|(i, _)| outcome.close(i, false))?;
         // whoever wants everything wants to know whether the checksum at the very end is right
         if all && limit.is_none() && self.damage.is_none() {
             while r.next()? {}
@@ -444,7 +454,7 @@ impl Kind for WindowsArchive {
         list.item(item).size != 0 || self.links_among[item as usize]
     }
     fn decode(&self, list: &Listing, request: Request) -> Res {
-        let mut wanted = vec![false; list.items.len()];
+        let mut wanted = heap::filled(false, list.items.len());
         for &i in &request.items {
             wanted[i as usize] = !list.item(i).folder && self.has_content(list, i);
         }

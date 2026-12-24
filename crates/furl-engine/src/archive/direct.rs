@@ -15,6 +15,7 @@ use crate::Level;
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
 use crate::base::hash::{HASH_LEAF, hash_leaf};
+use crate::base::heap::{self, Roomy};
 use crate::base::memory::{Arena, Stock, outside};
 use crate::base::per_thread::PerThread;
 use crate::base::pool::Priority;
@@ -88,7 +89,7 @@ impl Plan {
             let w = &self.works[i];
             let size = u64::from(w.piece.size);
             if self.tasks.len() == begin || self.tasks.last().is_some_and(|t| t.size + size > most) {
-                self.tasks.push(Task { way, lane, first: i, last: i, size: 0, left: 0, code: 0 });
+                self.tasks.add(Task { way, lane, first: i, last: i, size: 0, left: 0, code: 0 });
             }
             let code: u64 = w.regions.iter().map(|r| u64::from(r.size)).sum();
             let t = self.tasks.last_mut().unwrap();
@@ -110,10 +111,10 @@ impl Plan {
             *first += t.cost();
             *first
         };
-        let ends: Vec<u64> = self.tasks.iter().map(&mut end_of).collect();
-        let mut order: Vec<usize> = (0..self.tasks.len()).collect();
+        let ends: Vec<u64> = heap::gather(self.tasks.iter().map(&mut end_of));
+        let mut order: Vec<usize> = heap::gather(0..self.tasks.len());
         order.sort_by_key(|&i| ends[i]);
-        self.places = vec![0; order.len()];
+        self.places = heap::filled(0, order.len());
         for (place, i) in order.into_iter().enumerate() {
             self.places[i] = place;
         }
@@ -284,7 +285,7 @@ impl<'a> Direct<'a> {
                 (way, lane) = (now, into);
                 for w in &mut works[x.first..x.last] {
                     w.percent = x.percent;
-                    plan.works.push(core::mem::take(w));
+                    plan.works.add(core::mem::take(w));
                 }
             }
             close(&mut plan, way, lane, &mut first);
@@ -380,7 +381,7 @@ impl<'a> Direct<'a> {
                 Way::Stored => (self.store_as_it_is(t, own), Codec::Stored),
             }
         };
-        let pieces: Vec<Piece> = own.iter().map(|w| w.piece).collect();
+        let pieces: Vec<Piece> = heap::gather(own.iter().map(|w| w.piece));
         let block = Pieces::finish(codec, t.lane, pieces, &payload);
         self.p.job.done(t.size);
         self.p.sequence.put(slot, place, block, payload)
@@ -583,7 +584,7 @@ impl<'a> Direct<'a> {
         if done.is_empty() {
             return;
         }
-        let mut best = vec![(0, 0); done.len()]; // piece and size
+        let mut best = heap::filled((0, 0), done.len()); // piece and size
         for (i, w) in works.iter().enumerate() {
             let x = &w.piece;
             let begin = self.p.live.raw_at(x.offset);
@@ -669,7 +670,7 @@ impl<'a> Direct<'a> {
         } else {
             text = self.plan_text(&plain, survey);
         }
-        let mut done = vec![false; self.leaves.len()];
+        let mut done = heap::filled(false, self.leaves.len());
         self.assign_leaves(&mut text.works, HASH_LEAF as u32 / 2, &mut done);
         let mut blocks = text.tasks.len();
         let gap = text.tasks.is_empty();
@@ -710,7 +711,7 @@ impl<'a> Direct<'a> {
             let mut others = self.plan_binary(&binary, survey, if gap { Some(&mut begin_early) } else { None })?;
             drop(view);
             self.assign_leaves(&mut others.works, 0, &mut done);
-            let leaves: Vec<usize> = (0..done.len()).filter(|&i| !done[i]).collect();
+            let leaves: Vec<usize> = heap::gather((0..done.len()).filter(|&i| !done[i]));
             // Whoever finds nothing more to do gives its memory back. If that was left to the end, one thread would have to do
             // it for all of them.
             self.begin(UNKNOWN - (blocks + others.tasks.len() + leaves.len()) as i64);

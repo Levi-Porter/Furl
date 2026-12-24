@@ -24,6 +24,7 @@ pub use names::{lower, lower_wide, native, numbered, wide, wildcard_match};
 pub use scan::{Found, now, refresh_size, scan, size_and_time};
 
 use crate::base::Sent;
+use crate::base::heap;
 use crate::base::pool::{lock, wait};
 use crate::{Errc, Error, Result};
 
@@ -326,7 +327,7 @@ impl FrontToBack {
         }
         if s.busy || offset != s.next {
             // whoever is writing takes it along if it is its turn by then
-            let piece = if stays { Waiting::Stays(Sent(data)) } else { Waiting::Copy(data.to_vec()) };
+            let piece = if stays { Waiting::Stays(Sent(data)) } else { Waiting::Copy(heap::copy_of(data)) };
             s.waiting.insert(offset, piece);
             return Ok(());
         }

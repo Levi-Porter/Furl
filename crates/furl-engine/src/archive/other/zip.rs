@@ -9,6 +9,7 @@ use super::library::{FOLDER, KIND_MASK, LINK};
 use super::reader::decoded;
 use crate::StopToken;
 use crate::archive::io::File;
+use crate::base::heap::{self, Roomy};
 use crate::base::{Fault, Res};
 use crate::codec::deflate::{BitSource, Inflater, Portions};
 
@@ -154,7 +155,7 @@ impl ZipDirectory {
     pub fn read(file: &File) -> Option<Self> {
         let whole = file.size().ok()?;
         let read = |at: u64, n: usize| {
-            let mut bytes = vec![0; n];
+            let mut bytes = heap::filled(0, n);
             (file.read_at(at, &mut bytes).ok()? == n).then_some(bytes)
         };
         if whole < END_SIZE as u64 {
@@ -233,12 +234,12 @@ impl ZipDirectory {
                 return None;
             }
             at = record.end;
-            d.entries.push(ZipEntry { at: place + moved, end: 0, packed, size, record });
+            d.entries.add(ZipEntry { at: place + moved, end: 0, packed, size, record });
         }
         if d.entries.len() as u64 & most != count & most {
             return None; // many programs just let it overflow
         }
-        d.entries.sort_by_key(|x| x.at);
+        heap::sort_by_key(&mut d.entries, |x| x.at);
         for i in 0..d.entries.len() {
             let end = d.entries.get(i + 1).map_or(begin, |next| next.at);
             let x = &mut d.entries[i];
@@ -286,6 +287,7 @@ impl ZipFacts {
             // some kept the old name for old programs, and put the right one beside it
             if let Some([1, rest @ ..]) = extra_field(extra, UNICODE_NAME)
                 && let Some((crc, better)) = rest.split_first_chunk::<4>()
+                && !better.is_empty()
                 && u32::from_le_bytes(*crc) == crc32(0, raw)
             {
                 known = Some(String::from_utf8_lossy(better).into_owned());
@@ -374,7 +376,7 @@ pub fn unpack(
     // the local header and the beginning of the data in one go
     let all = entry.end - entry.at;
     let first = all.min(STEP as u64) as usize;
-    let mut buffer = vec![0; if first < STEP { first } else { STEP }];
+    let mut buffer = heap::filled(0, if first < STEP { first } else { STEP });
     let got = file.read_at(entry.at, &mut buffer)?;
     good(got == first && first >= LOCAL_SIZE && u32_at(&buffer, 0) == LOCAL)?;
     let begin = LOCAL_SIZE + size_at(&buffer, 26) + size_at(&buffer, 28);

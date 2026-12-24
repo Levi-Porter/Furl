@@ -13,6 +13,7 @@
 use core::arch::x86_64::*;
 
 use super::lzp::histogram;
+use crate::base::heap::{self, Roomy};
 use crate::base::pool::{Pool, Priority};
 use crate::base::{Buffer, Plain, Res, SLACK, likely, load, log2_floor, store, unlikely};
 
@@ -372,7 +373,7 @@ impl Dictionary {
                 let range = (r * PLACES).min(c.keys.len())..((r + 1) * PLACES).min(c.keys.len());
                 for (word, n) in c.keys[range.clone()].iter().zip(&c.counts[range]) {
                     if *n >= 2 {
-                        found.push((word.0, u64::from(*n) * u64::from(scale)));
+                        found.add((word.0, u64::from(*n) * u64::from(scale)));
                     }
                 }
             }
@@ -382,12 +383,12 @@ impl Dictionary {
                 let len = word.iter().position(|c| *c == 0).unwrap_or(16) as u32;
                 let count = same.iter().map(|x| x.1).sum::<u64>();
                 if count >= least && count * u64::from(len).wrapping_sub(1) >= 6 * least {
-                    out.push(Candidate { word, count, len });
+                    out.add(Candidate { word, count, len });
                 }
             }
             Ok(())
         })?;
-        let mut all: Vec<Candidate> = merged.concat();
+        let mut all: Vec<Candidate> = heap::joined(&merged);
 
         // code bytes: the rarest values; a used one is acceptable while its escapes cost next to nothing
         let mut order: [u8; 256] = core::array::from_fn(|i| i as u8);
@@ -447,16 +448,16 @@ impl Dictionary {
         self.code.clear();
         self.shape.clear();
         for (i, len) in self.len.iter().enumerate() {
-            self.shape.push(len | if is_letter(self.text[i].0[0]) { 0x80 } else { 0 });
+            self.shape.add(len | if is_letter(self.text[i].0[0]) { 0x80 } else { 0 });
             if i < self.single {
                 let c = self.codes[SPECIAL + i];
-                self.code.push(u32::from(c) | 1 << 16);
+                self.code.add(u32::from(c) | 1 << 16);
                 self.kind[usize::from(c)] = Kind::Token1;
                 self.base[usize::from(c)] = i as u16;
             } else {
                 let k = i - self.single;
                 let lead = self.codes[SPECIAL + self.single + (k >> 8)];
-                self.code.push(u32::from(lead) | (k as u32 & 255) << 8 | 2 << 16);
+                self.code.add(u32::from(lead) | (k as u32 & 255) << 8 | 2 << 16);
                 self.kind[usize::from(lead)] = Kind::Token2;
                 self.base[usize::from(lead)] = (self.single + (k & !255)) as u16;
             }
@@ -466,7 +467,7 @@ impl Dictionary {
     fn index_words(&mut self) {
         let bits = (log2_floor(self.len.len() as u32) + 2).max(8);
         self.table_shift = 32 - bits;
-        self.table = vec![0; 1 << bits];
+        self.table = heap::filled(0, 1 << bits);
         for i in 0..self.len.len() {
             let mut at = (unsafe { hash_word(self.text[i].vec()) } >> self.table_shift) as usize;
             while self.table[at] != 0 {
@@ -641,13 +642,13 @@ impl Dictionary {
                 let before = &self.text[i - 1].0[..usize::from(self.len[i - 1])];
                 s = w.iter().zip(before).take_while(|(a, b)| a == b).count();
             }
-            shared.push(s as u8);
-            lens.push((w.len() - s) as u8);
-            text.extend(&w[s..]);
+            shared.add(s as u8);
+            lens.add((w.len() - s) as u8);
+            text.add_all(&w[s..]);
         }
-        out.extend(shared);
-        out.extend(lens);
-        out.extend(text);
+        out.add_each(shared);
+        out.add_each(lens);
+        out.add_each(text);
         out
     }
 
@@ -689,7 +690,7 @@ impl Dictionary {
             before.0[s..s + l].copy_from_slice(&text[..l]);
             text = &text[l..];
             d.text[i] = before;
-            d.len.push((s + l) as u8);
+            d.len.add((s + l) as u8);
         }
         if !text.is_empty() {
             return None;

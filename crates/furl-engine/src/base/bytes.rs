@@ -1,4 +1,5 @@
 //! Reading and writing of the variable-length integers and columns that metadata is made of.
+use super::heap::Roomy;
 
 #[derive(Default)]
 pub struct ByteWriter {
@@ -9,7 +10,7 @@ impl ByteWriter {
         Self { out: Vec::new() }
     }
     pub fn byte(&mut self, v: u32) {
-        self.out.push(v as u8);
+        self.out.add(v as u8);
     }
     pub fn number(&mut self, mut v: u64) {
         while v >= 0x80 {
@@ -22,10 +23,10 @@ impl ByteWriter {
         self.number((v as u64) << 1 ^ (v >> 63) as u64);
     }
     pub fn fixed64(&mut self, v: u64) {
-        self.out.extend_from_slice(&v.to_le_bytes());
+        self.out.add_all(&v.to_le_bytes());
     }
     pub fn bytes(&mut self, b: &[u8]) {
-        self.out.extend_from_slice(b);
+        self.out.add_all(b);
     }
     pub fn sized(&mut self, b: &[u8]) {
         self.number(b.len() as u64);
