@@ -92,7 +92,12 @@ impl<'a> Vandal<'a> {
         let g = &mut x.groups[gi];
         let (start, raw_size) = (g.start, g.raw_size);
         let inside = |f: &&Item| !f.folder && f.size != 0 && f.start >= start && f.start + f.size <= start + raw_size;
-        match rng.below(14) {
+        let how = rng.below(14);
+        // nothing can be put behind files if contents lie there, and places count in another way
+        if matches!(how, 8 | 12 | 13) && g.held_end() != g.start + g.raw_size {
+            return;
+        }
+        match how {
             // a stored piece in two
             0 => {
                 for (bi, b) in g.blocks.iter_mut().enumerate() {
@@ -165,21 +170,24 @@ impl<'a> Vandal<'a> {
             // room between the groups, or before the first
             5 => {
                 let gap = 1 + rng.size(1 << 22) as u64;
+                let held = g.held;
                 for g in x.groups.iter_mut().filter(|g| g.start >= start) {
                     // what comes from before the gap is farther away now
-                    let from = g.start as i64;
-                    let mut far = g.repeats.iter_mut().filter(|c| c.is_far() && from + c.from < start as i64);
+                    let from = g.held as i64;
+                    let mut far = g.repeats.iter_mut().filter(|c| c.is_far() && from + c.from < held as i64);
                     far.by_ref().for_each(|c| c.from -= gap as i64);
-                    g.start += gap;
+                    (g.start, g.held) = (g.start + gap, g.held + gap);
                 }
                 x.items.iter_mut().filter(|f| f.start >= start && f.size != 0).for_each(|f| f.start += gap);
                 note(format!("a gap of {gap} before group {gi}"));
             }
             // the same group once more, with its files
             6 => {
-                let mut twin = Group { start: end, ..g.clone() };
+                let old = g.clone();
+                let held = x.groups.last().map_or(0, Group::held_end);
+                let mut twin = Group { start: end, held, ..old.clone() };
                 let far = twin.repeats.iter_mut().filter(|c| c.is_far());
-                far.for_each(|c| c.from -= (end - start) as i64);
+                far.for_each(|c| c.from -= (held - old.held) as i64);
                 let mut more: Vec<Item> = x.items.iter().filter(inside).cloned().collect();
                 for f in &mut more {
                     f.path = format!("twins/{gi}/{}", f.path);
@@ -225,7 +233,8 @@ impl<'a> Vandal<'a> {
             }
             // an empty group, or one without content
             9 => {
-                x.groups.push(Group { start: end + rng.below(3) as u64, ..Default::default() });
+                let held = g.held_end();
+                x.groups.push(Group { start: end + rng.below(3) as u64, held, ..Default::default() });
                 m.payloads.push(Vec::new());
                 note("an empty group");
             }
@@ -469,6 +478,9 @@ fn spoil_index(x: &mut Index, rng: &mut Rng) {
     }
 }
 fn spoil_group(g: &mut Group, kind: usize, rng: &mut Rng) {
+    if !g.remakes.is_empty() && rng.one_in(3) {
+        return spoil_remake(g, rng);
+    }
     if kind < 5 && !g.blocks.is_empty() {
         let bi = rng.below(g.blocks.len());
         note(format!("block {bi}"));
@@ -562,7 +574,9 @@ fn spoil_group(g: &mut Group, kind: usize, rng: &mut Rng) {
         }
         return;
     }
-    match rng.below(5) {
+    match rng.below(7) {
+        5 => odd_u64("held", &mut g.held, rng),
+        6 => odd_u64("opened", &mut g.opened, rng),
         0 => odd_u64("start", &mut g.start, rng),
         1 => odd_u64("raw size", &mut g.raw_size, rng),
         2 => odd_u64("at", &mut g.at, rng),
@@ -572,6 +586,48 @@ fn spoil_group(g: &mut Group, kind: usize, rng: &mut Rng) {
             let c = Repeat { to, from: 0, size: rng.below(3) as u64 };
             g.repeats.insert(rng.below(g.repeats.len() + 1), c);
             note("a new copy");
+        }
+    }
+}
+
+fn spoil_remake(g: &mut Group, rng: &mut Rng) {
+    let i = rng.below(g.remakes.len());
+    note(format!("what is made again {i}"));
+    let other = rng.pick(&g.remakes).clone();
+    let (raw_size, whole) = (g.raw_size, g.raw_size.wrapping_add(g.opened));
+    let x = &mut g.remakes[i];
+    match rng.below(12) {
+        0 => odd_u64("to", &mut x.to, rng),
+        1 => odd_u64("size", &mut x.size, rng),
+        2 => odd_u64("from", &mut x.from, rng),
+        3 => odd_u64("content", &mut x.content, rng),
+        4 => odd_u64("window", &mut x.window, rng),
+        5 => odd_u64("size of the notes", &mut x.notes_size, rng),
+        6 => {
+            x.slices.push(rng.size(100_000) as u32);
+            note("another slice");
+        }
+        7 if !x.slices.is_empty() => {
+            let at = rng.below(x.slices.len());
+            odd_u32("slice", &mut x.slices[at], rng);
+        }
+        8 => {
+            g.remakes.push(other);
+            note("twice");
+        }
+        9 => {
+            g.remakes.remove(i);
+            note("removed");
+        }
+        // somebody copies from there
+        10 if x.to < whole => {
+            let c = Repeat { to: whole - 1, from: x.to as i64, size: 1 };
+            g.repeats.push(c);
+            note("a copy of what is made again");
+        }
+        _ => {
+            (x.from, x.window) = (raw_size, 0);
+            note("from the first content");
         }
     }
 }

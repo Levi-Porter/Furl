@@ -36,7 +36,7 @@ use furl_engine::archive::io;
 use furl_engine::archive::read::KEEP_AT_MOST;
 use furl_engine::base::memory;
 use furl_tests::handmade::program;
-use furl_tests::{Content, Kind, Rng, SmallGroups};
+use furl_tests::{Content, Kind, Packer, Rng, SmallGroups, Wrap};
 
 use desk::{Desk, Expected};
 use model::{Base, NewFile, honestly, make_base, unlikely, write};
@@ -81,6 +81,8 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
         of("mixed, stored", 10, 50_000, &all, Store),
         of("many", 120, 3_000, &all, Balanced),
         of("encrypted", 8, 60_000, &all, Balanced),
+        of("packed files", 10, 120_000, &[Packed, Packed, Text, Table], Balanced),
+        of("packed files, smallest", 8, 200_000, &[Packed], Maximum),
     ];
     let mut holes = files(8, 80_000, &[Text, Code, Table, Program, Random]);
     (holes[3].locked, holes[6].locked) = (true, true);
@@ -100,12 +102,25 @@ fn bases(c: &mut Content, rng: &mut Rng) -> (Vec<Base>, usize) {
             versions.push(NewFile::new(format!("version {version}/file {i}.dat"), b));
         }
     }
+    // the same files once more, but packed as in a ZIP file
+    let mut with_packed = versions.clone();
+    for (i, f) in versions.iter().enumerate().step_by(3) {
+        let stream = Packer::usual(i % 5).pack(&f.data, rng);
+        with_packed.push(NewFile::new(format!("packed {i}.dat"), Wrap::Zip.around(&stream, &f.data, rng)));
+    }
     let small_groups = SmallGroups::of(1);
     list.push(make_base("versions", &versions, Balanced, ""));
     list.push(make_base("versions, fast", &versions, Fast, ""));
     list.push(make_base("versions, smallest", &versions, Maximum, "secret"));
     drop(small_groups);
-    for b in &list[list.len() - 3..] {
+    let small_groups = SmallGroups::of(2);
+    list.push(make_base("versions, packed as well", &with_packed, Maximum, ""));
+    drop(small_groups);
+    for b in list.iter().filter(|b| b.name.starts_with("packed") || b.name.ends_with("as well")) {
+        let again: usize = b.model.index.groups.iter().map(|g| g.remakes.len()).sum();
+        watch::check(again != 0, format!("only {again} streams of \"{}\" are made again", b.name));
+    }
+    for b in &list[list.len() - 4..] {
         let far = b.model.index.groups.iter().filter(|g| g.far_copies().next().is_some()).count();
         watch::check(far >= 2, format!("only {far} groups of \"{}\" copy from others", b.name));
     }

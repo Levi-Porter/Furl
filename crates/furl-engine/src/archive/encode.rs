@@ -10,7 +10,7 @@ use super::repeats::{Reach, RepeatFinder, Ways};
 use super::thorough::{encode_thoroughly, store_all};
 use crate::Level;
 use crate::base::aside::Aside;
-use crate::base::heap::Roomy;
+use crate::base::heap::{self, Roomy};
 use crate::base::{Res, trace};
 use crate::codec::text::words::Dictionary;
 
@@ -22,6 +22,7 @@ pub fn encode_group(
     level: Level, job: Job, sink: BlockSink,
 ) -> Res<Group> {
     let (raw, owner, view) = (from.bytes, from.owner.take().unwrap(), from.view.take());
+    let remakes = core::mem::take(&mut from.remakes);
     let from = &from;
     let size = raw.len() as u64;
     let sequence = Sequence::new(sink, job.pool);
@@ -44,12 +45,17 @@ pub fn encode_group(
             text: if one_stream { Reach::ONE_STREAM } else { Reach::SMALL_BLOCKS },
             other: if from.thorough { Reach::EVERYTHING } else { Reach::ALONE },
         };
+        // nobody else copies to or from there
+        let mut closed: Vec<Repeat> = heap::list(far.len() + from.holes.len());
+        closed.extend_from_slice(far);
+        closed.extend_from_slice(from.holes);
+        closed.sort_unstable_by_key(|r| r.to);
         let mut found = match repeats {
-            Some(x) => unsafe { x.find(raw, files, survey, ways, far, job.pool) }?,
+            Some(x) => unsafe { x.find(raw, files, survey, ways, &closed, job.pool) }?,
             None => Repeats::default(),
         };
-        if !far.is_empty() {
-            found.taken.add_all(far);
+        if !closed.is_empty() {
+            found.taken.add_all(&closed);
             found.taken.sort_unstable_by_key(|r| r.to);
         }
         job.done(found.taken.iter().map(|r| r.size).sum());
@@ -85,5 +91,6 @@ pub fn encode_group(
         Ok(copies)
     })?;
     let (blocks, packed) = sequence.into_blocks();
-    Ok(Group { start: 0, raw_size: size, at: 0, size: packed, blocks, repeats: copies })
+    let (raw_size, opened) = (size - from.opened, from.opened);
+    Ok(Group { raw_size, opened, size: packed, blocks, repeats: copies, remakes, ..Default::default() })
 }

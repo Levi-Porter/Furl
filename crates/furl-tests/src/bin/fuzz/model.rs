@@ -8,7 +8,7 @@ use furl_engine::archive::container::{Container, HEADER_SIZE, Header, INDEX_CONT
 use furl_engine::archive::crypto::Cipher;
 use furl_engine::archive::decode::unpack_small;
 use furl_engine::archive::group::{IN_PARTS, pack_small};
-use furl_engine::archive::index::{Block, Codec, Group, Index, Item, Lane, Piece};
+use furl_engine::archive::index::{Block, Codec, Group, Index, Item, Lane, Piece, version_for};
 use furl_engine::archive::pieces::{part_begin, sorted_payload};
 use furl_engine::base::Buffer;
 use furl_engine::base::bytes::{ByteReader, ByteWriter};
@@ -187,6 +187,10 @@ impl Model {
     }
     /// Makes positions, sizes and checksums of all blocks agree with their payloads.
     fn settle(&mut self) {
+        if self.index.groups.iter().all(|g| g.opened == 0) {
+            // as in all versions of the format before the third one
+            self.index.groups.iter_mut().for_each(|g| g.held = g.start);
+        }
         let mut at = HEADER_SIZE as u64;
         for (group, payloads) in self.index.groups.iter_mut().zip(&self.payloads) {
             group.at = at;
@@ -202,7 +206,7 @@ impl Model {
     }
     fn groups_as_bytes(&self) -> Bytes {
         let mut w = ByteWriter::new();
-        self.index.serialize_groups(&mut w, Header::version_for(&self.index.groups));
+        self.index.serialize_groups(&mut w, version_for(&self.index.groups));
         w.into_data()
     }
 }
@@ -222,7 +226,7 @@ pub fn write(m: &mut Model, lie: &mut dyn FnMut(Part)) -> Bytes {
     m.settle();
     lie(Part::Index(&mut m.index));
     // few rounds are enough for us
-    let version = Header::version_for(&m.index.groups);
+    let version = version_for(&m.index.groups);
     let mut h = Header { version, encrypted: !m.password.is_empty(), rounds: 3, ..Default::default() };
     let cipher = h.encrypted.then(|| Cipher::new(&m.password, &h.salt, h.rounds).unwrap());
     let mut file = vec![0; HEADER_SIZE];
@@ -300,6 +304,7 @@ pub struct Base {
     /// What the payloads unpack to: text before the sort, the stream of a lane, words.
     pub insides: Vec<Vec<Bytes>>,
 }
+#[derive(Clone)]
 pub struct NewFile {
     /// A folder if it ends with a slash.
     pub name: String,
@@ -410,10 +415,11 @@ fn inside(k: &Block, payload: &[u8], stream: &mut Bytes) -> Bytes {
 /// Something that `create()` would never make but that is right: pieces all over the place, blocks that refer to each other
 /// in every way, copies of copies. It has to come out as the plainest reading of the format says, whole or in parts.
 pub mod unlikely {
-    use furl_engine::archive::index::{REPEATS, REVERSED, Repeat};
+    use furl_engine::archive::index::{BETWEEN, REPEATS, REVERSED, Remake, Repeat};
     use furl_engine::codec::quick::odd::odd_block;
+    use furl_engine::codec::replay::{follow, note as take_notes};
     use furl_engine::codec::text::lzp;
-    use furl_tests::Content;
+    use furl_tests::{Content, Packer};
 
     use super::*;
 
@@ -426,7 +432,7 @@ pub mod unlikely {
 
     /// A group that later ones copy from.
     struct Before {
-        start: u64,
+        held: u64,
         raw: Bytes,
         /// What comes from another group, or is not there: nobody may take that.
         barred: Vec<(usize, usize)>,
@@ -435,18 +441,27 @@ pub mod unlikely {
     pub fn make(content: &mut Content, rng: &mut Rng) -> Model {
         let mut m = Model::default();
         let mut start = if rng.one_in(2) { 0 } else { rng.below(5000) as u64 };
+        let mut held = start;
         let mut before = Vec::new();
         let most = if rng.one_in(3) { 6 } else { 2 };
+        let with_streams = rng.one_in(2);
         for _ in 0..1 + rng.below(most) {
-            let mut g = Group { start, ..Default::default() };
+            let mut g = Group { start, held, ..Default::default() };
             let mut payloads = Vec::new();
             let live = add_blocks(&mut g, &mut payloads, content, rng);
-            let raw = add_copies(&mut g, &live, &before, rng);
-            start += (raw.len() + rng.below(3)) as u64;
-            add_files(&g, &raw, &mut m.index.items, rng);
-            let elsewhere = g.repeats.iter().filter(|r| r.is_hole() || r.is_far());
+            let mut raw = add_copies(&mut g, &live, &before, rng);
+            if with_streams && rng.one_in(2) {
+                add_streams(&mut g, &mut payloads, live.len() as u64, &mut raw, content, rng);
+            }
+            // both count the same as long as nothing has been opened
+            let (gap, is_same) = (rng.below(3) as u64, held == start && g.opened == 0);
+            start += g.raw_size + gap;
+            held += raw.len() as u64 + if is_same { gap } else { rng.below(3) as u64 };
+            add_files(&g, &raw[..g.raw_size as usize], &mut m.index.items, rng);
+            let remade = g.remakes.iter().flat_map(Remake::holes);
+            let elsewhere = g.repeats.iter().filter(|r| r.is_hole() || r.is_far()).copied().chain(remade);
             let barred = elsewhere.map(|r| (r.to as usize, r.end() as usize)).collect();
-            before.push(Before { start: g.start, raw, barred });
+            before.push(Before { held: g.held, raw, barred });
             m.index.groups.push(g);
             m.payloads.push(payloads);
         }
@@ -577,7 +592,7 @@ pub mod unlikely {
                 let n = size.min(b.raw.len());
                 let from = rng.below(b.raw.len() - n + 1);
                 if free(&b.barred, from, n) {
-                    let distance = g.start + to as u64 - (b.start + from as u64);
+                    let distance = g.held + to as u64 - (b.held + from as u64);
                     g.repeats.push(Repeat { to: to as u64, from: to as i64 - distance as i64, size: n as u64 });
                     raw.extend_from_slice(&b.raw[from..from + n]);
                     far.push((to, to + n));
@@ -601,6 +616,97 @@ pub mod unlikely {
         }
         g.raw_size = raw.len() as u64;
         raw
+    }
+    /// Streams of DEFLATE that are made again: their bytes behind the files, some of them in slices, and behind that contents and
+    /// notes. `live`: so many bytes come from blocks already. What does not come from a copy gets a block of its own.
+    fn add_streams(
+        g: &mut Group, payloads: &mut Vec<Bytes>, live: u64, raw: &mut Bytes, content: &mut Content, rng: &mut Rng,
+    ) {
+        let far: Vec<(u64, u64)> = g.repeats.iter().filter(|r| r.is_far()).map(|r| (r.to, r.end())).collect();
+        // what blocks have to bring: between the bytes of files, of contents, and all notes
+        let (mut own, mut own_contents, mut notes) = (Bytes::new(), Bytes::new(), Bytes::new());
+        let (mut contents, mut copies) = (Bytes::new(), Vec::new());
+        let files = raw.len();
+        for _ in 0..1 + rng.below(4) {
+            let n = 1 + rng.size(60_000);
+            let mut from = None;
+            let mut data = content.any(n);
+            if rng.one_in(3) && files != 0 {
+                // the same as something that is there already
+                let n = n.min(files);
+                let at = rng.below(files - n + 1);
+                if far.iter().all(|x| (at + n) as u64 <= x.0 || x.1 <= at as u64) {
+                    (from, data) = (Some(at), raw[at..at + n].to_vec());
+                }
+            }
+            let stream = Packer::any(rng).pack(&data, rng);
+            let size = *rng.pick(&[2000, 20_000, u64::MAX]);
+            let (units, _) = follow([&stream, &[]], 0, &[], size, u64::MAX);
+            let at = contents.len() as u64;
+            for (i, u) in units.iter().enumerate() {
+                let bytes = u.bytes();
+                let bytes = &stream[bytes.start as usize..bytes.end as usize];
+                let mut same = vec![0; u.size as usize];
+                let made = take_notes(&stream, u, &mut same, &mut 0, i % 2 != 0).filter(|_| !bytes.is_empty());
+                let to = raw.len() as u64;
+                let Some(made) = made else {
+                    raw.extend(bytes);
+                    own.extend(bytes);
+                    continue;
+                };
+                let mut x = Remake {
+                    to,
+                    size: bytes.len() as u64,
+                    from: at + u.at,
+                    content: u.size,
+                    window: u.window.len() as u64,
+                    notes_size: made.len() as u64,
+                    ..Default::default()
+                };
+                let mut left = bytes;
+                while rng.one_in(3) && left.len() > 1 {
+                    let n = 1 + rng.below((left.len() - 1).min(5000));
+                    let between: Bytes = (0..BETWEEN).map(|_| rng.number() as u8).collect();
+                    raw.extend(left.split_off(..n).unwrap());
+                    raw.extend(&between);
+                    own.extend(between);
+                    x.slices.push(n as u32);
+                }
+                raw.extend(left);
+                notes.extend(made);
+                g.remakes.push(x);
+            }
+            match from {
+                Some(from) => copies.push(Repeat { to: at, from: from as i64, size: data.len() as u64 }),
+                None => own_contents.extend(&data),
+            }
+            contents.extend(data);
+        }
+        if g.remakes.is_empty() {
+            // nothing but bytes that lie behind the others
+            contents.clear();
+            own_contents.clear();
+            copies.clear();
+        }
+        g.raw_size = raw.len() as u64;
+        g.opened = (contents.len() + notes.len()) as u64;
+        g.remakes.iter_mut().for_each(|x| x.from += g.raw_size);
+        g.repeats.extend(copies.iter().map(|c| Repeat { to: c.to + g.raw_size, ..*c }));
+        raw.extend(contents);
+        raw.extend(&notes);
+        own.extend(own_contents);
+        own.extend(notes);
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        while at < own.len() {
+            let n = 1 + rng.below((own.len() - at).min(100_000));
+            pieces.push(piece(live + at as u64, n as u32, n as u32, 0));
+            at += n;
+        }
+        if !own.is_empty() {
+            g.blocks.push(block_of(Codec::Stored, *rng.pick(&Lane::ALL), pieces));
+            payloads.push(own);
+        }
     }
     /// Files anywhere but over holes. Some bytes belong to nobody.
     fn add_files(g: &Group, raw: &[u8], items: &mut Vec<Item>, rng: &mut Rng) {

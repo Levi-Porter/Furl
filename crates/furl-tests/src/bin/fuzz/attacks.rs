@@ -8,7 +8,7 @@ use std::{panic, ptr, thread};
 
 use furl_engine::archive::container::Header;
 use furl_engine::archive::group::PATIENCE;
-use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Repeat, WORDS};
+use furl_engine::archive::index::{CODE, Codec, Group, Index, Item, Lane, REPEATS, Remake, Repeat, WORDS};
 use furl_engine::archive::io::{self, Mapping};
 use furl_engine::archive::program::settings_of;
 use furl_engine::archive::read::KEEP_AT_MOST;
@@ -17,10 +17,10 @@ use furl_engine::base::hash::{HASH_LEAF, hash_bytes, hash_combine, hash_leaf};
 use furl_engine::base::pool::{Pool, Priority, attempt as attempt_to};
 use furl_engine::base::{SLACK, memory};
 use furl_engine::codec::lz::Sequence;
-use furl_engine::codec::{bwt, lz};
+use furl_engine::codec::{bwt, lz, replay};
 use furl_engine::*;
 use furl_tests::handmade::{Member, entry, gzip, member, program, seven_zip, tar, zip};
-use furl_tests::{Content, Kind, Quietly, Rng, SmallGroups, change, hard_content, input, make, open_with};
+use furl_tests::{Content, Kind, Packer, Quietly, Rng, SmallGroups, change, hard_content, input, make, open_with};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateHardLinkW, CreateSymbolicLinkW, FILE_SHARE_READ, GetDiskFreeSpaceExW, LOCKFILE_EXCLUSIVE_LOCK,
@@ -277,6 +277,86 @@ fn everybody_wants_something() -> Attack {
         m.payloads.push(m.payloads[0].clone());
     }
     attack(m, GOOD)
+}
+/// A group with a stream that is made again as its file, and behind that a hundred other bytes. Then its content and notes.
+fn made_again(content: &[u8], manner: usize) -> Model {
+    let mut rng = Rng::from(1);
+    let stream = Packer::usual(manner).pack(content, &mut rng);
+    let (units, _) = replay::follow([&stream, &[]], 0, &[], u64::MAX, u64::MAX);
+    let mut same = vec![0; content.len()];
+    let notes =
+        replay::note(&stream, &units[0], &mut same, &mut { manner }, true).expect("a usual stream stays closed");
+    let more = pattern(100);
+    let (size, raw_size) = (stream.len() as u64, stream.len() as u64 + 100);
+    let whole = [&more[..], content, &notes].concat();
+    let opened = (content.len() + notes.len()) as u64;
+    let mut g = Group { raw_size, opened, ..Default::default() };
+    let (content, notes_size) = (content.len() as u64, notes.len() as u64);
+    g.remakes.push(Remake { size, from: raw_size, content, notes_size, ..Default::default() });
+    let n = whole.len() as u32;
+    g.blocks.push(block_of(Codec::Stored, Lane::Stored, vec![piece(0, n, n, 0)]));
+    let items = vec![file_item("stream", 0, &stream), file_item("more", size, &more)];
+    let index = Index { groups: vec![g], items, ..Default::default() };
+    Model { index, payloads: vec![vec![whole]], ..Default::default() }
+}
+/// Another file of a hundred bytes that is a copy of what the first group has at `from`, in the same group or in the next one.
+fn copy_of_made_again(from: u64, in_next: bool, expected: Expected) -> Attack {
+    let content = pattern(5000);
+    let mut m = made_again(&content, 0);
+    let first = m.index.groups[0].clone();
+    let all = [&vec![0; first.remakes[0].size as usize][..], &m.payloads[0][0]].concat();
+    let copied = &all[from as usize..][..100];
+    if in_next {
+        let (start, held) = (first.raw_size, first.held_end());
+        let c = Repeat { to: 0, from: from as i64 - held as i64, size: 100 };
+        m.index.groups.push(Group { start, held, raw_size: 100, repeats: vec![c], ..Default::default() });
+        m.payloads.push(Vec::new());
+        m.index.items.push(file_item("copied", start, copied));
+    } else {
+        // behind the other bytes, so contents and notes move
+        let g = &mut m.index.groups[0];
+        g.repeats.push(Repeat { to: g.raw_size, from: from as i64, size: 100 });
+        g.raw_size += 100;
+        g.remakes[0].from += 100;
+        m.index.items.push(file_item("copied", first.raw_size, copied));
+    }
+    attack(m, expected)
+}
+/// The window of the first stream would begin in front of all contents, or it has more content than there is.
+fn stream_out_of_bounds(change: fn(&mut Remake)) -> Attack {
+    let mut m = made_again(&pattern(5000), 0);
+    change(&mut m.index.groups[0].remakes[0]);
+    attack(m, REFUSED)
+}
+/// Content for which the most thorough packer has to look at as many places as anybody is ready to. Two letters by chance make
+/// every place a candidate, and copies make much of a little.
+fn slow_stream() -> Attack {
+    const SOME: u64 = 40_000;
+    const TIMES: u32 = 8;
+    let mut rng = Rng::from(1);
+    let mut m = made_again(&pattern(5000), 0);
+    let size = SOME << TIMES;
+    let mut notes = ByteWriter::new();
+    // a thorough manner, all of the stream, one block with the usual codes that is the last one, enough tokens, all as foretold
+    notes.byte(1);
+    notes.byte(8);
+    notes.number(1);
+    notes.byte(1 | 4);
+    notes.number(size);
+    notes.number(0);
+    let mut own = m.payloads[0][0][..100].to_vec();
+    own.extend((0..SOME).map(|_| b"ab"[rng.below(2)]));
+    own.extend(notes.data());
+    let g = &mut m.index.groups[0];
+    let begin = g.raw_size;
+    g.repeats = (0..TIMES).map(|k| Repeat { to: begin + (SOME << k), from: begin as i64, size: SOME << k }).collect();
+    let notes_size = notes.data().len() as u64;
+    g.opened = size + notes_size;
+    (g.remakes[0].content, g.remakes[0].notes_size) = (size, notes_size);
+    let n = own.len() as u32;
+    g.blocks[0].pieces = vec![piece(0, n, n, 0)];
+    m.payloads[0][0] = own;
+    attack(m, ANYTHING)
 }
 fn petabyte() -> Attack {
     let mut m = one_file(1000);
@@ -702,6 +782,7 @@ fn unreadable(desk: &Desk, rng: &mut Rng) {
             let size = 1 + rng.size(300_000);
             parts.push(c.any(size));
         }
+        parts.push(c.make(Kind::Packed, 300_000));
         if round % 5 == 0 {
             parts.push(c.make(Kind::Random, 5_000_000)); // read in several slices
         }
@@ -801,7 +882,7 @@ fn busy_files(desk: &Desk, rng: &mut Rng) {
     let folder = Inputs::new(desk);
     let mut c = Content::new("busy");
     c.rng = Rng::from(rng.number());
-    let data = c.make(Kind::Table, 6_000_000);
+    let data = [c.make(Kind::Table, 3_000_000), c.make(Kind::Packed, 3_000_000)].concat();
     for name in ["changing", "shrinking", "growing", "coming and going"] {
         save_file(&folder.join(name), &data);
     }
@@ -843,12 +924,12 @@ fn busy_files(desk: &Desk, rng: &mut Rng) {
         });
         let before = story();
         let start = Instant::now();
-        for round in 0.. {
+        for round in 0usize.. {
             if start.elapsed().as_secs() >= 8 || enough(start, 0.7) {
                 break;
             }
             begin_story(&format!("{before}; round {round}"));
-            let level = if round % 4 < 3 { Level::Fast } else { Level::Maximum };
+            let level = [Level::Fast, Level::Balanced, Level::Fast, Level::Maximum][round % 4];
             let o = CreateOptions { level, threads: options().threads, ..Default::default() };
             let made = {
                 let _unmapped = Unmapped::if_(round % 2 != 0);
@@ -1069,6 +1150,7 @@ fn no_memory(desk: &Desk, rng: &mut Rng) {
         ("song.wav", Kind::Sound),
         ("noise", Kind::Random),
         ("photo", Kind::Dense),
+        ("packed.zip", Kind::Packed),
     ] {
         save_file(&folder.join(name), &c.make(kind, 1_200_000));
     }
@@ -1135,7 +1217,7 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
         // One big file, which is packed from where it lies and extracted into its place, in several parts. Some of it
         // repeats what came long before.
         let kinds = [Kind::Text, Kind::Code, Kind::Table, Kind::Program, Kind::Sound, Kind::Random, Kind::Dense];
-        let part: Bytes = kinds.iter().flat_map(|k| c.make(*k, 500_000)).collect();
+        let part: Bytes = kinds.iter().chain(&[Kind::Packed]).flat_map(|k| c.make(*k, 500_000)).collect();
         files.insert("in/all".into(), part.repeat(3));
     } else {
         for (name, kind, size) in [
@@ -1146,6 +1228,7 @@ fn failing_system(desk: &Desk, rng: &mut Rng, archive: &str, alone: bool) {
             ("deep/song.wav", Kind::Sound, 300_000),
             ("deep/noise", Kind::Random, 300_000),
             ("photo", Kind::Dense, 700_000),
+            ("packed.zip", Kind::Packed, 400_000),
         ] {
             files.insert(format!("in/{name}"), c.make(kind, size));
         }
@@ -1437,7 +1520,7 @@ use How::{Archive as A, ByHand as H};
 /// The slow ones are not for the quick run.
 const SLOW: bool = true;
 #[rustfmt::skip]
-const ATTACKS: [(&str, How, bool); 51] = [
+const ATTACKS: [(&str, How, bool); 61] = [
     ("an index of no bytes", A(no_index), false),
     ("an index of two empty halves", A(empty_halves), false),
     ("a dictionary of no bytes", A(no_dictionary), false),
@@ -1488,6 +1571,16 @@ const ATTACKS: [(&str, How, bool); 51] = [
     ("a copy within a group of one from another", A(from_what_was_copied), false),
     ("a copy from before everything", A(|| from_elsewhere(u64::MAX, 100, &[], REFUSED)), false),
     ("everybody wants something of everybody", A(everybody_wants_something), false),
+    ("a stream that is made again", A(|| attack(made_again(&pattern(5000), 0), GOOD_IN_ALL_WAYS)), false),
+    ("a copy of content and other bytes", A(|| copy_of_made_again(made_again(&pattern(5000), 0).index.groups[0].raw_size - 50, true, GOOD_IN_ALL_WAYS)), false),
+    ("a copy of bytes behind a stream", A(|| copy_of_made_again(made_again(&pattern(5000), 0).index.groups[0].raw_size - 100, false, GOOD_IN_ALL_WAYS)), false),
+    ("a copy of what is made again", A(|| copy_of_made_again(0, false, REFUSED)), false),
+    ("a copy of what is made again in another group", A(|| copy_of_made_again(10, true, REFUSED)), false),
+    ("a stream with a window from nowhere", A(|| stream_out_of_bounds(|x| x.window = 1)), false),
+    ("a stream with content behind the end", A(|| stream_out_of_bounds(|x| x.content += 1 << 20)), false),
+    ("a stream with more notes than there are", A(|| stream_out_of_bounds(|x| x.notes_size += 1 << 20)), false),
+    ("a stream in slices that are longer than itself", A(|| stream_out_of_bounds(|x| x.slices = vec![1 << 20])), false),
+    ("a stream that takes as long as it may", A(slow_stream), false),
     ("a broken program in front", H(broken_programs), false),
 ];
 

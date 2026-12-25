@@ -261,7 +261,9 @@ fn small(s: &Stage) {
     s.resize(s.app.small_size());
 }
 fn unpacking(s: &Stage, name: &str) {
-    s.app.unpack_itself(&std::env::temp_dir().join(name), Wishes::default());
+    // the folder that it would suggest here has the name of whoever makes the picture in it
+    let folder = std::path::Path::new("D:\\Downloads").join(name.split('.').next().unwrap());
+    s.app.unpack_itself(&std::env::temp_dir().join(name), Wishes { folder: Some(folder), ..Default::default() });
     s.wait_for(|| s.app.view_as::<UnfurlView>().is_some() || s.app.ui.modal());
     s.resize(s.app.small_size());
     s.advance(0.6);

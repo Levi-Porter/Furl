@@ -1,15 +1,15 @@
 """Fair comparison of Furl, 7-Zip and zstd on the same input: size, time to pack and to unpack, memory.
 
-    python bench/compare.py [-n RUNS] [--slow] [--quick] [--cores N] [--furl PATH] [--7z PATH] [--zstd PATH] [--out table.md] input...
+    python bench/compare.py [-n RUNS] [--slow] [--quick] [--cores N] [--furl PATH] [--7z PATH] [--zstd PATH] [--out table.md] [--json FILE] input...
 
 Inputs are files or folders. zstd only knows single files, so for a folder it works together with the tar.exe of Windows, connected
 by a pipe: tar | zstd to pack, zstd | tar to unpack. The tools take turns, run one at a time a little above normal priority (tools/benchlock.py), read from and
 write to the same disk, and everything unpacked is compared with the original. Files are in the system's cache for all
 of them. The best and the middle one of all runs are shown; slow settings run less often. --slow adds the strongest
 settings of the other tools, --quick leaves out all slow ones. --cores gives every tool only so many cores, with both of
-their threads.
+their threads. --json brings a file with the numbers up to date, from which bench/chart.py draws the chart in the README.
 """
-import argparse, ctypes, filecmp, os, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, ctypes, filecmp, json, os, shutil, statistics, subprocess, sys, tempfile, time
 from ctypes import wintypes
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
@@ -75,6 +75,32 @@ def same(a, b):
     return all(same(os.path.join(a, d), os.path.join(b, d)) for d in c.common_dirs)
 
 
+def processors():
+    """How many this script and all that it starts may use. Others can limit that, and Python does not notice."""
+    ours, all_of_them = ctypes.c_size_t(), ctypes.c_size_t()
+    k32 = benchlock.k32
+    k32.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p]
+    k32.GetProcessAffinityMask(k32.GetCurrentProcess(), ctypes.byref(ours), ctypes.byref(all_of_them))
+    return ours.value.bit_count()
+
+
+def write_down(path, name, raw, files, results, o):
+    """The numbers of one input, in place of older ones."""
+    everything = {"inputs": {}}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            everything = json.load(f)
+    version = subprocess.run([o.furl, "--version"], capture_output=True, text=True).stdout.strip()
+    rounded = lambda times: [round(min(times), 3), round(statistics.median(times), 3)]
+    everything["inputs"][name] = dict(
+        bytes=raw, files=files, furl=version, day=time.strftime("%Y-%m-%d"), threads=processors(),
+        tools={tool: dict(size=r["size"], pack=rounded(r["pack"]), unpack=rounded(r["unpack"]), memory=[round(r["memory"] / 1e6), round(r["memory_x"] / 1e6)],
+                          runs=len(r["pack"])) for tool, r in results.items()})
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(everything, f, indent=1)
+        f.write("\n")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,6 +114,7 @@ def main():
     a.add_argument("--zstd", default=shutil.which("zstd") or "")
     a.add_argument("--work", default=tempfile.gettempdir())
     a.add_argument("--out")
+    a.add_argument("--json")
     o = a.parse_args()
     benchlock.normal_io_priority()
     if o.cores:  # inherited by everything that is started from here
@@ -120,6 +147,7 @@ def main():
         source = os.path.abspath(source)
         raw, files = size_of(source)
         work = tempfile.mkdtemp(prefix="furl-compare-", dir=o.work)
+        before = processors()
         try:
             results = {}
             for name, (pack, unpack, end), share in tools:
@@ -156,6 +184,10 @@ def main():
                              f"{u:.3f} / {statistics.median(r['unpack']):.3f} s | {raw / u / 1e6:,.0f} | {r['memory'] / 1e6:,.0f} / {r['memory_x'] / 1e6:,.0f} MB |")
             lines.append("")
             print("\n".join(lines[-len(results) - 5:]), flush=True)
+            if processors() != before:
+                print(f"NOT VALID: first there were {before} processors, then {processors()}", flush=True)
+            elif o.json:
+                write_down(o.json, os.path.basename(source), raw, files, results, o)
         finally:
             shutil.rmtree(work, ignore_errors=True)
     if o.out:

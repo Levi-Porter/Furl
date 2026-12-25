@@ -10,9 +10,14 @@ use crate::{Phase, Progress, ProgressFn};
 pub struct Status {
     pub bytes_total: AtomicU64,
     pub bytes_done: AtomicU64,
+    /// How much of `bytes_total` nobody knows of: what has been opened in files. It takes its time, but the numbers that people get to
+    /// see are about their files.
+    pub bytes_opened: AtomicU64,
     pub bytes_packed: AtomicU64,
     pub files_total: AtomicU32,
     pub files_done: AtomicU32,
+    /// The most that has been reported: it never becomes less.
+    seen: AtomicU64,
     phase: Mutex<Phase>,
     current: Mutex<String>,
     start: Instant,
@@ -22,6 +27,8 @@ impl Status {
         Self {
             bytes_total: AtomicU64::new(0),
             bytes_done: AtomicU64::new(0),
+            bytes_opened: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
             bytes_packed: AtomicU64::new(0),
             files_total: AtomicU32::new(0),
             files_done: AtomicU32::new(0),
@@ -45,10 +52,18 @@ impl Status {
     pub fn progress(&self) -> Progress {
         let bytes_total = self.bytes_total.load(Ordering::Relaxed);
         let most = if bytes_total != 0 { bytes_total } else { u64::MAX };
+        let all = bytes_total + self.bytes_opened.load(Ordering::Relaxed);
+        let done = self.bytes_done.load(Ordering::Relaxed);
+        let done = if all != bytes_total {
+            (u128::from(done) * u128::from(bytes_total) / u128::from(all)) as u64
+        } else {
+            done
+        };
+        let bytes_done = done.min(most);
         Progress {
             phase: *lock(&self.phase),
             bytes_total,
-            bytes_done: self.bytes_done.load(Ordering::Relaxed).min(most),
+            bytes_done: self.seen.fetch_max(bytes_done, Ordering::Relaxed).max(bytes_done),
             bytes_packed: self.bytes_packed.load(Ordering::Relaxed),
             files_total: self.files_total.load(Ordering::Relaxed),
             files_done: self.files_done.load(Ordering::Relaxed),

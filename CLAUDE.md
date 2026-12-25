@@ -82,6 +82,11 @@ sets them aside when it has been restored, and restores them once more if there 
 has version 2 of the format, all others keep version 1. Tests make groups small to have several (`GROUP_SIZES`, `SmallGroups`); then files are also
 mapped from a smaller size on, or half of the ways would never be seen.
 
+**Packed files** (`opened.rs`, `codec/replay`). `-2` and `-3` open streams of DEFLATE that lie in files (ZIP members, GZIP, PNG, programs with such data). Their contents and *notes* come into the group behind all its files, where they
+are found as copies or packed like anything else; the packed bytes become holes and are made again in the end (`Decoder::make_again`). `foresight.rs` does what the packer would have done (`MANNERS`: zlib, zlib-ng, .NET, ...), and the notes only say where that
+was wrong. `opened::find` follows the streams and decides, `Found::open` takes the notes. A group has two sizes then: `raw_size` is what belongs to files, `whole()` all it has in memory; `start` counts the first, `held` the second, and far copies
+count in `held`. An archive with opened files has version 3 of the format. For files of made-up packers in tests there are `Kind::Packed`, `Packer` and `Wrap`.
+
 **Unpacking** (`read.rs`, `decode.rs`): blocks are read when their turn comes. If a group lies inside one big file the
 results go straight into a mapping of it; one thread touches its pages ahead of the others, and finished parts are let go of while
 others are still in work (`Needed`). Otherwise data goes to its file as soon as it is there. The order of work is up to an `Agenda`
@@ -113,7 +118,8 @@ pictures. All of this lives in one thread; calls of the engine have threads of t
 replaces the engine with the feature `mock`. A mistake inside leaves a line in `%LOCALAPPDATA%\Furl\crash.log`.
 
 **Benchmarks.** The README always shows current ones. Whoever changes size, speed or memory measures again with `bench/compare.py` and brings `README.md` and
-`docs/BENCHMARKS.md` up to date in the same change, with the version that was measured.
+`docs/BENCHMARKS.md` up to date in the same change, with the version that was measured. `--json docs/benchmarks.json` writes the numbers down, and `python bench/chart.py` draws the chart of the README from them
+(`docs/images/benchmarks-light.svg` and `-dark.svg`): nobody writes numbers into it by hand. All sets in the chart have to be measured with the same number of processors.
 
 **Releases and updates** (`crates/furl-app/src/update`, `installer/Furl.iss`, `release.ps1`). The version stands in `Cargo.toml` alone; what
 is new in it stands in `CHANGELOG.md`, which the app shows. `release.ps1` builds the commit that is checked out in a folder of its own on
@@ -125,6 +131,8 @@ works for everybody who uses the PC. All it wants to have done in Explorer or to
 
 - What a far copy takes must be its group's own: neither a far copy itself nor a hole, and no copy within a group may begin in a far one. So
   nobody has to follow chains. `Index::parse` refuses everything else, and the packer must never make it: always the first place that has a piece.
+- Notes only make sense together with exactly the guesses of `foresight.rs`: never change what a manner in `MANNERS` does, nor their order. `frozen_notes` finds out. New ones come at the end, with a new version of the
+  format, as older versions of Furl do not know them. Nobody copies from bytes that are made again, not even other groups (`Batch::sort_out`, `Index::parse`), as they come into being last.
 - A file that has lost a part must never pass for complete. `Source::is_complete` compares what has been read of it with what should have been, at every
   part and in the end, and ends the job if there is no known reason. Whoever brings contents into a group in a new way has to count them there.
 - Fingerprints stand for contents that nobody can compare any more. Pieces are only remembered if their bytes really go into the archive. Whatever

@@ -52,6 +52,7 @@ impl Way {
     fn options(self) -> CreateOptions {
         PATIENCE.file.store(if matches!(self, Little | Much) { 0 } else { 48 << 10 }, Relaxed);
         PATIENCE.text.store(if self == Much { 0 } else { 64 << 20 }, Relaxed);
+        PATIENCE.packed.store(if self == Much { 0 } else { 64 << 20 }, Relaxed);
         at_level(self.level())
     }
 }
@@ -275,7 +276,7 @@ fn groups_that_copy_from_others() {
         good(pack(&archive, &folder, &options), &what);
         let a = good(open_with(&archive, password), &what);
         let packed = a.info().bytes_packed;
-        assert_eq!(a.info().format_version, 2, "{what}: nothing is copied from other groups");
+        assert!(a.info().format_version >= 2, "{what}: nothing is copied from other groups");
         assert!(packed * 10 < once * 15, "{what}: {packed} bytes, and {once} for the first version alone");
         for keep in [u64::MAX, 0] {
             KEEP_AT_MOST.store(keep, Relaxed);
@@ -299,6 +300,22 @@ fn groups_that_copy_from_others() {
             }
         }
         KEEP_AT_MOST.store(u64::MAX, Relaxed);
+    }
+}
+/// If the first files of a group have too much content, it takes fewer of them. Files below a megabyte are never cut, so half of
+/// these two is both of them once more.
+#[test]
+fn small_files_with_much_in_them() {
+    let _alone = alone();
+    let _small = SmallGroups::of(1);
+    let (s, mut c) = (Scratch::new("much"), Content::new("much"));
+    let folder = s.join("in");
+    for (name, size) in [("a.gz", 900_000), ("b.gz", 2_700_000)] {
+        let text = c.make(Kind::Text, size);
+        save(folder.join(name), Wrap::Gzip.around(&Packer::usual(0).pack(&text, &mut c.rng), &text, &mut c.rng));
+    }
+    for way in [Balanced, Little, Maximum] {
+        round_trip(&s, &folder, &way.options(), &format!("{way:?}"));
     }
 }
 /// An archive has the first version of the format that will do, so that others can read it.
@@ -329,6 +346,115 @@ fn version_of_the_format() {
     remove(&["5.dat"]);
     assert_eq!(version("without both"), 1);
     assert!(fs::metadata(&archive).unwrap().len() < 3_300_000, "what nobody needs any more is still there");
+    // and what is packed in files takes a third one
+    let text = c.make(Kind::Text, 500_000);
+    save(s.join("6.gz"), Wrap::Gzip.around(&Packer::usual(0).pack(&text, &mut c.rng), &text, &mut c.rng));
+    let u = UpdateRequest { add: vec![input(s.join("6.gz"), "6.gz")], ..Default::default() };
+    good(change(&archive, &u, &Fast.options()), "add");
+    assert_eq!(version("the quick level leaves it as it is"), 1);
+    good(change(&archive, &u, &Balanced.options()), "add");
+    assert_eq!(version("something that has been opened"), 3);
+    good(good(open_with(&archive, ""), "open").check(), "test");
+    remove(&["6.gz"]);
+    assert_eq!(version("without it"), 1);
+}
+
+/// What is packed in files is opened: what lies beside it as well is only there once, and the rest is packed better.
+#[test]
+fn files_that_are_packed_already() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("packed"), Content::new("packed"));
+    let (plain, folder, archive) = (s.join("plain"), s.join("in"), s.join("a.furl"));
+    let kinds = [Kind::Code, Kind::Text, Kind::Table, Kind::Program, Kind::Foreign, Kind::Picture];
+    let contents: Vec<Vec<u8>> = kinds.iter().map(|k| c.make(*k, 300_000)).collect();
+    for (i, b) in contents.iter().enumerate() {
+        save(plain.join(format!("{i}.dat")), b);
+        save(folder.join(format!("plain/{i}.dat")), b);
+    }
+    let mut streams = 0;
+    for (i, wrap) in Wrap::ALL.into_iter().enumerate() {
+        let mut file = Vec::new();
+        for b in &contents {
+            let stream = Packer::usual(i).pack(b, &mut c.rng);
+            streams += stream.len() as u64;
+            file.extend(wrap.around(&stream, b, &mut c.rng));
+        }
+        save(folder.join(format!("packed {i}.dat")), file);
+    }
+    let all = files_in(&folder);
+    for way in [Balanced, Little, Maximum] {
+        // files are cut at whole megabytes, so there is not much choice in groups of one
+        for (megabytes, password) in [(0, ""), (1, "secret"), (4, "")] {
+            let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+            let what = format!("{way:?}, groups of {megabytes} MB");
+            let options = CreateOptions { password: password.into(), ..way.options() };
+            let least = good(pack(&archive, &plain, &options), &what).bytes_packed;
+            let packed = good(pack(&archive, &folder, &options), &what).bytes_packed;
+            let most = least / 100 * if megabytes == 0 { 103 } else { 110 } + 9000;
+            assert!(megabytes == 1 || packed < most, "{what}: {packed} bytes, and {least} without what is packed");
+            let a = good(open_with(&archive, password), &what);
+            assert_eq!(a.info().format_version, 3, "{what}");
+            let opened = a.info().bytes_opened;
+            assert!(megabytes == 1 || opened > streams / 100 * 95, "{what}: {opened} bytes opened of {streams}");
+            good(a.check(), &what);
+            for keep in [u64::MAX, 0] {
+                KEEP_AT_MOST.store(keep, Relaxed);
+                let to = s.fresh();
+                good(a.extract_all(&to), &what);
+                same_files(&files_in(&to), &all, &what);
+                remove_all(&to).unwrap();
+                for (i, e) in a.entries().iter().enumerate().filter(|(_, e)| !e.is_folder()) {
+                    let (want, n) = (&all[&e.path], c.rng.below(e.size as usize + 1));
+                    assert!(good(a.whole(i), &what) == *want, "{what}: {} differs", e.path);
+                    assert!(good(a.read(i as u32, n as u64), &what) == want[..n], "{what}: {n} bytes of {}", e.path);
+                }
+            }
+            KEEP_AT_MOST.store(u64::MAX, Relaxed);
+        }
+    }
+}
+/// Streams that are longer than a group, some with a thousand times as much content.
+#[test]
+fn long_streams() {
+    let _alone = alone();
+    let (s, mut c) = (Scratch::new("streams"), Content::new("streams"));
+    let archive = s.join("a.furl");
+    let zeros = vec![0; 30 << 20];
+    let mut some = Vec::new();
+    while some.len() < 24 << 20 {
+        let n = 1 + c.rng.below(900_000);
+        let kind = *c.rng.pick(&[Kind::Code, Kind::Text, Kind::Table, Kind::Zeros, Kind::Random]);
+        some.extend(c.make(kind, n));
+    }
+    for (name, bytes) in [("zeros.gz", &zeros), ("all kinds.gz", &some)] {
+        let stream = Packer { block: 1000, ..Packer::usual(0) }.pack(bytes, &mut c.rng);
+        let file = Wrap::Gzip.around(&stream, bytes, &mut c.rng);
+        let folder = s.join(name);
+        save(folder.join(name), &file);
+        save(folder.join("small.txt"), c.make(Kind::Text, 1000));
+        for (way, megabytes) in [(Balanced, 0), (Balanced, 4), (Much, 5), (Maximum, 1), (Maximum, 4), (Maximum, 0)] {
+            let _small = (megabytes != 0).then(|| SmallGroups::of(megabytes));
+            let what = format!("{name}, {way:?}, groups of {megabytes} MB");
+            good(pack(&archive, &folder, &way.options()), &what);
+            let a = good(open_with(&archive, ""), &what);
+            let info = a.info();
+            let (size, opened) = (file.len() as u64, info.bytes_opened);
+            // What crosses the border of a group stays closed, which is much in small ones. And a small file with that many
+            // zeros does not fit into them.
+            let share = match megabytes {
+                0 => 97,
+                4 | 5 if name != "zeros.gz" => 60,
+                _ => 0,
+            };
+            assert!(opened >= size / 100 * share, "{what}: {opened} bytes opened of {size}");
+            let most = size / 100 * if share == 0 { 100 } else { 98 } + 3000;
+            assert!(info.bytes_packed < most, "{what}: {} bytes of {size}", info.bytes_packed);
+            let to = s.fresh();
+            good(a.extract_all(&to), &what);
+            same(&look(&folder), &look(&to), &what);
+            remove_all(&to).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -444,6 +570,8 @@ fn cancelling() {
     for (i, &kind) in Kind::ALL[..6].iter().enumerate() {
         save(folder.join(format!("f{i}")), c.make(kind, 12_000_000));
     }
+    let code = c.make(Kind::Code, 12_000_000);
+    save(folder.join("f.gz"), Wrap::Gzip.around(&Packer::usual(1).pack(&code, &mut c.rng), &code, &mut c.rng));
     good(pack(&archive, &folder, &Balanced.options()), "create");
     let (before, inputs, all) = (load(&archive), inputs_in(&folder), files_in(&folder));
     let mut cancelled = 0;

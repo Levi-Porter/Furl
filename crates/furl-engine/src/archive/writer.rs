@@ -14,10 +14,14 @@ use super::crypto::{Cipher, random};
 use super::earlier::{Earlier, Knife, Piece};
 use super::encode::encode_group;
 use super::group::{FilePart, GROUP_SIZES, Job, Owner, PATIENCE, RawBytes, RawGroup, pack_in_parts, pack_small};
-use super::index::{FIRST_VERSION, Group, Index, Item, MOST_RAW, Repeat, WITH_FAR_COPIES};
+use super::index::{
+    FIRST_VERSION, Group, Index, Item, MOST_RAW, Remake, Repeat, WITH_FAR_COPIES, WITH_REMAKES, version_for,
+};
 use super::io::{self, File, Found, FrontToBack, Mapping, NewFile, View};
+use super::opened::{self, Hands, Opened, Placed, Unfinished};
+use super::other::content_of_zip;
 use super::progress::Status;
-use super::repeats::{RepeatFinder, Window};
+use super::repeats::{Pair, RepeatFinder, Window};
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
@@ -95,11 +99,15 @@ impl Cutter<'_> {
     fn is_done(&self) -> bool {
         self.order.is_empty()
     }
-    /// The next parts of a group that has `fill` bytes and may have `most`.
-    fn take(&mut self, mut fill: u64, most: u64) -> Vec<PartRef> {
+    /// The next parts of a group that has `fill` bytes and may have `most`. Once there are `enough` more, no other file begins.
+    fn take(&mut self, mut fill: u64, most: u64, enough: u64) -> Vec<PartRef> {
         let mut parts = Vec::new();
+        let begin = fill;
         while let Some((&source, rest)) = self.order.split_first() {
             let size = self.sources[source].found.size;
+            if self.at == 0 && fill - begin >= enough {
+                break;
+            }
             if self.at < size {
                 // small files are not torn apart
                 if fill >= most || (self.at == 0 && fill != 0 && fill + size > most && size <= most / 4) {
@@ -124,6 +132,12 @@ struct Loaded {
     /// Its place in the stream.
     start: u64,
     size: u64,
+    /// The same with what has been opened, and how much that is.
+    held: u64,
+    opened: u64,
+    remakes: Vec<Remake>,
+    /// What is not coded, because it is made again or is of no use. Sorted by target.
+    holes: Vec<Repeat>,
     /// Whether no other one comes after it.
     last: bool,
     memory: Memory,
@@ -142,6 +156,19 @@ enum Memory {
     /// The inside of one big file. Unless its contents are read later on, the handle that keeps others from changing it.
     There(View, Option<File>),
 }
+impl Default for Memory {
+    fn default() -> Self {
+        Memory::Own(Buffer::new())
+    }
+}
+impl Memory {
+    fn ptr(&self) -> *const u8 {
+        match self {
+            Memory::Own(raw) => raw.ptr(),
+            Memory::There(view, _) => view.data(),
+        }
+    }
+}
 struct Unread {
     file: File,
     source: usize,
@@ -151,8 +178,9 @@ struct Unread {
 /// A group on its way into the archive. The next one starts before it is complete, and where the payload of that one goes
 /// is only known at the end of this one: until then its blocks wait in memory.
 struct Flight {
-    /// In the stream.
+    /// In the stream, and among all that groups have.
     start: u64,
+    held: u64,
     alone: bool,
     last: bool,
     landing: Mutex<Landing>,
@@ -295,6 +323,10 @@ struct Works<'a> {
     space: Stock<Arena>,
     /// What has been in the groups so far. None as long as there is only one.
     earlier: Mutex<Option<Earlier>>,
+    /// The file that goes on in the next group, up to where it has been read, and the stream that it is in the middle of.
+    unfinished: Mutex<Option<(usize, u64, Unfinished)>>,
+    /// The last group had more packed files than one can have open.
+    is_full: AtomicBool,
     /// Something that could be read once and then not any more.
     lost: Mutex<Option<Error>>,
     errors: Mutex<HashMap<usize, Error>>,
@@ -309,6 +341,8 @@ pub struct Writer<'a> {
     /// In the file, where the archive may have something in front of it.
     position: u64,
     stream: u64,
+    /// The end of what all groups have, see `Group::held`.
+    held: u64,
 }
 
 /// What `Writer::add()` found out about the files.
@@ -340,19 +374,33 @@ impl<'a> Writer<'a> {
         out.put_early(0, front)?;
         let (earlier, lost, errors) = (Mutex::new(None), Mutex::new(None), Mutex::default());
         Ok(Self {
-            works: Works { pool, options, status, stop, out, cipher, space: Stock::new(), earlier, lost, errors },
+            works: Works {
+                pool,
+                options,
+                status,
+                stop,
+                out,
+                cipher,
+                space: Stock::new(),
+                earlier,
+                unfinished: Mutex::new(None),
+                is_full: AtomicBool::new(false),
+                lost,
+                errors,
+            },
             header,
             updates: old.is_some(),
             index: Index::default(),
             position: start + HEADER_SIZE as u64,
             stream: 0,
+            held: 0,
         })
     }
 
     /// Takes a group over from another archive as it is. It must be encrypted with the same key.
     pub fn keep(&mut self, from: &Container, g: &Group) -> Res {
         // nobody comes near this by honest means, and what is added behind it could not be read any more
-        if g.start + g.raw_size > MOST_RAW / 2 {
+        if g.end().max(g.held_end()) > MOST_RAW / 2 {
             return Err(corrupt(from.file.path()));
         }
         let size = stored_size(g, self.header.encrypted);
@@ -371,7 +419,8 @@ impl<'a> Writer<'a> {
         }
         self.index.groups.add(Group { at: self.position - self.works.out.start, ..g.clone() });
         self.position += size;
-        self.stream = self.stream.max(g.start + g.raw_size);
+        self.stream = self.stream.max(g.end());
+        self.held = self.held.max(g.held_end());
         self.works.status.bytes_packed.store(self.position, Ordering::Relaxed);
         Ok(())
     }
@@ -420,7 +469,7 @@ impl<'a> Writer<'a> {
         order.sort_unstable();
         let order: Vec<usize> = heap::gather(order.into_iter().map(|(_, i)| i));
 
-        let first = self.stream;
+        let (first, first_held) = (self.stream, self.held);
         for &i in &order {
             let s = &mut sources[i];
             s.start = self.stream;
@@ -428,14 +477,16 @@ impl<'a> Writer<'a> {
             self.stream += s.found.size;
         }
         // whether it takes more than one group; these may have something in common
-        let several = bytes > GROUP_SIZES.usual.load(Ordering::Relaxed);
+        let room = if thorough { GROUP_SIZES.thorough.load(Ordering::Relaxed) } else { most_together() };
+        let several = bytes > GROUP_SIZES.usual.load(Ordering::Relaxed)
+            || (opens_files(level) && bytes + works.packed_contents(&sources)? > room);
         if several && level != Level::Store && lock(&works.earlier).is_none() {
             *lock(&works.earlier) = Some(Earlier::new(bytes)?);
         }
 
         let sources = &sources[..];
-        let cutter = Mutex::new((Cutter { sources, order: &order, at: 0 }, first));
-        let (index, position) = (&mut self.index, &mut self.position);
+        let cutter = Mutex::new((Cutter { sources, order: &order, at: 0 }, first, first_held));
+        let (index, position, held_end) = (&mut self.index, &mut self.position, &mut self.held);
         let encrypted = works.cipher.is_some();
         // Everything about the files is known once the last of them has been read.
         let collect = |items: &mut Vec<Item>| -> Res<Outcome> {
@@ -476,11 +527,23 @@ impl<'a> Writer<'a> {
             // the next group only fills the gaps that the current ones leave
             let priority = if is_first { Priority::Urgent } else { Priority::Background };
             let mut state = lock(&cutter);
-            let (cutter, start) = &mut *state;
-            let (start_here, left, check_sizes) = (*start, first + bytes - *start, !second_try);
-            let group = Reading { works, start: start_here, left, sources, thorough, several, check_sizes, priority };
+            let (cutter, start, held) = &mut *state;
+            let (left, check_sizes) = (first + bytes - *start, !second_try);
+            let (start_here, held_here) = (*start, *held);
+            let group = Reading {
+                works,
+                start: start_here,
+                held: held_here,
+                left,
+                sources,
+                thorough,
+                several,
+                check_sizes,
+                priority,
+            };
             let loaded = group.load(cutter)?;
             *start += loaded.size;
+            *held += loaded.size + loaded.opened;
             Ok(loaded)
         };
         let pack_items = |index: &mut Index| {
@@ -500,7 +563,7 @@ impl<'a> Writer<'a> {
             let land = |flights: &mut VecDeque<Up>, index: &mut Index, position: &mut u64| -> Res {
                 let Some((flight, group)) = flights.pop_front() else { return Ok(()) };
                 let mut group = group.get()?;
-                group.start = flight.start;
+                (group.start, group.held) = (flight.start, flight.held);
                 group.at = *position - works.out.start;
                 *position += stored_size(&group, encrypted);
                 works.status.bytes_packed.store(*position, Ordering::Relaxed);
@@ -512,17 +575,21 @@ impl<'a> Writer<'a> {
                 }
             };
             let mut late = false;
-            let mut version = Header::version_for(&index.groups);
+            let mut version = version_for(&index.groups);
             let mut outcome = None;
             let mut items = None;
             let mut next = if bytes != 0 { Some(load_group(true)?) } else { None };
             while let Some(loaded) = next {
                 let mut reading: Option<Aside<Loaded>> = None;
-                let (start, last) = (loaded.start, loaded.last);
+                let (start, held, last) = (loaded.start, loaded.held, loaded.last);
+                *held_end = held + loaded.size + loaded.opened;
                 // some checksums are only made while the group is packed
                 late |= loaded.unread.is_some();
                 if !loaded.far.is_empty() {
-                    version = WITH_FAR_COPIES;
+                    version = version.max(WITH_FAR_COPIES);
+                }
+                if loaded.opened != 0 || held != start {
+                    version = WITH_REMAKES;
                 }
                 if last && !late {
                     let all = collect(&mut index.items)?;
@@ -543,6 +610,7 @@ impl<'a> Writer<'a> {
                 let landing = Landing { at: flights.is_empty().then_some(*position), waiting: Vec::new() };
                 let flight = Arc::new(Flight {
                     start,
+                    held,
                     alone: start == first && last,
                     last,
                     landing: Mutex::new(landing),
@@ -592,7 +660,7 @@ impl<'a> Writer<'a> {
         {
             let _span = trace::span("(pack index)");
             let mut plain = ByteWriter::new();
-            header.version = Header::version_for(&index.groups);
+            header.version = version_for(&index.groups);
             index.serialize_groups(&mut plain, header.version);
             let groups = pack_metadata(plain.data(), header.version, pool)?;
             packed.add_all(&(groups.len() as u32).to_le_bytes());
@@ -634,12 +702,63 @@ fn pack_metadata(plain: &[u8], version: u8, pool: &Pool) -> Res<Vec<u8>> {
     if version == FIRST_VERSION { Ok(pack_small(plain)) } else { pack_in_parts(plain, pool) }
 }
 
+/// A group while it is being filled.
+#[derive(Default)]
+struct Draft {
+    memory: Memory,
+    /// Of all files.
+    size: usize,
+    /// As they should be, and what is there indeed.
+    files: Vec<FilePart>,
+    there: Vec<FilePart>,
+    far: Vec<Repeat>,
+    near: Vec<Pair>,
+    opened: Opened,
+}
+/// Files that consist of streams of DEFLATE for the most part.
+#[derive(Clone, Copy)]
+enum Packed {
+    Zip,
+    Gzip,
+    /// Pictures and documents.
+    Other,
+}
+impl Packed {
+    fn by_name(name: &str) -> Option<Self> {
+        let name = name.rsplit('/').next().unwrap_or("");
+        Some(match &name.rsplit_once('.')?.1.to_ascii_lowercase()[..] {
+            "zip" | "jar" | "apk" | "aar" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "epub" | "nupkg" | "vsix"
+            | "whl" | "xpi" | "crx" | "msix" => Packed::Zip,
+            "gz" | "tgz" | "crate" | "svgz" => Packed::Gzip,
+            "png" | "pdf" => Packed::Other,
+            _ => return None,
+        })
+    }
+}
+/// The quick levels leave what is packed as it is.
+fn opens_files(level: Level) -> bool {
+    matches!(level, Level::Balanced | Level::Maximum)
+}
+/// How much files, contents and notes of a group may take together.
+fn most_together() -> u64 {
+    GROUP_SIZES.with_copies.load(Ordering::Relaxed) / 4 * 5
+}
+/// How much of that may have to be coded in the thorough way.
+fn most_coded() -> u64 {
+    GROUP_SIZES.thorough.load(Ordering::Relaxed) / 4 * 5
+}
+/// A stream that goes on in the next group has to be followed once more from the last unit on. That is a megabyte of content; if it is so
+/// much more than that, because there was no room for it, nobody goes back so far.
+const MOST_BEFORE: u64 = 64 << 20;
+
 /// Brings the files of a group into memory and takes a first look at them.
 struct Reading<'a> {
     works: &'a Works<'a>,
     /// Where it begins in the stream, and how much comes from there on.
     start: u64,
     left: u64,
+    /// The same as `start` among all that groups have.
+    held: u64,
     sources: &'a [Source],
     thorough: bool,
     /// Whether there are other groups, which may have the same contents.
@@ -707,8 +826,7 @@ impl Reading<'_> {
         s.read.fetch_add(p.size, Ordering::Relaxed);
         self.files_done(p);
         let (memory, parts, repeats) = (Memory::There(view, still), vec![whole], Some(repeats));
-        let (start, size) = (self.start, p.size);
-        Ok(Some(Loaded { start, size, last, memory, parts, survey, repeats, far, words, unread }))
+        Ok(Some(Loaded { size: p.size, last, memory, parts, repeats, far, words, unread, ..self.nothing(survey) }))
     }
     fn see_everything(&self, raw: RawBytes, s: &Source, p: &PartRef, survey: &Survey, repeats: &RepeatFinder) -> Res {
         let size = raw.len();
@@ -794,15 +912,25 @@ impl Reading<'_> {
         let mut earlier = lock(&works.earlier);
         let mut earlier = earlier.as_mut().filter(|_| self.several);
         if let Some(earlier) = &mut earlier {
-            earlier.begin(self.start);
-            if self.thorough {
+            earlier.begin(self.held);
+            if self.thorough || works.is_full.load(Ordering::Relaxed) {
                 return self.fill_up(cutter, earlier);
             }
         }
-        let parts = &cutter.take(0, GROUP_SIZES.usual.load(Ordering::Relaxed))[..];
+        let before = *cutter;
+        let parts = &cutter.take(0, GROUP_SIZES.usual.load(Ordering::Relaxed), u64::MAX)[..];
         let last = cutter.is_done();
         let size = size_of_parts(parts);
         let alone = parts.len() == 1 && size as u64 >= GROUP_SIZES.worth_mapping.load(Ordering::Relaxed) && !store;
+        if (alone && self.is_worth_opening(parts[0].source)) || (self.thorough && !store) {
+            if let Some(earlier) = &mut earlier {
+                *cutter = before;
+                return self.fill_up(cutter, earlier);
+            }
+            if let Some(loaded) = self.open_alone(parts, last, alone)? {
+                return Ok(loaded);
+            }
+        }
         if alone && let Some(loaded) = self.map(&parts[0], last, earlier.as_deref_mut())? {
             return Ok(loaded);
         }
@@ -825,24 +953,224 @@ impl Reading<'_> {
             repeats: repeats.as_ref(),
         };
         let knife = earlier.as_ref().map(|x| &x.knife);
-        let (there, pieces) = self.read_parts(parts, &mut raw, Some(&filling), knife)?;
+        let (there, mut pieces) = self.read_parts(parts, &mut raw, Some(&filling), knife)?;
         let mut words = Vec::new();
         if samples {
             self.see_samples(RawBytes::new(raw.ptr(), size), &survey, repeats.as_ref(), &mut words)?;
         }
-        let mut far = Vec::new();
-        if let Some(earlier) = earlier {
-            let again = earlier.find(&pieces, &there, works.pool, self.priority)?;
-            (far, repeats) = (again.far, Some(RepeatFinder::with(size, again.near)));
+        let mut opened = Opened::default();
+        if opens_files(works.options.level) && !samples {
+            let check = || works.check();
+            let hands = self.hands(&check);
+            let bytes = RawBytes::new(raw.ptr(), size);
+            let unfinished = lock(&works.unfinished).take();
+            let lead = self.go_on(&parts[0], &there, unfinished.as_ref());
+            let found = opened::find(bytes, &there, lead, most_together().saturating_sub(size as u64), &hands)?;
+            if !found.enough
+                && let Some(earlier) = &mut earlier
+            {
+                // better fewer files than only a part of what is in them
+                works.is_full.store(true, Ordering::Relaxed);
+                *lock(&works.unfinished) = unfinished;
+                self.put_back(parts);
+                *cutter = before;
+                return self.fill_up(cutter, earlier);
+            }
+            *lock(&works.unfinished) = self.goes_on(parts, found.unfinished.clone());
+            opened.add(found.open(bytes, &there, &hands)?);
+            opened.batches().for_each(|(batch, _)| batch.sort_out(&mut pieces));
         }
-        let (start, size, memory) = (self.start, size as u64, Memory::Own(raw));
-        Ok(Loaded { start, size, last, memory, parts: there, survey, repeats, far, words, unread: None })
+        let (mut far, mut near) = (Vec::new(), Vec::new());
+        if let Some(earlier) = &mut earlier {
+            let again = earlier.find(&pieces, &there, works.pool, self.priority)?;
+            (far, near) = (again.far, again.near);
+        }
+        if !opened.is_empty() {
+            let draft = Draft { memory: Memory::Own(raw), size, files: planned, there, far, near, opened };
+            return self.finish(draft, last, earlier);
+        }
+        if earlier.is_some() {
+            repeats = Some(RepeatFinder::with(size, near));
+        }
+        let (size, memory) = (size as u64, Memory::Own(raw));
+        Ok(Loaded { size, last, memory, parts: there, repeats, far, words, ..self.nothing(survey) })
     }
-    /// The next group for the thorough way, if there are several: as much again as earlier groups have already comes on top.
+    /// A group without anything in it.
+    fn nothing(&self, survey: Survey) -> Loaded {
+        Loaded {
+            start: self.start,
+            size: 0,
+            held: self.held,
+            opened: 0,
+            remakes: Vec::new(),
+            holes: Vec::new(),
+            last: false,
+            memory: Memory::Own(Buffer::new()),
+            parts: Vec::new(),
+            survey,
+            repeats: None,
+            far: Vec::new(),
+            words: Vec::new(),
+            unread: None,
+        }
+    }
+    /// Files before `files` in one piece of memory with everything that has been opened in them.
+    fn put_together(&self, files: RawBytes, opened: Opened) -> Res<(Buffer<u8>, Placed)> {
+        let works = self.works;
+        let size = files.len();
+        let mut all = Buffer::<u8>::with_size(size + opened.size() as usize);
+        all.clear_slack();
+        let to = Apart::new(&mut all[..size]);
+        const TASK: usize = 4 << 20;
+        works.pool.each(size.div_ceil(TASK), self.priority, |t| {
+            let n = TASK.min(size - t * TASK);
+            unsafe { to.part(t * TASK, n).copy_from_slice(files.part(t * TASK, n)) };
+            Ok(())
+        })?;
+        works.status.bytes_opened.fetch_add(opened.size(), Ordering::Relaxed);
+        let placed = opened.place(size as u64, &mut all[size..], works.pool, self.priority)?;
+        Ok((all, placed))
+    }
+    fn look(&self, raw: RawBytes, files: &[FilePart], repeats: Option<&RepeatFinder>) -> Res<Survey> {
+        let survey = Survey::new(files, raw.len(), false);
+        self.works.pool.each(raw.len().div_ceil(Survey::STRETCH), self.priority, |i| {
+            self.works.check()?;
+            let _span = trace::span("look");
+            unsafe {
+                survey.look(raw.ptr(), i);
+                if let Some(repeats) = repeats {
+                    repeats.sample_all(raw.ptr(), i);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(survey)
+    }
+    /// The usual level only looks into a big file if that takes no time, or if its name says that something is packed in there.
+    fn is_worth_opening(&self, source: usize) -> bool {
+        let found = &self.sources[source].found;
+        opens_files(self.works.options.level)
+            && (self.thorough
+                || found.size <= PATIENCE.packed.load(Ordering::Relaxed)
+                || Packed::by_name(&found.name).is_some())
+    }
+    fn hands<'x>(&'x self, check: &'x (dyn Fn() -> Res + Sync)) -> Hands<'x> {
+        Hands { pool: self.works.pool, priority: self.priority, check }
+    }
+    /// If there is only one group, it can be that there is something packed in its files. None if not, and nothing has happened then.
+    fn open_alone(&self, parts: &[PartRef], last: bool, alone: bool) -> Res<Option<Loaded>> {
+        let check = || self.works.check();
+        let hands = self.hands(&check);
+        let size = size_of_parts(parts);
+        let most = if self.thorough { most_coded() } else { most_together() };
+        let room = most.saturating_sub(size as u64);
+        // to look into a big file does not take a copy of it
+        let (mut still, mut found) = (None, None);
+        if alone {
+            still = self.stay(parts[0].source, parts[0].file_offset, parts[0].size);
+            if let Some((_, view)) = &still {
+                match opened::find(RawBytes::new(view.data(), size), &planned(parts), None, room, &hands) {
+                    Err(Fault::DiskFailed) => return Ok(None),
+                    Ok(found) if found.is_empty() => return Ok(None),
+                    other => found = Some(other?),
+                }
+            }
+        }
+        let mut raw = Buffer::<u8>::with_size(size);
+        raw.clear_slack();
+        let (there, _) = self.read_parts(parts, &mut raw, None, None)?;
+        drop(still);
+        let bytes = RawBytes::new(raw.ptr(), size);
+        let found = match found {
+            Some(x) if there == planned(parts) => x,
+            _ => opened::find(bytes, &there, None, room, &hands)?,
+        };
+        let mut opened = Opened::default();
+        opened.add(found.open(bytes, &there, &hands)?);
+        let draft =
+            Draft { memory: Memory::Own(raw), size, files: planned(parts), there, opened, ..Default::default() };
+        self.finish(draft, last, None).map(Some)
+    }
+    /// Puts what has been opened behind the files of a group, and looks at all of it.
+    fn finish(&self, draft: Draft, last: bool, earlier: Option<&mut Earlier>) -> Res<Loaded> {
+        let works = self.works;
+        let Draft { mut memory, size, mut files, mut there, mut far, mut near, opened } = draft;
+        let (mut remakes, mut holes, more) = (Vec::new(), Vec::new(), opened.size());
+        let several = earlier.is_some();
+        if !opened.is_empty() {
+            // Contents lie behind all files, so they may copy from these, but not the other way round.
+            if let Some(earlier) = earlier {
+                for (batch, at) in opened.batches() {
+                    let from = size as u64 + at;
+                    let pieces = batch.cut(&earlier.knife, from, works.pool, self.priority)?;
+                    let streams: Vec<FilePart> =
+                        heap::gather(batch.streams.iter().map(|f| FilePart { offset: f.offset + from, ..*f }));
+                    let again = earlier.find(&pieces, &streams, works.pool, self.priority)?;
+                    far.add_each(again.far);
+                    near.add_each(again.near);
+                }
+            }
+            let (all, placed) = self.put_together(RawBytes::new(memory.ptr(), size), opened)?;
+            memory = Memory::Own(all);
+            files.add_each(placed.files.iter().copied());
+            there.add_each(placed.files);
+            (remakes, holes) = (placed.remakes, placed.holes);
+        }
+        let whole = size + more as usize;
+        let repeats = if several { RepeatFinder::with(whole, near) } else { RepeatFinder::new(whole) };
+        let survey = self.look(RawBytes::new(memory.ptr(), whole), &files, (!several).then_some(&repeats))?;
+        Ok(Loaded {
+            size: size as u64,
+            opened: more,
+            remakes,
+            holes,
+            last,
+            memory,
+            parts: there,
+            repeats: Some(repeats),
+            far,
+            ..self.nothing(survey)
+        })
+    }
+    /// If a part goes on in the middle of a stream: that, with its bytes up to there.
+    fn go_on(
+        &self, p: &PartRef, there: &[FilePart], unfinished: Option<&(usize, u64, Unfinished)>,
+    ) -> Option<(Unfinished, Vec<u8>)> {
+        let (_, _, x) = unfinished.filter(|x| (x.0, x.1) == (p.source, p.file_offset))?;
+        // what could not be read is not there
+        there.first().filter(|f| f.offset == p.offset && f.size == p.size)?;
+        let mut lead = heap::filled(0u8, (p.file_offset - x.at) as usize);
+        let file = File::open(&self.source(p).found.source).ok()?;
+        file.read_at(x.at, &mut lead).is_ok_and(|n| n == lead.len()).then(|| (x.clone(), lead))
+    }
+    /// If the last part ends in the middle of a stream: that, for the group with the next one.
+    fn goes_on(&self, parts: &[PartRef], unfinished: Option<Unfinished>) -> Option<(usize, u64, Unfinished)> {
+        let (p, x) = (parts.last()?, unfinished?);
+        let until = p.file_offset + p.size;
+        // the stream may have been followed only as far as there was room
+        (until < self.source(p).found.size && until - x.at <= MOST_BEFORE).then_some((p.source, until, x))
+    }
+    /// Parts that have been read come once more, in another group.
+    fn put_back(&self, parts: &[PartRef]) {
+        for p in parts {
+            let s = self.source(p);
+            if s.read.swap(p.file_offset, Ordering::Relaxed) != p.file_offset && p.file_offset + p.size == s.found.size
+            {
+                self.works.status.files_done.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    /// The next group for the thorough way, if there are several: as much again as earlier groups have already comes on top. What is
+    /// packed in files is opened as they come.
     fn fill_up(&self, cutter: &mut Cutter, earlier: &mut Earlier) -> Res<Loaded> {
         let works = self.works;
+        let (pool, priority) = (works.pool, self.priority);
         let most = GROUP_SIZES.thorough.load(Ordering::Relaxed);
         let largest = GROUP_SIZES.with_copies.load(Ordering::Relaxed);
+        // with contents it can be a little more, of what is coded and of all together
+        let (most_coded, most_of_all) = (most_coded(), most_together());
+        let check = || works.check();
+        let hands = self.hands(&check);
         // a group may go on to the end of a leaf
         let room = (largest + LEAF).min(self.left);
         let own = || Memory::Own(Buffer::with_size(room as usize));
@@ -852,9 +1180,15 @@ impl Reading<'_> {
         };
         let (mut files, mut there, mut far, mut near) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut fill, mut copied) = (0, 0);
+        let (mut opened, mut known) = (Opened::default(), 0);
+        let (mut shorter, mut is_limited) = (u64::MAX, false);
+        let mut unfinished = lock(&works.unfinished).take();
         loop {
+            // what is to be coded so far
+            let coded = |fill: u64, opened: &Opened| fill + opened.size() - opened.left_out() - copied - known;
             let before = *cutter;
-            let parts = cutter.take(fill, (most + copied).min(largest));
+            let goal = (fill + most.saturating_sub(coded(fill, &opened))).min(largest.saturating_sub(opened.size()));
+            let parts = cutter.take(fill, goal.min(shorter), most / 3);
             if parts.is_empty() {
                 break;
             }
@@ -873,47 +1207,71 @@ impl Reading<'_> {
                     other => other,
                 },
             };
-            let (good, pieces) = seen?;
-            fill = size_of_parts(&parts) as u64;
-            let again = earlier.find(&pieces, &good, works.pool, self.priority)?;
+            let (good, mut pieces) = seen?;
+            let end = size_of_parts(&parts) as u64;
+            let raw = RawBytes::new(memory.ptr(), end as usize);
+            let most_here = if is_limited { most_coded } else { most_of_all };
+            let left = most_here.saturating_sub(end + opened.size());
+            let lead = self.go_on(&parts[0], &good, unfinished.as_ref());
+            let found = opened::find(raw, &good, lead, left, &hands)?;
+            // what there is to code if all goes well
+            let mut all = coded(end, &opened) + found.content - found.packed();
+            if found.enough && all > most_coded {
+                // unless much of it is known
+                let contents = found.contents(raw, &good, &hands)?.cut(&earlier.knife, 0, pool, priority)?;
+                all -= earlier.count_known(&contents, pool, priority)?;
+            }
+            // too much for this group: then it goes to the next one, or a smaller part of it comes here
+            if !found.enough || all > most_coded {
+                let is_least = end <= LEAF;
+                if fill != 0 || !is_least || !is_limited {
+                    self.put_back(&parts);
+                    *cutter = before;
+                }
+                if fill != 0 {
+                    break;
+                }
+                if !is_least {
+                    // Files are only cut at the end of a leaf, so half of it can be the same once more, but not for ever: a single byte
+                    // brings the first leaf alone.
+                    shorter = (end.min(shorter) / 2).max(1);
+                    continue;
+                }
+                // A megabyte that has so much content: the rest of it stays closed.
+                if !core::mem::replace(&mut is_limited, true) {
+                    continue;
+                }
+            }
+            unfinished = self.goes_on(&parts, found.unfinished.clone());
+            let batch = found.open(raw, &good, &hands)?;
+            let mut more = 0;
+            if !batch.is_empty() {
+                let contents = batch.cut(&earlier.knife, 0, pool, priority)?;
+                more = earlier.count_known(&contents, pool, priority)?;
+                batch.sort_out(&mut pieces);
+            }
+            (shorter, is_limited) = (u64::MAX, false);
+            fill = end;
+            let again = earlier.find(&pieces, &good, pool, priority)?;
             copied += again.far.iter().map(|c| c.size).sum::<u64>();
             files.add_each(planned(&parts));
             there.add_each(good);
             far.add_each(again.far);
             near.add_each(again.near);
-            if copied == 0 || fill - copied >= most / 8 * 7 {
+            known += more;
+            opened.add(batch);
+            if fill + opened.size() - opened.left_out() - copied - known >= most / 8 * 7 {
                 break;
             }
         }
+        *lock(&works.unfinished) = unfinished;
+        works.is_full.fetch_and(!opened.is_empty(), Ordering::Relaxed);
         let size = fill as usize;
-        let raw = match &mut memory {
-            Memory::Own(raw) => {
-                raw.resize(size);
-                raw.clear_slack();
-                raw.ptr()
-            }
-            Memory::There(view, _) => view.data(),
-        };
-        let raw = RawBytes::new(raw, size);
-        let survey = Survey::new(&files, size, false);
-        works.pool.each(size.div_ceil(Survey::STRETCH), self.priority, |i| {
-            works.check()?;
-            let _span = trace::span("look");
-            unsafe { survey.look(raw.ptr(), i) };
-            Ok(())
-        })?;
-        Ok(Loaded {
-            start: self.start,
-            size: fill,
-            last: cutter.is_done(),
-            memory,
-            parts: there,
-            survey,
-            repeats: Some(RepeatFinder::with(size, near)),
-            far,
-            words: Vec::new(),
-            unread: None,
-        })
+        if let Memory::Own(raw) = &mut memory {
+            raw.resize(size);
+            raw.clear_slack();
+        }
+        self.finish(Draft { memory, size, files, there, far, near, opened }, cutter.is_done(), Some(earlier))
     }
     /// The next `room` bytes where they lie, if they all belong to one file.
     fn big_file(&self, cutter: &Cutter, room: u64) -> Option<(File, View)> {
@@ -1146,6 +1504,32 @@ impl Works<'_> {
     fn check(&self) -> Res {
         if self.stop.stopped() { Err(Fault::Cancelled) } else { Ok(()) }
     }
+    /// About how much content there is in files that are packed, judging by their names and by what they say about themselves.
+    fn packed_contents(&self, sources: &[Source]) -> Res<u64> {
+        let packed: Vec<(&Source, Packed)> =
+            heap::gather(sources.iter().filter_map(|s| Packed::by_name(&s.found.name).map(|kind| (s, kind))));
+        let all = AtomicU64::new(0);
+        self.pool.each(packed.len(), Priority::Normal, |i| {
+            let (s, kind) = packed[i];
+            let size = s.found.size;
+            let mut content = size.saturating_mul(4);
+            if size > 1 << 20
+                && let Ok(file) = File::open(&s.found.source)
+            {
+                let mut end = [0; 4];
+                match kind {
+                    Packed::Zip => content = content_of_zip(&file).unwrap_or(content),
+                    Packed::Gzip if file.read_at(size - 4, &mut end).is_ok_and(|n| n == 4) => {
+                        content = content.max(u32::from_le_bytes(end).into());
+                    }
+                    _ => {}
+                }
+            }
+            all.fetch_add(content.min(size.saturating_mul(1100)), Ordering::Relaxed);
+            Ok(())
+        })?;
+        Ok(all.into_inner())
+    }
     /// Leaves a file out that could not be read.
     fn fail(&self, source: &Source, number: usize, e: Error) {
         let mut errors = lock(&self.errors);
@@ -1155,7 +1539,7 @@ impl Works<'_> {
     }
 
     fn encode(&self, f: &Flight, loaded: Loaded, sources: &[Source], thorough: bool) -> Res<Group> {
-        let Loaded { size, memory, parts, survey, repeats, far, words, unread, .. } = loaded;
+        let Loaded { size, opened, remakes, holes, memory, parts, survey, repeats, far, words, unread, .. } = loaded;
         let scratch = matches!(memory, Memory::Own(_));
         let (bytes, owner, mut view) = match memory {
             Memory::Own(raw) => (RawBytes::new(raw.ptr(), raw.len()), f.owner(raw, true), None),
@@ -1204,6 +1588,9 @@ impl Works<'_> {
             },
             words: &words,
             space: &self.space,
+            opened,
+            remakes,
+            holes: &holes,
             last: f.last,
             alone: f.alone,
             thorough,

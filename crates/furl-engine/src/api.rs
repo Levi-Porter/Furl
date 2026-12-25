@@ -494,6 +494,9 @@ pub struct ArchiveInfo {
     /// Size of the archive file.
     pub bytes_packed: u64,
     pub bytes_deduplicated: u64,
+    /// Of files, or parts of files, that were packed already and have been opened for that: the members of ZIP files, for example. They
+    /// are made again, bit for bit, when they are extracted.
+    pub bytes_opened: u64,
     pub files: u32,
     pub folders: u32,
     pub blocks: u32,
@@ -517,6 +520,7 @@ impl Default for ArchiveInfo {
             bytes_unpacked: 0,
             bytes_packed: 0,
             bytes_deduplicated: 0,
+            bytes_opened: 0,
             files: 0,
             folders: 0,
             blocks: 0,

@@ -8,7 +8,7 @@ use super::container::Container;
 use super::contents::{Contents, Kind, Listing, Request, Target, not_good};
 use super::decode::{Ends, Ranges, Stretch, decode_group, needed_from_earlier};
 use super::group::Job;
-use super::index::{Group, Item, LANES, LiveMap, group_at};
+use super::index::{Group, Item, LANES, LiveMap, Repeat, group_at};
 use super::io;
 use crate::base::hash::{HASH_LEAF, hash_combine, hash_leaf};
 use crate::base::heap::{self, Roomy, RoomyTable};
@@ -50,7 +50,10 @@ pub fn open(path: &Path, password: &str, stop: &StopToken) -> Res<Contents<Own>>
     let names: [&str; LANES] = ["Stored", "Text", "Tables", "Programs", "Pictures and sound"];
     let mut shares = names.map(|name| MethodShare { name: name.into(), bytes_in: 0, bytes_packed: 0 });
     for g in &c.index.groups {
-        info.bytes_deduplicated += g.repeats.iter().filter(|x| !x.is_hole()).map(|x| x.size).sum::<u64>();
+        // what repeats in contents is no news to anybody
+        let of_files = |x: &&Repeat| !x.is_hole() && x.to < g.raw_size;
+        info.bytes_deduplicated += g.repeats.iter().filter(of_files).map(|x| x.size).sum::<u64>();
+        info.bytes_opened += g.remakes.iter().map(|x| x.size).sum::<u64>();
         for b in &g.blocks {
             info.blocks += 1;
             let s = &mut shares[b.lane as usize];
@@ -73,15 +76,38 @@ fn share_out(list: &mut Listing, groups: &[Group]) {
     }
     let mut spans: Vec<Span> = Vec::new();
     for g in groups {
-        let live = LiveMap::new(&g.repeats, g.raw_size);
+        let live = LiveMap::new(&g.repeats, g.whole());
+        // contents belong to those bytes of files that are made of them
+        let mut opened = heap::filled(0.0, g.remakes.len());
         for b in &g.blocks {
             let raw: u64 = b.pieces.iter().map(|p| u64::from(p.size)).sum();
             let ratio = f64::from(b.size) / raw.max(1) as f64;
             for p in &b.pieces {
-                live.each(p.offset, p.size.into(), |at, n| {
-                    spans.add(Span { begin: g.start + at, end: g.start + at + n, ratio });
+                live.each(p.offset, p.size.into(), |mut at, mut n| {
+                    if at < g.raw_size {
+                        let here = n.min(g.raw_size - at);
+                        // what lies between slices is counted with them
+                        let i = g.remakes.partition_point(|x| x.end() <= at);
+                        if g.remakes.get(i).is_none_or(|x| x.to >= at + here) {
+                            spans.add(Span { begin: g.start + at, end: g.start + at + here, ratio });
+                        }
+                        (at, n) = (at + here, n - here);
+                    }
+                    let mut i = g.remakes.partition_point(|x| x.from + x.content <= at);
+                    while n != 0
+                        && let Some(x) = g.remakes.get(i)
+                    {
+                        let here = n.min((x.from + x.content).saturating_sub(at));
+                        opened[i] += ratio * here as f64;
+                        (at, n, i) = (at + here, n - here, i + 1);
+                    }
                 });
             }
+        }
+        for (x, packed) in g.remakes.iter().zip(opened) {
+            let begin = g.start + x.to;
+            let size = x.end() - x.to;
+            spans.add(Span { begin, end: begin + size, ratio: packed / size as f64 });
         }
     }
     spans.sort_unstable_by_key(|s| s.begin);
@@ -200,7 +226,7 @@ impl Room {
 
 /// Stretches of a group that later ones copy from, set aside until the last of them is done.
 struct Kept {
-    /// Their beginnings in the stream, and where they lie in `data`.
+    /// Their beginnings among all that groups have, and where they lie in `data`.
     places: Vec<(u64, usize)>,
     data: Buffer<u8>,
 }
@@ -212,7 +238,7 @@ impl Kept {
         const TASK: usize = 1 << 20;
         let (mut places, mut tasks, mut size) = (Vec::new(), Vec::new(), 0);
         for s in which.iter() {
-            places.add((g.start + s.offset, size));
+            places.add((g.held + s.offset, size));
             for skip in (0..s.size as usize).step_by(TASK) {
                 tasks.add((s.offset as usize + skip, size + skip, TASK.min(s.size as usize - skip)));
             }
@@ -270,7 +296,7 @@ impl<'a> Lending<'a> {
         let groups = self.groups;
         needed_from_earlier(&groups[k], wanted, |at, size| {
             let from = group_at(groups, at).unwrap();
-            self.needs[from].0.add(at - groups[from].start, size);
+            self.needs[from].0.add(at - groups[from].held, size);
             self.needs[from].1 = k;
         });
     }
@@ -306,7 +332,7 @@ impl Own {
     fn restore(&self, g: &Group, which: &Ranges, job: Job, chained: bool) -> Res<Kept> {
         let _span = trace::span("(restore again)");
         let wanted: Vec<Stretch> = heap::gather(which.iter());
-        let mut memory = Buffer::<u8>::with_size(g.raw_size as usize);
+        let mut memory = Buffer::<u8>::with_size(g.whole() as usize);
         let raw = Sent(memory.mut_ptr());
         let not_counted = AtomicU64::new(0);
         let ends = Ends {
@@ -388,7 +414,7 @@ impl Kind for Own {
                             missing.make_room(1);
                             missing.insert(i, (from, Ranges::default()));
                         }
-                        missing[i].1.add(at - groups[from].start, size);
+                        missing[i].1.add(at - groups[from].held, size);
                     }
                 });
                 for (from, which) in missing {
@@ -413,6 +439,8 @@ impl Kind for Own {
                 let more = until.div_ceil(LEAF).saturating_sub(s.leaves.len() as u64);
                 s.leaves.add_each((0..more as usize).map(|_| AtomicU64::default()));
             }
+            // it is work as well
+            status.bytes_opened.fetch_add(g.opened, Ordering::Relaxed);
             let of_group = OfGroup {
                 own: self,
                 g,
@@ -528,11 +556,11 @@ impl OfGroup<'_> {
         }
         // Where the group goes: a group that is all one file is decoded straight into that file. To make room for a big file,
         // or to get rid of the one that is in its place, takes a moment, in which the decoding can already begin.
-        let one_file = check && parts.len() == 1 && parts[0].size == g.raw_size;
+        let one_file = check && parts.len() == 1 && parts[0].size == g.raw_size && g.opened == 0;
         let room = Room::default();
         let place = || {
             let direct = || if one_file { target.direct(parts[0].item, parts[0].item_offset) } else { Ok(None) };
-            room.get(g.raw_size as usize, direct)
+            room.get(g.whole() as usize, direct)
         };
         let left = Left::new(parts);
         let enough = AtomicBool::new(false);

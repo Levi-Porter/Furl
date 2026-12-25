@@ -11,6 +11,22 @@ archive needs it. It is licensed under the GNU LGPL, version 2.1 or later, some 
 to make a program that creates RAR archives. The licences are in `third_party/7-Zip/License.txt`, beside the programs in
 `7-Zip License.txt`. The source code is at <https://www.7-zip.org>.
 
+## zlib and its descendants
+
+Furl opens data that zlib has packed and makes the very same bytes of it again. For that `crates/furl-engine/src/codec/replay` does what the original does: zlib,
+Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler (<https://zlib.net>), zlib-ng (<https://github.com/zlib-ng/zlib-ng>) and its translation zlib-rs, Copyright (C) 2024
+Trifecta Tech Foundation (<https://github.com/trifectatechfoundation/zlib-rs>), and the changes that Intel made to zlib, Copyright (C) 2013 Intel Corporation. It was written anew in Rust and contains
+none of their code, but it follows their algorithms and settings step by step. So this is an altered version, and none of the above has made or approved it. Their licence:
+
+> This software is provided 'as-is', without any express or implied warranty. In no event will the authors be held liable for any damages arising from the use of this software.
+>
+> Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the following restrictions:
+>
+> 1. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product
+>    documentation would be appreciated but is not required.
+> 2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+> 3. This notice may not be removed or altered from any source distribution.
+
 ## Rust crates
 
 Both programs are built from these crates, `furl.exe` only from windows-sys and windows-link. Each is used under its MIT licence.

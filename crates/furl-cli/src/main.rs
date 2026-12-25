@@ -393,6 +393,9 @@ fn info(o: &Options) -> Code {
     if i.bytes_deduplicated != 0 {
         say!("Repeated   {} stored only once", bytes(i.bytes_deduplicated));
     }
+    if i.bytes_opened != 0 {
+        say!("Opened     {} that had been packed before, inside of files", bytes(i.bytes_opened));
+    }
     if own {
         say!("Level      {}", ["store", "fast", "balanced", "maximum"][i.level as usize]);
     }

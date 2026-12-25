@@ -7,6 +7,7 @@ pub mod deflate;
 pub mod exe;
 pub mod lz;
 pub mod quick;
+pub mod replay;
 pub mod runs;
 pub mod samples;
 pub mod text;

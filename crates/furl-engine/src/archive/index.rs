@@ -1,7 +1,8 @@
 //! What an archive knows about its contents: groups of coded blocks, and the files cut out of their data.
 //!
 //! All file contents together form one long stream, in archive order. The stream is cut into groups that are coded
-//! independently of each other, except that long repeats of earlier groups are only referred to. Inside a group, data is
+//! independently of each other, except that long repeats of earlier groups are only referred to. A group can have more than that: what
+//! was packed in files already lies there once more, unpacked, and the files' own bytes are made of it. Inside a group, data is
 //! sorted into lanes by kind (text, tables, programs, ...), cut into pieces, transformed and packed into blocks. A block
 //! lists the pieces it restores.
 use super::group::RawBytes;
@@ -9,7 +10,7 @@ use crate::Level;
 use crate::base::Buffer;
 use crate::base::bytes::{ByteReader, ByteWriter};
 use crate::base::heap::{self, Roomy};
-use crate::codec::{bwt, lz, quick, samples};
+use crate::codec::{bwt, lz, quick, replay, samples};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -120,6 +121,49 @@ impl Repeat {
     }
 }
 
+/// Something in a file that had been packed before, such as a member of a ZIP file. Its content is in the group as well, behind the
+/// files, and these bytes are made of that again (`codec/replay`). In the list of repeats there is a hole for them.
+///
+/// Nobody copies from there, because it is made last.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Remake {
+    /// Where the bytes belong in the group, and how many there are, without what lies between slices.
+    pub to: u64,
+    pub size: u64,
+    /// In PNG files a stream can be cut into slices, with `BETWEEN` other bytes after each but the last one. Their sizes, but for
+    /// the last one. Empty for all others.
+    pub slices: Vec<u32>,
+    /// Where the content lies in the group, and how much of what comes before it is needed as well.
+    pub from: u64,
+    pub content: u64,
+    pub window: u64,
+    /// Where the notes about the packer lie in the group.
+    pub notes: u64,
+    pub notes_size: u64,
+}
+/// Bytes of content that one of them may have. To make them again can take hundreds of times as long as to unpack anything else.
+pub const MOST_CONTENT: u64 = 16 << 20;
+/// Checksum of a slice, size and name of the next one.
+pub const BETWEEN: u64 = 12;
+impl Remake {
+    pub fn end(&self) -> u64 {
+        self.to.wrapping_add(self.size).wrapping_add(self.slices.len() as u64 * BETWEEN)
+    }
+    /// Where its bytes go: position and size, one after the other.
+    pub fn places(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (mut at, mut left, mut slices) = (self.to, self.size, self.slices.iter());
+        core::iter::from_fn(move || {
+            let size = if left == 0 { return None } else { slices.next().map_or(left, |s| left.min((*s).into())) };
+            let begin = at;
+            (at, left) = (at + size + BETWEEN, left - size);
+            Some((begin, size))
+        })
+    }
+    pub fn holes(&self) -> impl Iterator<Item = Repeat> {
+        self.places().map(|(to, size)| Repeat { to, from: to as i64, size })
+    }
+}
+
 /// Where a list that is sorted and does not overlap has something in [begin, end).
 fn any_between(all: &[(u64, u64)], begin: u64, end: u64) -> bool {
     let first = all.partition_point(|x| x.1 <= begin);
@@ -225,29 +269,43 @@ pub struct Group {
     pub start: u64,
     /// Bytes of the stream it covers.
     pub raw_size: u64,
+    /// What it has besides, behind those: the contents of what was packed in there, and then the notes about it.
+    pub opened: u64,
+    /// Position of all this among what all groups have. Far copies are counted there. The same as in the stream if no group has
+    /// opened anything.
+    pub held: u64,
     /// Position of its payload in the archive file.
     pub at: u64,
     /// Payload bytes.
     pub size: u64,
     pub blocks: Vec<Block>,
     pub repeats: Vec<Repeat>,
+    /// Sorted by target, like the contents and the notes.
+    pub remakes: Vec<Remake>,
 }
 impl Group {
     pub fn end(&self) -> u64 {
         self.start + self.raw_size
     }
+    /// Everything it has in memory.
+    pub fn whole(&self) -> u64 {
+        self.raw_size + self.opened
+    }
+    pub fn held_end(&self) -> u64 {
+        self.held + self.whole()
+    }
     pub fn far_copies(&self) -> impl Iterator<Item = &Repeat> {
         self.repeats.iter().filter(|r| r.is_far())
     }
-    /// Where the source of a far copy begins in the stream.
+    /// Where the source of a far copy begins, among what all groups have.
     pub fn source_of(&self, r: &Repeat) -> u64 {
-        self.start.wrapping_add_signed(r.from)
+        self.held.wrapping_add_signed(r.from)
     }
 }
-/// The group that a position in the stream belongs to. There may be gaps between groups.
+/// The group that has something at this position, see `Group::held`. There may be gaps between groups.
 pub fn group_at(groups: &[Group], at: u64) -> Option<usize> {
-    let i = groups.partition_point(|g| g.start <= at).checked_sub(1)?;
-    (at < groups[i].end()).then_some(i)
+    let i = groups.partition_point(|g| g.held <= at).checked_sub(1)?;
+    (at < groups[i].held_end()).then_some(i)
 }
 
 #[derive(Clone, Default, Debug)]
@@ -272,6 +330,18 @@ pub const FIRST_VERSION: u8 = 1;
 /// Copies from earlier groups, from Furl 1.3 on. Their groups may be larger, copies are listed in another order, and
 /// packed metadata may consist of parts.
 pub const WITH_FAR_COPIES: u8 = 2;
+/// What was packed in files is opened and made again, from Furl 1.4 on.
+pub const WITH_REMAKES: u8 = 3;
+/// The oldest one in which these groups can be written down.
+pub fn version_for(groups: &[Group]) -> u8 {
+    if groups.iter().any(|g| g.opened != 0 || g.held != g.start) {
+        WITH_REMAKES
+    } else if groups.iter().any(|g| g.far_copies().next().is_some()) {
+        WITH_FAR_COPIES
+    } else {
+        FIRST_VERSION
+    }
+}
 
 /// Whether a name can stand in an archive: nothing that leaves the destination folder or means something special to
 /// Windows. An index with any other name in it is refused as a whole.
@@ -289,8 +359,8 @@ pub fn path_is_plain(p: &str) -> bool {
 /// What `create()` makes at most: it closes a group at 256 MB, though not within a leaf of a file. Decoding needs up to
 /// four times as much memory, whatever the size of the archive.
 const MOST_GROUP: u64 = (256 << 20) + (1 << 20);
-/// With what is copied from earlier groups, which only takes its place in the group.
-const MOST_WITH_COPIES: u64 = 512 << 20;
+/// With what is copied from earlier groups, which only takes its place in the group, and what is made again there.
+pub const MOST_WITH_COPIES: u64 = 512 << 20;
 /// `create()` cuts pieces of at most 4 MB. Threads keep memory for the largest piece they have seen.
 const MOST_PIECE: u32 = 16 << 20;
 /// All paths together, in bytes. Each may repeat most of the one before, so a few bytes can stand for a long one: what a
@@ -321,10 +391,16 @@ impl Index {
         out.sized(self.comment.as_bytes());
 
         out.number(self.groups.len() as u64);
+        let mut held = 0;
         for g in &self.groups {
             let pieces = || g.blocks.iter().flat_map(|b| &b.pieces);
             out.number(g.start);
             out.number(g.raw_size);
+            if version >= WITH_REMAKES {
+                out.number(g.opened);
+                out.number(g.held.wrapping_sub(held));
+                held = g.held.wrapping_add(g.raw_size).wrapping_add(g.opened);
+            }
             out.number(g.at);
             out.number(g.size);
             out.number(g.blocks.len() as u64);
@@ -357,12 +433,19 @@ impl Index {
                     out.number(p.narrow.into());
                 }
             }
-            out.number(g.repeats.len() as u64);
+            // the holes of what is made again are clear without that
+            let mut holes = g.remakes.iter().flat_map(Remake::holes).peekable();
+            let mut is_listed = |r: &Repeat| {
+                while holes.next_if(|x| x.to < r.to).is_some() {}
+                holes.peek() != Some(r)
+            };
+            let repeats: Vec<Repeat> = heap::gather(g.repeats.iter().filter(|r| is_listed(r)).copied());
+            out.number(repeats.len() as u64);
             let mut done = 0;
-            let gaps = g.repeats.iter().map(|r| r.to.wrapping_sub(core::mem::replace(&mut done, r.end())));
+            let gaps = repeats.iter().map(|r| r.to.wrapping_sub(core::mem::replace(&mut done, r.end())));
             let distance = |r: &Repeat| r.to.wrapping_sub(r.from as u64);
             if version == FIRST_VERSION {
-                for (r, gap) in g.repeats.iter().zip(gaps) {
+                for (r, gap) in repeats.iter().zip(gaps) {
                     out.number(gap);
                     out.number(distance(r));
                     out.number(r.size);
@@ -372,11 +455,34 @@ impl Index {
             gaps.for_each(|gap| out.number(gap));
             // what was copied from one place before often goes on there
             let mut last = 0;
-            for d in g.repeats.iter().map(distance) {
+            for d in repeats.iter().map(distance) {
                 out.number_signed(d.wrapping_sub(last) as i64);
                 last = d;
             }
-            g.repeats.iter().for_each(|r| out.number(r.size));
+            repeats.iter().for_each(|r| out.number(r.size));
+            if version < WITH_REMAKES {
+                continue;
+            }
+            out.number(g.remakes.len() as u64);
+            let (mut done, mut content) = (0, g.raw_size);
+            for r in &g.remakes {
+                out.number(r.to.wrapping_sub(done));
+                done = r.end();
+            }
+            g.remakes.iter().for_each(|r| out.number(r.size));
+            for r in &g.remakes {
+                out.number(r.from.wrapping_sub(content));
+                content = r.from.wrapping_add(r.content);
+            }
+            g.remakes.iter().for_each(|r| out.number(r.content));
+            g.remakes.iter().for_each(|r| out.number(r.window));
+            g.remakes.iter().for_each(|r| out.number(r.notes_size)); // they lie one behind the other at the very end
+            g.remakes.iter().for_each(|r| out.number(r.slices.len() as u64));
+            let mut last = 0;
+            for &s in g.remakes.iter().flat_map(|r| &r.slices) {
+                out.number_signed(i64::from(s) - i64::from(last));
+                last = s;
+            }
         }
     }
 
@@ -433,7 +539,7 @@ impl Index {
 
         // Counts are checked against the bytes that so many things take at least, before there is memory for them.
         let group_count = r.number_up_to(data.len() as u64 / 6);
-        let (mut stream_end, mut payloads) = (0, 0);
+        let (mut stream_end, mut held_end, mut payloads) = (0, 0, 0);
         // of every group what comes from elsewhere or is not there: nobody may refer to that from another group
         let mut barred: Vec<Vec<(u64, u64)>> = Vec::new();
         for _ in 0..group_count {
@@ -441,9 +547,17 @@ impl Index {
             let mut g = Group {
                 start: r.number_up_to(MOST_RAW),
                 raw_size: r.number_up_to(if version == FIRST_VERSION { MOST_GROUP } else { MOST_WITH_COPIES }),
-                at: r.number_up_to(payload_end),
                 ..Default::default()
             };
+            g.held = g.start;
+            if version >= WITH_REMAKES {
+                g.opened = r.number_up_to(MOST_WITH_COPIES - g.raw_size);
+                g.held = held_end + r.number_up_to(MOST_RAW);
+                check(g.held <= MOST_RAW)?;
+            }
+            held_end = g.held_end();
+            let whole = g.whole();
+            g.at = r.number_up_to(payload_end);
             g.size = r.number_up_to(payload_end - g.at);
             // payloads lie one behind the other: shared ones would let a small archive hold any amount of work
             check(g.start >= stream_end && g.at >= payloads)?;
@@ -485,7 +599,7 @@ impl Index {
                 p.size = r.number_up_to(0x7fff_ffff) as u32;
                 p.offset = p.offset.wrapping_add(sum);
                 sum += u64::from(p.size);
-                check(p.offset <= g.raw_size && u64::from(p.size) <= g.raw_size - p.offset)?;
+                check(p.offset <= whole && u64::from(p.size) <= whole - p.offset)?;
                 check(p.size != 0 && p.size <= MOST_PIECE)?;
             }
             let mut dictionaries = 0;
@@ -532,40 +646,62 @@ impl Index {
                     c.size = r.number_up_to(g.raw_size);
                 }
             } else {
-                g.repeats.iter_mut().for_each(|c| c.to = r.number_up_to(g.raw_size));
+                g.repeats.iter_mut().for_each(|c| c.to = r.number_up_to(whole));
                 let mut last = 0i64;
                 for c in &mut g.repeats {
                     last = last.wrapping_add(r.number_signed());
                     c.from = last;
                 }
-                g.repeats.iter_mut().for_each(|c| c.size = r.number_up_to(g.raw_size));
+                g.repeats.iter_mut().for_each(|c| c.size = r.number_up_to(whole));
             }
-            let (mut done, mut far, mut closed) = (0, Vec::new(), Vec::new());
+            if version >= WITH_REMAKES {
+                parse_remakes(&mut r, &mut g)?;
+            }
+            // Nobody may refer to what is made again: `far` is what copies in here must not begin in.
+            let mut far: Vec<(u64, u64)> =
+                heap::gather(g.remakes.iter().flat_map(|x| x.holes()).map(|x| (x.to, x.end())));
+            let mut closed = far.clone();
+            let mut done = 0;
             for c in &mut g.repeats {
                 let (gap, distance) = (c.to, c.from);
-                check(gap <= g.raw_size - done)?;
+                check(gap <= whole - done)?;
                 c.to = done + gap;
-                check((0..=(g.start + c.to) as i64).contains(&distance))?;
+                check((0..=(g.held + c.to) as i64).contains(&distance))?;
                 c.from = c.to as i64 - distance;
-                check(c.size != 0 && c.size <= g.raw_size - c.to)?;
+                check(c.size != 0 && c.size <= whole - c.to)?;
+                done = c.end();
+                if c.is_far() || c.is_hole() {
+                    closed.add((c.to, c.end()));
+                }
                 if c.is_far() {
-                    let at = g.start.wrapping_add_signed(c.from);
-                    let from = group_at(&self.groups, at)?;
-                    let begin = at - self.groups[from].start;
-                    check(c.size <= self.groups[from].raw_size - begin)?;
-                    check(!any_between(&barred[from], begin, begin + c.size))?;
                     far.add((c.to, c.end()));
+                }
+            }
+            for all in [&mut far, &mut closed] {
+                all.sort_unstable();
+                check(all.windows(2).all(|x| x[0].1 <= x[1].0))?;
+            }
+            for c in &g.repeats {
+                if c.is_far() {
+                    let at = g.held.wrapping_add_signed(c.from);
+                    let from = group_at(&self.groups, at)?;
+                    let begin = at - self.groups[from].held;
+                    check(c.size <= self.groups[from].whole() - begin)?;
+                    check(!any_between(&barred[from], begin, begin + c.size))?;
                 } else if !c.is_hole() {
                     let begin = c.from as u64;
                     check(begin + c.size <= c.to && !any_between(&far, begin, begin + c.size))?;
                 }
-                if c.is_far() || c.is_hole() {
-                    closed.add((c.to, c.end()));
-                }
-                done = c.end();
+            }
+            if !g.remakes.is_empty() {
+                let holes: Vec<Repeat> = heap::gather(g.remakes.iter().flat_map(Remake::holes));
+                g.repeats.add_all(&holes);
+                g.repeats.sort_unstable_by_key(|c| c.to);
+                // some may lie in what is made again, which only shows now
+                check(g.repeats.windows(2).all(|x| x[0].end() <= x[1].to))?;
             }
             check(r.ok() && pieces_fit(&g))?;
-            check(g.raw_size - far.iter().map(|x| x.1 - x.0).sum::<u64>() <= MOST_GROUP)?;
+            check(version >= WITH_REMAKES || whole - far.iter().map(|x| x.1 - x.0).sum::<u64>() <= MOST_GROUP)?;
             self.groups.add(g);
             barred.add(closed);
         }
@@ -638,6 +774,50 @@ impl Index {
     }
 }
 
+fn parse_remakes(r: &mut ByteReader, g: &mut Group) -> Option<()> {
+    let check = |b: bool| b.then_some(());
+    let whole = g.whole();
+    g.remakes.stretch(r.number_up_to(r.left() as u64 / 6) as usize, Remake::default());
+    let fields: [fn(&mut Remake) -> &mut u64; 7] = [
+        |x| &mut x.to,
+        |x| &mut x.size,
+        |x| &mut x.from,
+        |x| &mut x.content,
+        |x| &mut x.window,
+        |x| &mut x.notes_size,
+        |x| &mut x.notes, // how many slices, for now
+    ];
+    for field in fields {
+        g.remakes.iter_mut().for_each(|x| *field(x) = r.number_up_to(whole));
+    }
+    let mut last = 0i64;
+    for x in &mut g.remakes {
+        check(x.notes <= r.left() as u64)?;
+        x.slices.make_room(x.notes as usize);
+        for _ in 0..x.notes {
+            last = last.wrapping_add(r.number_signed());
+            check(last > 0 && last < x.size as i64)?;
+            x.slices.push(last as u32);
+        }
+        check(x.slices.iter().map(|s| u64::from(*s)).sum::<u64>() < x.size.max(1))?; // so none of them is empty
+    }
+    let notes: u64 = g.remakes.iter().map(|x| x.notes_size).sum();
+    check(r.ok() && notes <= g.opened)?;
+    // files, contents, notes
+    let (mut to, mut from, mut notes) = (0, g.raw_size, whole - notes);
+    let notes_begin = notes;
+    for x in &mut g.remakes {
+        check(x.to <= g.raw_size - to && x.from <= notes_begin - from)?;
+        (x.to, x.from) = (x.to + to, x.from + from);
+        check(x.size != 0 && x.size + x.slices.len() as u64 * BETWEEN <= g.raw_size - x.to)?;
+        check(x.content <= notes_begin - x.from && x.window <= x.from - g.raw_size)?;
+        check(x.window <= replay::MOST_WINDOW && x.content <= MOST_CONTENT && x.notes_size != 0)?;
+        x.notes = notes;
+        (to, from, notes) = (x.end(), x.from + x.content, notes + x.notes_size);
+    }
+    Some(())
+}
+
 /// The pieces of a group must cover its live bytes exactly once.
 fn pieces_fit(g: &Group) -> bool {
     let pieces = g.blocks.iter().flat_map(|b| &b.pieces);
@@ -650,7 +830,7 @@ fn pieces_fit(g: &Group) -> bool {
         }
         at = end;
     }
-    at == LiveMap::new(&g.repeats, g.raw_size).size()
+    at == LiveMap::new(&g.repeats, g.whole()).size()
 }
 
 #[cfg(test)]
@@ -695,8 +875,10 @@ mod tests {
             raw_size: u64::from(own) + repeats.iter().map(|r| r.2).sum::<u64>(),
             at,
             size: own.into(),
+            held: start,
             blocks: vec![block(own)],
             repeats: repeats.iter().map(|&(to, from, size)| Repeat { to, from, size }).collect(),
+            ..Default::default()
         };
         let read = |groups: &[Group], version: u8| {
             let index = Index { groups: groups.to_vec(), created: 7, ..Default::default() };

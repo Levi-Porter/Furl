@@ -2,7 +2,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::index::Repeat;
+use super::index::{Remake, Repeat};
 use crate::StopToken;
 use crate::base::aside::Aside;
 use crate::base::bytes::ByteWriter;
@@ -14,7 +14,7 @@ use crate::codec::text::words::WordCounter;
 use crate::codec::{bwt, lz, runs};
 
 /// Where a file lies in the group (or the part of it that does).
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct FilePart {
     /// In the group.
     pub offset: u64,
@@ -113,6 +113,11 @@ pub struct RawGroup<'a> {
     pub words: &'a [WordCounter],
     /// Working memory that all groups have in common.
     pub space: &'a Stock<Arena>,
+    /// How much at the end is not of files but has been opened, and what is made of that.
+    pub opened: u64,
+    pub remakes: Vec<Remake>,
+    /// What is not to be coded for that reason. Sorted by target.
+    pub holes: &'a [Repeat],
     /// No other group comes after this one ...
     pub last: bool,
     /// ... nor before.
@@ -132,8 +137,11 @@ pub struct Patience {
     /// For everything, if files are no larger than this on average. To open them takes longer than all else then, as a
     /// virus scanner looks at each of them. Most of them are source code and the like, which gains the most.
     pub file: AtomicU64,
+    /// To open what is packed in a big file, if that is no larger. Files that are packed as a whole and many small ones are always opened.
+    pub packed: AtomicU64,
 }
-pub static PATIENCE: Patience = Patience { text: AtomicU64::new(64 << 20), file: AtomicU64::new(48 << 10) };
+pub static PATIENCE: Patience =
+    Patience { text: AtomicU64::new(64 << 20), file: AtomicU64::new(48 << 10), packed: AtomicU64::new(64 << 20) };
 
 /// How large groups get. Tests make them small to see what several have to do with each other.
 pub struct GroupSizes {

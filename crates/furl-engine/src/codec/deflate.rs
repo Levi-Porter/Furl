@@ -2,6 +2,7 @@
 //! uses for large files in ZIP archives.
 use core::arch::x86_64::__m128i;
 
+use crate::base::heap::Roomy;
 use crate::base::{Buffer, Fault, Res, SLACK, likely, load, store};
 
 /// Input that comes in portions.
@@ -19,6 +20,14 @@ pub struct Whole<'a>(Option<&'a [u8]>);
 impl<'a> Whole<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self(Some(data))
+    }
+}
+/// Two portions.
+pub struct Both<'a>(pub [&'a [u8]; 2]);
+impl Portions for Both<'_> {
+    fn next(&mut self) -> Res<&[u8]> {
+        let [first, second] = &mut self.0;
+        Ok(core::mem::take(if first.is_empty() { second } else { first }))
     }
 }
 impl Portions for Whole<'_> {
@@ -57,6 +66,10 @@ impl<'a> BitSource<'a> {
             ended: false,
             single: [0; 8],
         }
+    }
+    /// Whether there was nothing left to read.
+    pub fn has_ended(&self) -> bool {
+        self.ended
     }
     /// Why the input could not be read, or that it is damaged.
     pub fn fault(&mut self) -> Fault {
@@ -269,11 +282,32 @@ enum State {
     Done,
 }
 
+/// What a stream consists of, for whoever wants to make it again.
+#[derive(Default)]
+pub struct Log {
+    /// 0 for a byte, or length << 16 | distance.
+    pub tokens: Vec<u32>,
+    pub blocks: Vec<BlockSeen>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlockSeen {
+    /// 0: stored, 1: the usual codes, 2: its own.
+    pub kind: u8,
+    pub last: bool,
+    /// Bytes of a stored one, else tokens.
+    pub count: usize,
+    /// Where its own codes begin and end in the stream, in bits.
+    pub codes: (u64, u64),
+}
+
 pub struct Inflater {
     large: bool,
     state: State,
     last_at: u64,
-    last: bool,         // block
+    last: bool,  // block
+    before: u64, // content that is not in the buffer any more
+    pause: u64,  // from so much content on, see `pause_after()`
+    log: Option<Box<Log>>,
     stored_left: usize, // of a stored block
     match_left: usize,  // of a match that did not fit
     distance: usize,
@@ -356,6 +390,82 @@ fn build(table: &mut [Entry], primary: u32, lengths: &[u8], entry_of: impl Fn(us
     true
 }
 
+/// The lengths of the codes of a block, first those for literals and lengths, then those for distances; how many the first ones are,
+/// and all together.
+pub fn read_lengths(from: &mut BitSource<'_>, large: bool) -> Option<([u8; 286 + 32], usize, usize)> {
+    if !from.need(14) {
+        return None;
+    }
+    let (literals, distances) = (from.take(5) as usize + 257, from.take(5) as usize + 1);
+    let n = from.take(4) as usize + 4;
+    if literals > 286 || (distances > 30 && !large) {
+        return None;
+    }
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut code_lengths = [0u8; 19];
+    for i in &ORDER[..n] {
+        if !from.need(3) {
+            return None;
+        }
+        code_lengths[*i] = from.take(3) as u8;
+    }
+    // these codes have seven bits at most
+    let mut symbol = [0xffu8; 128];
+    let (mut code, mut space) = (0u32, 0);
+    for b in 1..=7u32 {
+        for (s, l) in code_lengths.iter().enumerate() {
+            if u32::from(*l) != b {
+                continue;
+            }
+            if code >= 1 << b {
+                return None;
+            }
+            for x in symbol[reversed(code, b)..].iter_mut().step_by(1 << b) {
+                *x = s as u8;
+            }
+            code += 1;
+            space += 128 >> b;
+        }
+        code <<= 1;
+    }
+    if space != 128 {
+        return None;
+    }
+    let mut lengths = [0u8; 286 + 32];
+    let all = literals + distances;
+    let mut i = 0;
+    while i < all {
+        from.fill();
+        let s = symbol[from.peek() & 127];
+        if s == 0xff || from.count < u32::from(code_lengths[usize::from(s)]) {
+            return None;
+        }
+        from.drop_bits(u32::from(code_lengths[usize::from(s)]));
+        if s < 16 {
+            lengths[i] = s;
+            i += 1;
+            continue;
+        }
+        let (bits, least) = match s {
+            16 => (2, 3),
+            17 => (3, 3),
+            _ => (7, 11),
+        };
+        if !from.need(bits) || (s == 16 && i == 0) {
+            return None;
+        }
+        let times = from.take(bits) as usize + least;
+        if times > all - i {
+            return None;
+        }
+        let v = if s == 16 { lengths[i - 1] } else { 0 };
+        lengths[i..i + times].fill(v);
+        i += times;
+    }
+    // without that one the block would have no end
+    (lengths[256] != 0).then_some((lengths, literals, all))
+}
+
 impl Inflater {
     /// `large`: the variant with a window of 64 KB.
     pub fn new(large: bool) -> Self {
@@ -364,6 +474,9 @@ impl Inflater {
             state: State::Between,
             last_at: 0,
             last: false,
+            before: 0,
+            pause: u64::MAX,
+            log: None,
             stored_left: 0,
             match_left: 0,
             distance: 0,
@@ -376,6 +489,36 @@ impl Inflater {
     /// Where the last block begins, see `BitSource::position()`. Known at the end.
     pub fn last_block(&self) -> u64 {
         self.last_at
+    }
+
+    /// To go on in the middle of a stream, between two blocks. `window`: the content before, as much of it as there is, 32 KB
+    /// at most. What follows is written down.
+    pub fn resume(&mut self, window: &[u8]) {
+        self.out[..window.len()].copy_from_slice(window);
+        (self.at, self.before, self.pause) = (window.len(), 0, u64::MAX);
+        (self.state, self.last, self.stored_left, self.match_left) = (State::Between, false, 0, 0);
+    }
+    /// Writes down what comes, or not any more. Returns what there is so far.
+    pub fn log(&mut self, log: Option<Box<Log>>) -> Option<Box<Log>> {
+        core::mem::replace(&mut self.log, log)
+    }
+    /// All content so far, with the window from which it went on.
+    pub fn content(&self) -> u64 {
+        self.before + self.at as u64
+    }
+    /// Stops at the end of the block that brings the content to this size. `next()` is empty then until this is called again.
+    pub fn pause_after(&mut self, content: u64) {
+        self.pause = content;
+    }
+    pub fn is_done(&self) -> bool {
+        self.state == State::Done
+    }
+    pub fn is_between_blocks(&self) -> bool {
+        self.state == State::Between && !self.last
+    }
+    /// The last 32 KB of the content, or all if there is less.
+    pub fn window(&self) -> &[u8] {
+        &self.out[self.at.saturating_sub(WINDOW / 2)..self.at]
     }
 
     fn build(&mut self, literals: &[u8], distances: &[u8]) -> bool {
@@ -397,7 +540,11 @@ impl Inflater {
         }
         self.last_at = from.position();
         self.last = from.take(1) != 0;
-        match from.take(2) {
+        let kind = from.take(2);
+        if let Some(log) = &mut self.log {
+            log.blocks.add(BlockSeen { kind: kind as u8, last: self.last, count: 0, codes: (0, 0) });
+        }
+        match kind {
             0 => {
                 from.to_byte_border();
                 if !from.need(32) {
@@ -405,6 +552,9 @@ impl Inflater {
                 }
                 let n = from.take(16);
                 self.stored_left = n as usize;
+                if let Some(block) = self.log.as_mut().and_then(|log| log.blocks.last_mut()) {
+                    block.count = n as usize;
+                }
                 self.state = State::Stored;
                 n ^ from.take(16) == 0xffff
             }
@@ -420,84 +570,20 @@ impl Inflater {
             }
             2 => {
                 self.state = State::Coded;
-                self.read_codes(from)
+                let begin = from.position();
+                let good = self.read_codes(from);
+                if let Some(block) = self.log.as_mut().and_then(|log| log.blocks.last_mut()) {
+                    block.codes = (begin, from.position());
+                }
+                good
             }
             _ => false,
         }
     }
 
     fn read_codes(&mut self, from: &mut BitSource<'_>) -> bool {
-        if !from.need(14) {
-            return false;
-        }
-        let (literals, distances) = (from.take(5) as usize + 257, from.take(5) as usize + 1);
-        let n = from.take(4) as usize + 4;
-        if literals > 286 || (distances > 30 && !self.large) {
-            return false;
-        }
-        const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-        let mut code_lengths = [0u8; 19];
-        for i in &ORDER[..n] {
-            if !from.need(3) {
-                return false;
-            }
-            code_lengths[*i] = from.take(3) as u8;
-        }
-        // these codes have seven bits at most
-        let mut symbol = [0xffu8; 128];
-        let (mut code, mut space) = (0u32, 0);
-        for b in 1..=7u32 {
-            for (s, l) in code_lengths.iter().enumerate() {
-                if u32::from(*l) != b {
-                    continue;
-                }
-                if code >= 1 << b {
-                    return false;
-                }
-                for x in symbol[reversed(code, b)..].iter_mut().step_by(1 << b) {
-                    *x = s as u8;
-                }
-                code += 1;
-                space += 128 >> b;
-            }
-            code <<= 1;
-        }
-        if space != 128 {
-            return false;
-        }
-        let mut lengths = [0u8; 286 + 32];
-        let all = literals + distances;
-        let mut i = 0;
-        while i < all {
-            from.fill();
-            let s = symbol[from.peek() & 127];
-            if s == 0xff || from.count < u32::from(code_lengths[usize::from(s)]) {
-                return false;
-            }
-            from.drop_bits(u32::from(code_lengths[usize::from(s)]));
-            if s < 16 {
-                lengths[i] = s;
-                i += 1;
-                continue;
-            }
-            let (bits, least) = match s {
-                16 => (2, 3),
-                17 => (3, 3),
-                _ => (7, 11),
-            };
-            if !from.need(bits) || (s == 16 && i == 0) {
-                return false;
-            }
-            let times = from.take(bits) as usize + least;
-            if times > all - i {
-                return false;
-            }
-            let v = if s == 16 { lengths[i - 1] } else { 0 };
-            lengths[i..i + times].fill(v);
-            i += times;
-        }
-        // without that one the block would have no end
-        lengths[256] != 0 && self.build(&lengths[..literals], &lengths[literals..all])
+        read_lengths(from, self.large)
+            .is_some_and(|(lengths, literals, all)| self.build(&lengths[..literals], &lengths[literals..all]))
     }
 
     fn stored(&mut self, from: &mut BitSource<'_>) -> bool {
@@ -540,10 +626,30 @@ impl Inflater {
         self.match_left -= n;
     }
 
-    fn coded(&mut self, from: &mut BitSource<'_>) -> bool {
+    fn coded<const LOG: bool>(&mut self, from: &mut BitSource<'_>) -> bool {
+        let mut log = if LOG { self.log.take() } else { None };
+        let good = self.coded_with::<LOG>(from, log.as_deref_mut());
+        if LOG {
+            self.log = log;
+        }
+        good
+    }
+    #[inline(always)]
+    fn coded_with<const LOG: bool>(&mut self, from: &mut BitSource<'_>, mut log: Option<&mut Log>) -> bool {
         const LITERAL_MASK: usize = (1 << LITERAL_BITS) - 1;
         const DISTANCE_MASK: usize = (1 << DISTANCE_BITS) - 1;
+        let first = log.as_ref().map_or(0, |log| log.tokens.len());
+        let count = |log: Option<&mut Log>| {
+            if let Some(log) = log
+                && let Some(block) = log.blocks.last_mut()
+            {
+                block.count += log.tokens.len() - first;
+            }
+        };
         while self.at < ROOM {
+            if LOG && let Some(log) = &mut log {
+                log.tokens.make_room(1);
+            }
             // Up to 48 bits are needed for a length and a distance, 63 in the variant. Where the input ends they are
             // zeros, and the count shows it.
             from.fill();
@@ -563,10 +669,14 @@ impl Inflater {
             if e.kind == LITERAL {
                 self.out[self.at] = e.value as u8;
                 self.at += 1;
+                if LOG && let Some(log) = &mut log {
+                    log.tokens.push(0);
+                }
                 continue;
             }
             if e.kind == END {
                 self.state = State::Between;
+                count(log);
                 return true;
             }
             if !from.need(u32::from(e.kind)) {
@@ -592,12 +702,16 @@ impl Inflater {
             if self.distance > self.at {
                 return false;
             }
+            if LOG && let Some(log) = &mut log {
+                log.tokens.push((length << 16 | self.distance) as u32);
+            }
             self.match_left = length;
             self.copy_match();
             if self.match_left != 0 {
-                return true; // the buffer is full
+                break; // the buffer is full
             }
         }
+        count(log);
         true
     }
 
@@ -608,6 +722,7 @@ impl Inflater {
             // what later matches can refer to stays
             self.out.copy_within(ROOM - WINDOW..ROOM, 0);
             self.at = WINDOW;
+            self.before += (ROOM - WINDOW) as u64;
         }
         let begin = self.at;
         while self.match_left != 0 && self.at < ROOM {
@@ -619,9 +734,11 @@ impl Inflater {
                     self.state = State::Done;
                     true
                 }
+                State::Between if self.content() >= self.pause => break,
                 State::Between => self.begin_block(from),
                 State::Stored => self.stored(from),
-                _ => self.coded(from),
+                _ if self.log.is_some() => self.coded::<true>(from),
+                _ => self.coded::<false>(from),
             };
             if !good {
                 return Err(from.fault());

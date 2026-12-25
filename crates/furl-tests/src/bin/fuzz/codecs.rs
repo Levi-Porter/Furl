@@ -8,12 +8,13 @@ use furl_engine::base::pool::Pool;
 use furl_engine::base::{Buffer, SLACK};
 use furl_engine::codec::exe::{self, Region};
 use furl_engine::codec::quick::odd::odd_block;
+use furl_engine::codec::replay::{self, foresight::MANNERS};
 use furl_engine::codec::samples::{self, Shape};
 use furl_engine::codec::text::lzp;
 use furl_engine::codec::text::wide::{narrow, narrow_bound, widen};
 use furl_engine::codec::text::words::{self, Dictionary, WordCounter};
 use furl_engine::codec::{bwt, lz, quick, runs};
-use furl_tests::{Content, Kind, Rng};
+use furl_tests::{Content, Kind, Packer, Rng};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc};
 
 use crate::damage::{below, odd_number, spoil_bytes};
@@ -150,6 +151,8 @@ impl Codecs {
             Self::samples,
             Self::small,
             Self::wide,
+            Self::replay,
+            Self::replay,
         ];
         unsafe { rng.pick(&cases)(self, rng) };
     }
@@ -451,6 +454,53 @@ impl Codecs {
         let from = self.source.with_slack(&coded, rng);
         let ok = samples::decode(from, coded.len(), to, n, &shape, &mut space);
         judge("samples", ok, spoiled, bytes(to, n), &data);
+    }
+
+    unsafe fn replay(&mut self, rng: &mut Rng) {
+        note("streams of DEFLATE");
+        let data = self.some_data(rng, 100_000);
+        let packer = Packer::any(rng);
+        let packed = packer.pack(&data, rng);
+        let size = *rng.pick(&[3000, 30_000, u64::MAX]);
+        // a stream that somebody has spoiled ends somewhere, and that is all
+        let mut spoiled = packed.clone();
+        if spoil(&mut spoiled, rng) {
+            let part = rng.below(spoiled.len() + 1);
+            let two = [self.source.exactly(&spoiled[..part], rng), self.second.exactly(&spoiled[part..], rng)];
+            let (units, _) = replay::follow(two, rng.below(8) as u32, &[], size, 1 << 22);
+            count(format!("streams of DEFLATE, spoiled, {}", if units.is_empty() { "nothing" } else { "something" }));
+            let whole = self.source.exactly(&spoiled, rng);
+            for u in units.iter().filter(|u| u.begin >= 8) {
+                let mut content = vec![0; u.size as usize];
+                replay::note(whole, u, &mut content, &mut rng.below(MANNERS.len()), rng.one_in(2));
+            }
+            return;
+        }
+        let (units, _) = replay::follow([&packed, &[]], 0, &[], size, u64::MAX);
+        check(units.last().is_some_and(|u| u.last), "streams of DEFLATE: a good one does not come to its end");
+        let Some(u) = units.get(rng.below(units.len().max(1))) else { return };
+        let mut content = vec![0; u.size as usize];
+        let Some(mut notes) = replay::note(&packed, u, &mut content, &mut packer.manner.clone(), true) else {
+            return count("streams of DEFLATE, stay closed");
+        };
+        let range = u.bytes();
+        let wanted = &packed[range.start as usize..range.end as usize];
+        let mut bad = spoil(&mut notes, rng);
+        let mut n = wanted.len();
+        let mut window = u.window.len();
+        let mut all = [&u.window[..], &content].concat();
+        match rng.below(12) {
+            0 => n = rng.size(200_000),
+            1 => window = odd_number(window as u64, rng) as usize,
+            2 => all.truncate(rng.below(all.len() + 1)),
+            3 => spoil_bytes(&mut all, rng),
+            _ => {}
+        }
+        all.truncate(MOST);
+        bad |= n != wanted.len() || window != u.window.len() || all != [&u.window[..], &content].concat();
+        let to = std::slice::from_raw_parts_mut(self.target.place(n, rng), n);
+        let ok = replay::play(self.source.exactly(&notes, rng), self.second.exactly(&all, rng), window, to);
+        judge("streams of DEFLATE", ok, bad, to, wanted);
     }
 
     unsafe fn small(&mut self, rng: &mut Rng) {

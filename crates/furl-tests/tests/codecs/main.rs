@@ -4,4 +4,5 @@ mod block_sort;
 mod lz;
 mod programs;
 mod quick;
+mod replay;
 mod small;

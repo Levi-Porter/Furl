@@ -21,8 +21,10 @@ Level -1 takes a shorter way: words, operands and samples as above, but everythi
 quick LZ codec with plain Huffman codes. The other levels differ only in how large the blocks are and how hard the encoder
 searches; a reader does not need to know the level.
 
-Before that, long repeats anywhere in the archive (whole files, other versions of a file) are found by content and kept
-only once. Everything is cut so that many threads can work at the same time, both when packing and when unpacking.
+Before that, what is packed inside of files is opened (ZIP files and everything that is made like them, GZIP, PNG pictures, PDF
+documents), so that its content is packed like everything else, and long repeats anywhere in the archive (whole files, other
+versions of a file) are found by content and kept only once. Everything is cut so that many threads can work at the same time,
+both when packing and when unpacking.
 
 ## File
 
@@ -30,7 +32,7 @@ only once. Everything is cut so that many threads can work at the same time, bot
 
 | At | Size | |
 |---:|---:|---|
-| 0 | 8 | signature `46 55 52 4C 1A 0D 0A`, format version `01` or `02` |
+| 0 | 8 | signature `46 55 52 4C 1A 0D 0A`, format version `01` to `03` |
 | 8 | 4 | flags: 1 = encrypted |
 | 12 | 4 | rounds of the password function |
 | 16 | 8 | position of the index |
@@ -44,8 +46,9 @@ A new archive is written to a temporary file and renamed when it is complete, so
 
 **Versions.** An archive has the first version that can say all there is to say. Version 2 (Furl 1.3) is needed as soon as a
 group copies something from another one, which takes more than one group, so more than 256 MB of files. It lists copies in
-another order, allows larger groups, and packs long metadata in parts. Everything else is the same. Older versions of Furl
-say that such an archive was made by a newer one.
+another order, allows larger groups, and packs long metadata in parts. Version 3 (Furl 1.4) is needed as soon as something that
+was packed in a file has been opened, see "Streams that are made again". Everything else is the same. Older versions of Furl say
+that such an archive was made by a newer one.
 
 Checksums are 64 bits, not cryptographic (`base/hash.rs`); of those of the blocks the index keeps the lower 32. They cover
 stored bytes, so damage is noticed before anything is decoded. Files have a second checksum over their contents: hashes of
@@ -96,6 +99,12 @@ to the one before, then all sizes.
 **Far copies** (version 2, `archive/earlier.rs`) have a distance that leads out of the group. Their source lies within one
 earlier group and touches nothing there that is a hole or a far copy itself, and copies within a group take nothing from its
 far copies. So there are no chains: whoever restores a part of a group needs some parts of others for it, and nothing beyond.
+
+**Contents behind files** (version 3). A group can have more in memory than its part of the stream: behind the files lie the
+contents of streams that have been opened, and at the very end the notes about these. Copies, blocks and pieces do not care what
+is what. In front of the position of its payload every group then has two more numbers: how much lies behind its files, and the gap
+between the end of all that the group before has in memory and its own beginning, both counted with contents and notes. Distances
+of far copies count in the same way, so contents can be copied from other groups, and others from them.
 
 **Blocks and pieces.** A block has a codec, a lane, a payload size, a checksum, and a list of pieces. A piece says which live
 bytes it restores, how many bytes it has inside the block, and which transforms were applied, in this order: 16 = UTF-16
@@ -148,6 +157,53 @@ length. Keeps the sort quick where data repeats a lot.
 codes displacements, immediates and jump targets with models that know the instruction. The tables linkers add (exception
 table, relocations, ...) get their own models.
 
+## Streams that are made again
+
+`archive/opened.rs`, `codec/replay`; version 3 only
+
+ZIP files, PNG pictures and many others hold streams of DEFLATE, in which no codec finds anything any more. Such a stream is cut into
+units of whole blocks with about a megabyte of content. The content is kept instead of the packed bytes, and in the end those are
+made of it again, bit for bit.
+
+The content alone does not say how it was packed: which of many possible matches were chosen, where blocks end, which codes
+they have. But nearly every such stream comes from zlib or one of its descendants, and what these do follows from the content and
+their settings. So a reader does what that packer would have done, and the *notes* only say where it did something else. For most
+files that is one byte in a thousand of the packed ones, or less.
+
+A group lists its streams behind its copies, sorted by place. First how many there are, then each of these numbers for all of them:
+
+1. the gap between the end of the one before and the beginning of the packed bytes, which lie in the files,
+2. how many packed bytes there are,
+3. the gap between the end of the content before (at first: of the files) and its own content,
+4. how much content there is, 16 MB at most,
+5. how many bytes in front of the content belong to the same stream and are needed as well, 32 KB at most,
+6. how many bytes of notes there are; they lie one behind the other at the end of the group,
+7. in how many slices the packed bytes are cut, minus 1.
+
+Then come the sizes of all slices but the last one of each, as differences to the one before. Slices are for PNG files: 12 bytes
+lie between two of them that are not part of the stream (checksum, size and name).
+
+The packed bytes themselves are holes that the list of copies does not mention. They are made when everything else in the group has
+been restored. Nobody copies from there. Content that turned out to be of no use is a hole as well.
+
+**Notes** begin with the manner of the packer, one byte, see below. If that packs in parts, a number says how much of the first part
+came before this unit. The next byte says in which bit of its first byte the unit begins, + 8 if the stream ends with it. If that is
+not the first bit, a byte with the bits before it follows. Then
+
+- the number of blocks, and for each a byte (0 stored, 1 usual codes, 2 own codes; + 4 for the last one of the stream; + 8 if its codes
+  are not those that zlib makes for these symbols), how many tokens or stored bytes it has, and with + 8 the size of the
+  description of its codes in bits, and the bits;
+- the number of tokens that are not as foretold, and for each how many were right in between, its length - 2 or 0 for a
+  single byte, and for a length its distance, or 0 if at least the distance was right.
+
+**Manners** (`codec/replay/foresight.rs`, `MANNERS`) name a packer and its level: how it goes on from one match to the next, its hash
+function, how many places it looks at, which matches it finds too short or too far away. There are those of zlib, zlib with more
+memory, zlib with the CRC instructions (Chromium, Cloudflare), Intel's version (.NET 3 to 8), zlib-ng and zlib-rs (.NET 9, Rust), the
+settings for pictures, and packages of Windows. This table and all that `Foresight` does with it are part of the format, down to the
+last guess: a change would make other bytes of the same notes. New packers can only be added at the end, with another version
+of the format. So that nobody can make a reader search for ever, there is a limit to how many places it looks at (`patience_for`),
+and streams that would exceed it stay as they are.
+
 ## Entropy coding
 
 `codec/cdf.rs`; the operands have a coder of their own, `codec/exe/coder.rs`.
@@ -169,7 +225,8 @@ that size, the remainder is noise and goes out as it is.
 | | |
 |---|---|
 | Size of a file or archive | 2^60 bytes |
-| Group | 257 MB (a file is only cut at whole megabytes); in version 2 with far copies 512 MB, and 257 MB without them |
+| Group | 257 MB (a file is only cut at whole megabytes); in version 2 with far copies 512 MB, and 257 MB without them; in version 3 512 MB with contents and notes |
+| Content of a stream that is made again | 16 MB, streams are cut into units |
 | Piece | 16 MB |
 | Sorted block | 16 MB |
 | LZ block | 4 MB |

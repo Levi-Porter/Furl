@@ -8,52 +8,20 @@ PC, which takes administrator rights, and it can update itself afterwards. The Z
 
 ![An archive in Furl](docs/images/archive.png)
 
-**A folder**: Python's source code, 101 MB in 4,498 files, on eight cores of a Ryzen 9 5950X that had some other work to do as well.
-zstd needs tar for that.
+## How it compares
 
-| | size | pack | unpack |
-|---|---:|---:|---:|
-| **Furl -1**, fast | 23.9 MB | 0.31 s | 2.4 s |
-| **Furl -2**, balanced (default) | 19.8 MB | 0.76 s | 2.0 s |
-| **Furl -3**, maximum | 19.7 MB | 1.3 s | 2.2 s |
-| tar + zstd (default) | 26.5 MB | 1.4 s | 2.9 s |
-| 7-Zip (default) | 20.6 MB | 30 s | 4.6 s |
-| 7-Zip -mx9 | 20.0 MB | 40 s | 5.4 s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmarks-dark.svg">
+  <img alt="Bars for size, time to pack and time to unpack. Source code, 101 MB: Furl Balanced 17.7 MB in 0.8 s, zstd 26.5 MB in 0.7 s, 7-Zip Ultra 20.0 MB in 37 s. One large file, 212 MB: 48.5 MB in 0.27 s, 66.2 MB in 0.35 s, 48.7 MB in 77 s. Packages, 260 MB: 137 MB in 3.8 s, 237 MB in 0.6 s, 228 MB in 41 s. A large folder, 7.3 GB: 1,223 MB in 6.8 s, 2,084 MB in 15 s, 897 MB in 210 s, and Furl Maximum 783 MB in 27 s." src="docs/images/benchmarks-light.svg" width="880">
+</picture>
 
-**One large file** with mixed contents, 212 MB ([Silesia](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia)), on all 16 cores:
+Furl 1.4.0, 7-Zip 26.06 and zstd 1.5.7 at their defaults, 7-Zip also at `-mx9`, on the 16 cores of a Ryzen 9 5950X. zstd needs tar for folders. Best of several runs, and everything
+unpacked was compared with the original. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has all numbers as tables, the conditions, and the cases where Furl does not win.
 
-| | size | pack | unpack |
-|---|---:|---:|---:|
-| **Furl -1**, fast | 57.6 MB | 0.16 s | 0.10 s |
-| **Furl -2**, balanced (default) | 48.5 MB | 0.28 s | 0.18 s |
-| **Furl -3**, maximum | 44.0 MB | 1.8 s | 0.31 s |
-| zstd (default) | 66.2 MB | 0.45 s | 0.35 s |
-| zstd -T0 | 66.2 MB | 0.27 s | 0.32 s |
-| 7-Zip (default) | 49.6 MB | 27 s | 1.0 s |
-| 7-Zip -mx9 | 48.7 MB | 99 s | 2.7 s |
-
-**A large folder whose files have much in common**: 7.3 GB in 13,847 files that the Rust compiler had left in a project, on all 16 cores. The same goes
-for backups and for several versions of something: what repeats is found however far apart it is.
-
-| | size | pack | unpack | memory to pack |
-|---|---:|---:|---:|---:|
-| **Furl -1**, fast | 1,386 MB | 3.9 s | 6.0 s | 1.9 GB |
-| **Furl -2**, balanced (default) | 1,224 MB | 5.2 s | 6.7 s | 2.3 GB |
-| **Furl -3**, maximum | 796 MB | 23 s | 8.5 s | 4.0 GB |
-| tar + zstd -T0 | 2,084 MB | 18 s | 20 s | 0.2 GB |
-| 7-Zip (default) | 1,260 MB | 145 s | 22 s | 8.2 GB |
-| 7-Zip -mx9 | 897 MB | 252 s | 17 s | 43.7 GB |
-
-Which level is for what:
-
-- `-1` for when time counts: quicker still, with archives that are clearly smaller than those of zstd at its default level.
-- `-2` for almost everything. Folders usually come out smaller than with 7-Zip at its strongest setting (a few kinds of files up to 0.5 %
-  larger), and sooner than with tar and zstd, in both directions. Large folders of programs and libraries like the one above are the exception:
-  there `-3` is worth its time. The same goes for most large files on many cores; with eight, zstd can be
-  up to 1.4 times as quick there.
-- `-3` for archives that are kept or sent: programs and large files get another 9 to 15 % smaller, in two to five times the time.
-
-`docs/BENCHMARKS.md` has all numbers, the conditions, and the cases where Furl does not win.
+- **Balanced** (`-2`, default) is for almost everything: smaller than 7-Zip at its strongest setting (except for large folders of programs and libraries, like the last one), and at least ten times
+  as quick. It takes about as long as zstd or less; only packed files take longer, because it opens them.
+- **Maximum** (`-3`) is for archives that are kept or sent: 12 to 52 % smaller than 7-Zip at its strongest setting here, and 6 to 60 times as quick.
+- **Fast** (`-1`) is for when time counts: smaller than zstd, and more than twice as quick in both directions. It leaves packed files as they are.
 
 ## The app
 
@@ -72,6 +40,8 @@ went well. Windows 11 shows the entry under "Show more options".
 **Self-extracting archives.** Choose `.furl.exe` for a new one: it unpacks itself on any PC with Windows 10 or 11, for people who do not have Furl. They
 choose where it goes in a small window, and you can suggest a file that is opened afterwards, a `setup.exe` for example. Windows usually hides `.exe`, so
 they see "photos.furl" with Furl's icon. Furl opens and changes them like any other archive, and opens those of 7-Zip and WinRAR.
+
+<img alt="A self-extracting archive asks where its files go" src="docs/images/self-extracting.png" width="460">
 
 **Installing.** Furl goes into Program Files. The installer has a tick for the right-click menu, for opening `.furl` files with Furl, for offering
 Furl under "Open with" for ZIP, 7z, RAR and other archives, and for the `furl` command in the command line (PATH). Untick what you do not want;
@@ -123,6 +93,9 @@ checksums for the contents of files, so nobody can tell if those are damaged. Fu
 
 ## What it does differently
 
+- **It opens what is packed already.** ZIP files, app packages, documents, PNG pictures, GZIP, and programs with such data in them hardly shrink with other archivers.
+  Furl takes the packed data apart, compresses the contents in its own way, and makes the very same bytes of them again when you unpack. If the contents lie beside such a file
+  as well, it takes next to nothing. JPEG pictures, sound, video, RAR and 7z stay as they are.
 - **Many kinds of data, many methods.** Text goes through a dictionary of its words and a block sort. Programs have the
   operands of their instructions taken out into streams of their own. Tables are sorted backwards. Pictures and sound without
   compression are predicted from their neighbours. The rest gets a dictionary coder of its own. Samples decide, not file names.
@@ -138,12 +111,13 @@ checksums for the contents of files, so nobody can tell if those are damaged. Fu
 
 Windows 10 or 11 on an x86-64 processor with AVX2 and BMI2 (Intel since 2013, AMD since 2015).
 
-Memory for several gigabytes, with 32 threads: up to 1.9 GB to compress at `-1`, 2.4 GB at `-2` and 4 GB at `-3`, and up to 1.9 GB to extract. With
-four threads (`-t 4`) it is 1.3, 1.4 and 2.8 GB, and 1.5 GB. Smaller inputs need less. If files far apart have much in common, extracting takes up to a
+Memory for several gigabytes, with 32 threads: up to 1.9 GB to compress at `-1`, 2.8 GB at `-2` and 4 GB at `-3`, and up to 1.9 GB to extract. With
+four threads (`-t 4`) compressing takes 1.3, 1.9 and 2.8 GB. Smaller inputs need less. If files far apart have much in common, extracting takes up to a
 quarter of the free memory in addition, 4 GB at most; with less it only takes longer.
 
 ## Limits
 
+- Archives in which packed files have been opened need Furl 1.4 or later. Those that store repeats once across more than 256 MB need 1.3. Older versions say so, and `-1` leaves packed files as they are.
 - One archive is one file; Furl opens archives in several parts but does not make them.
 - What makes an archive self-extracting takes 1.6 MB. It needs the same processor as Furl does. Windows warns about programs from the internet that nobody
   has signed; whoever has a certificate can sign them like any other program.

@@ -135,6 +135,31 @@ is not the methods that were behind, but how far they saw. All sizes are of this
 - **Comparing.** Equal fingerprints of 128 bits are equal contents, so only what lies around a repeat has to be compared. In a mapped file, where every
   page that is looked at has a price, this and the small steps save a fifth of the time in the system.
 
+## Files that are packed already
+
+It began with the folder of a released program: 96.2 MB with Furl 1.3, 92.7 with 7-Zip at its strongest. It had a ZIP file with 1,118 files that all lay beside it as well, and a
+program of 56 MB with the same files in it once more, and another program, packed. Now it is 39.9 MB at `-3` and 45.9 at `-2`.
+
+- **To foretell what the packer did.** That streams of DEFLATE can be made again from their content and a few notes is known from *precomp* and *preflate*. In the ZIP file from above
+  zlib's level 6 explains all but 215 of 13.3 million decisions, in the program all but 1,405 of 42.5 million. The notes for 55 MB of packed bytes take 19 KB.
+- **Which packers there are.** Of 200 files of each kind, or as many as were there, the notes took this much of what was packed: JAR 0.2 %, wheels, ZIP, PDF and GZIP less, pictures 7.6. With zlib alone
+  it would be 3.7 % for NuGet packages and 8.7 for Rust crates. The first ones come from Intel's version of zlib, which .NET had up to version 8: it looks at the next match before it settles for one,
+  hashes with the CRC instruction, and drops matches of three bytes that are more than 12,000 away. The others come from zlib-ng and zlib-rs, whose highest level changes over to the hash chain of a later byte if that goes
+  back farther. With both it is 0.1 and 0.02 %. Packages of Windows are packed in parts of 64 KB that do not know each other: 11.5 to 0.7 %. Checked with streams made by zlib 1.3, zlib-ng (Python 3.14)
+  and .NET 8 at every level.
+- **Which ones stay closed.** Those that try many ways and take the best (Zopfli, 7-Zip, most programs that make pictures smaller) decide by the price in bits. Notes for them would be as large as what they save. A
+  fifth of what is packed in the templates of Office is of that kind, and an eleventh of 258 pictures.
+- **How large notes may be.** Pictures of 10.7 MB, notes of an eighth of the packed bytes at most: 8.36 MB. A quarter: 8.07, a third: 8.07, all: 8.18.
+- **To find the packer.** All 69 manners try the first 1,500 decisions, and one after the other of the best goes on to 24,000 until one is good enough. Most of a file's streams, and most files that follow each other, come
+  from the same packer, so its manner is tried first. That made pictures four times as quick to pack.
+- **To check the notes** by making the stream again took as long as to take them. What was foretold is remembered instead, and everything else is done as by a reader.
+- **Units of a megabyte** can be made again side by side. At the border of two groups, on average half a unit on each side stays closed: half a percent.
+- **Speed.** A thread makes 40 to 100 MB of content into packed bytes in a second. What comes next depends on all matches before, so there is no way around zlib's search, but around most of its steps: it looks at up to
+  4,096 places with the same three bytes, one after the other. A longer match also has the same four or six bytes, so it is enough to look at places with those, and the numbers that all places have in zlib's chain tell whether
+  it would have come so far. The chains for all of that are made in advance, 4 KB at a time in one tight loop; done byte by byte in between, they cost more than they save. 1.3 to 4 times as fast as zlib's way, with the same result.
+- **How long to search.** Most streams take less than five places for every byte of content then, some pictures and packages 30. More than 48 is refused, or a small archive could keep a reader busy for minutes.
+- **Lines of pictures.** PNG subtracts neighbours from each other before it packs. To undo that as well would save another 9 % of pictures (7.50 to 6.83 MB in a trial with 10.7 MB). Not done yet: it takes another field in the format.
+
 ## The program in front of self-extracting archives
 
 `Furl.sfx` is Furl's own small window with the decoders. Every such archive has it inside, so its size counts: 7-Zip's has 214 KB, WinRAR's 481 KB.

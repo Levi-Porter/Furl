@@ -16,7 +16,7 @@ use crate::base::pool::{Priority, attempt, lock};
 use crate::base::{Buffer, Fault, Handed, Res, SLACK, trace};
 use crate::codec::text::words::Dictionary;
 use crate::codec::text::{lzp, wide};
-use crate::codec::{bwt, exe, lz, quick, runs, samples};
+use crate::codec::{bwt, exe, lz, quick, replay, runs, samples};
 
 /// A part of a group that somebody wants.
 #[derive(Clone, Copy, Debug)]
@@ -35,20 +35,31 @@ pub struct Ends<'a> {
     pub payload: &'a (dyn Fn(usize) -> Res<Buffer<u8>> + Sync),
     /// Told by worker threads as stretches (offset, size) are completed.
     pub ready: &'a (dyn Fn(u64, u64) -> Res + Sync),
-    /// Brings what lies in earlier groups, by its position in the stream.
+    /// Brings what lies in earlier groups, by its position among all that groups have.
     pub earlier: &'a (dyn Fn(u64, &mut [u8]) -> Res + Sync),
 }
 
 /// Copies that it takes to restore the parts of a group that somebody wants.
-struct Copies {
+struct Copies<'a> {
+    /// What has been opened and is to be made again.
+    remakes: Vec<&'a Remake>,
     /// Within the group, sorted by target.
     near: Vec<Repeat>,
     /// From earlier groups, only the parts that are wanted.
     far: Vec<Repeat>,
 }
-impl Copies {
+impl<'a> Copies<'a> {
     /// Adds the sources of the near ones to `wanted`, or wants everything if there is none.
-    fn of(group: &Group, mut wanted: Option<&mut Ranges>) -> Self {
+    fn of(group: &'a Group, mut wanted: Option<&mut Ranges>) -> Self {
+        // First of all, because contents can be copies of something. Nobody copies what is made again.
+        let is_wanted = |x: &&Remake| wanted.as_ref().is_none_or(|w| w.touches(x.to, x.end() - x.to));
+        let remakes: Vec<&Remake> = heap::gather(group.remakes.iter().filter(is_wanted));
+        if let Some(wanted) = &mut wanted {
+            for x in &remakes {
+                wanted.add(x.from - x.window, x.window + x.content);
+                wanted.add(x.notes, x.notes_size);
+            }
+        }
         // Near copies may build on each other, but always on something earlier: going backwards finds all of them. Nothing they
         // need comes from far away.
         let (mut near, mut far) = (Vec::new(), Vec::new());
@@ -72,10 +83,10 @@ impl Copies {
                 }),
             }
         }
-        Self { near, far }
+        Self { remakes, near, far }
     }
 }
-/// Calls f(position in the stream, size) for everything that `decode_group` is going to need of earlier groups.
+/// Calls f(position among all that groups have, size) for everything that `decode_group` is going to need of earlier groups.
 pub fn needed_from_earlier(group: &Group, wanted: &[Stretch], mut f: impl FnMut(u64, u64)) {
     if group.far_copies().next().is_none() {
         return;
@@ -93,7 +104,7 @@ pub fn decode_group(group: &Group, wanted: &[Stretch], ends: Ends, job: Job, cha
         group,
         ends,
         job,
-        live: LiveMap::new(&group.repeats, group.raw_size),
+        live: LiveMap::new(&group.repeats, group.whole()),
         wanted: Ranges::of(wanted),
         everything: wanted.is_empty(),
         words: OnceLock::new(),
@@ -104,7 +115,8 @@ pub fn decode_group(group: &Group, wanted: &[Stretch], ends: Ends, job: Job, cha
     d.restore_blocks(chained)?;
     d.make_far_copies(&copies.far)?;
     d.fill_holes(&copies.near)?;
-    d.make_copies(&copies.near)
+    d.make_copies(&copies.near)?;
+    d.make_again(copies.remakes)
 }
 
 /// Disjoint stretches of the group. There can be as many as there are copies, each of which adds one.
@@ -557,6 +569,34 @@ impl Decoder<'_> {
         Ok(())
     }
 
+    /// Makes the bytes again that files had packed, from their content.
+    fn make_again(&self, mut remakes: Vec<&Remake>) -> Res {
+        remakes.sort_by_key(|x| core::cmp::Reverse(x.content));
+        self.job.pool.each(remakes.len(), Priority::Normal, |i| {
+            self.job.check()?;
+            let _span = trace::span("make again");
+            let (x, raw) = (remakes[i], (self.ends.raw)()?);
+            // all of that has been restored, and nobody else writes where this goes
+            let there = |at: u64, n: u64| unsafe { core::slice::from_raw_parts(raw.add(at as usize), n as usize) };
+            let to = |at: u64, n: u64| unsafe { core::slice::from_raw_parts_mut(raw.add(at as usize), n as usize) };
+            let (notes, bytes) = (there(x.notes, x.notes_size), there(x.from - x.window, x.window + x.content));
+            if x.slices.is_empty() {
+                good(replay::play(notes, bytes, x.window as usize, to(x.to, x.size)))?;
+            } else {
+                PerThread::with(&SPACE, |space| -> Res {
+                    let whole = &mut space.room.aside;
+                    whole.resize(x.size as usize);
+                    good(replay::play(notes, bytes, x.window as usize, whole))?;
+                    let mut rest = &whole[..];
+                    x.places().for_each(|(at, n)| to(at, n).copy_from_slice(rest.split_off(..n as usize).unwrap()));
+                    Ok(())
+                })?;
+            }
+            self.job.done(x.size);
+            x.places().try_for_each(|(at, n)| (self.ends.ready)(at, n))
+        })
+    }
+
     // ---- everything together
 
     fn restore_blocks(&self, chained: bool) -> Res {
@@ -621,7 +661,7 @@ impl Decoder<'_> {
         self.sort_space.expect(sorted.len());
 
         let agenda = Agenda::new(self.job.pool);
-        let threads = 1 + self.group.raw_size as usize / (16 << 10);
+        let threads = 1 + self.group.whole() as usize / (16 << 10);
         agenda.run(tasks.len(), threads, |i| match tasks[i].1 {
             Task::Words => self.dictionary().map(|_| ()),
             Task::Sorted(i) => {

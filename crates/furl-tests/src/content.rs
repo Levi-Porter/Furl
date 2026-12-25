@@ -1,5 +1,5 @@
 //! Made-up contents of all kinds.
-use crate::Rng;
+use crate::{Packer, Rng, Wrap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -15,12 +15,13 @@ pub enum Kind {
     Dense,
     Wide,
     Foreign,
+    Packed,
     Mixed,
 }
 impl Kind {
-    pub const ALL: [Kind; 13] = {
+    pub const ALL: [Kind; 14] = {
         use Kind::*;
-        [Zeros, Random, Text, Code, Table, Program, Repeats, Sound, Picture, Dense, Wide, Foreign, Mixed]
+        [Zeros, Random, Text, Code, Table, Program, Repeats, Sound, Picture, Dense, Wide, Foreign, Packed, Mixed]
     };
 }
 
@@ -166,6 +167,20 @@ impl Content {
                         self.word().bytes().map(|c| char::from_u32(0x430 + u32::from(c - b'a')).unwrap()).collect();
                     b.extend_from_slice(word.as_bytes());
                     b.extend_from_slice(if self.rng.one_in(11) { b".\n" } else { b" " });
+                }
+            }
+            // streams of DEFLATE as in ZIP files, pictures and the like, and some bytes in between
+            Kind::Packed => {
+                while b.len() < n {
+                    let kind = Kind::ALL[self.rng.below(Kind::ALL.len() - 1)];
+                    let size = 1 + self.rng.below((3 * n).min(2 << 20));
+                    let content = self.make(kind, size);
+                    let stream = Packer::any(&mut self.rng).pack(&content, &mut self.rng);
+                    let wrap = *self.rng.pick(&Wrap::ALL);
+                    b.extend(wrap.around(&stream, &content, &mut self.rng));
+                    for _ in 0..self.rng.below(12) {
+                        b.push(self.rng.number() as u8);
+                    }
                 }
             }
             Kind::Mixed => {

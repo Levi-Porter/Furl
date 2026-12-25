@@ -18,6 +18,7 @@ pub mod encode;
 pub mod group;
 pub mod index;
 pub mod io;
+pub mod opened;
 pub mod other;
 pub mod pieces;
 pub mod program;

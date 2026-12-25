@@ -5,13 +5,15 @@
 //! A copy always comes from the first place that has the content. Nothing there is a copy from yet another group then,
 //! and whoever wants a single file does not have to follow chains.
 use core::arch::x86_64::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
 
 use super::crypto::random;
 use super::group::FilePart;
 use super::index::Repeat;
 use super::repeats::{Pair, WINDOW, chosen, hash_window, keep_in_step};
 use crate::base::hash::fold_multiply;
-use crate::base::heap::{self, Roomy};
+use crate::base::heap::{self, Roomy, RoomyTable};
 use crate::base::per_thread::PerThread;
 use crate::base::pool::{Pool, Priority};
 use crate::base::{Apart, Buffer, Res, load, trace};
@@ -83,6 +85,9 @@ pub struct Piece {
     size: u32,
 }
 impl Piece {
+    pub fn at(&self) -> u64 {
+        self.at.into()
+    }
     pub fn end(&self) -> u64 {
         u64::from(self.at) + u64::from(self.size)
     }
@@ -90,7 +95,7 @@ impl Piece {
 /// A piece of an earlier one.
 struct Known {
     print: Print,
-    /// In the stream.
+    /// Among all that groups have.
     at: u64,
 }
 
@@ -222,6 +227,20 @@ impl List {
             slot = (slot + 1) & mask;
         }
     }
+    fn knows(&self, print: &Print) -> bool {
+        let mask = self.table.len() - 1;
+        let mut slot = print[0] as usize & mask;
+        loop {
+            let x = self.table[slot];
+            if x == 0 {
+                return false;
+            }
+            if (x ^ print[1]) >> 32 == 0 && self.known[x as u32 as usize - 1].print == *print {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
     /// Has the memory brought in that later look-ups take: of a piece that is some way off, and of one that comes soon.
     #[inline(always)]
     fn fetch(&self, later: Option<&Print>, soon: Option<&Print>) {
@@ -260,7 +279,7 @@ impl List {
 pub struct Earlier {
     pub knife: Knife,
     lists: Vec<List>,
-    /// Beginnings of the groups in the stream.
+    /// Beginnings of the groups.
     starts: Vec<u64>,
 }
 /// What is in a group and has been there before.
@@ -281,7 +300,25 @@ impl Earlier {
         let lists = heap::gather((0..LISTS).map(|_| List::with_room_for((of_each + of_each / 8 + 64) as usize)));
         Ok(Self { knife, lists, starts: Vec::new() })
     }
-    /// The next group. `start`: where it lies in the stream.
+    /// How many bytes of these pieces are known, or come more than once among them.
+    pub fn count_known(&self, pieces: &[Vec<Piece>], pool: &Pool, priority: Priority) -> Res<u64> {
+        let known = AtomicU64::new(0);
+        pool.each(LISTS, priority, |k| {
+            let list = &self.lists[k];
+            let mut seen: HashSet<Print> = HashSet::new();
+            let mut bytes = 0;
+            for p in pieces.iter().flatten().filter(|p| List::of(&p.print) == k) {
+                seen.make_room();
+                if list.knows(&p.print) || !seen.insert(p.print) {
+                    bytes += u64::from(p.size);
+                }
+            }
+            known.fetch_add(bytes, Ordering::Relaxed);
+            Ok(())
+        })?;
+        Ok(known.into_inner())
+    }
+    /// The next group. `start`: where it lies among all that groups have.
     pub fn begin(&mut self, start: u64) {
         self.starts.add(start);
     }

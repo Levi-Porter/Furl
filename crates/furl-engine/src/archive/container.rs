@@ -15,7 +15,7 @@ use std::path::Path;
 
 use super::crypto::Cipher;
 use super::decode::{unpack_parts, unpack_small};
-use super::index::{FIRST_VERSION, Group, Index, WITH_FAR_COPIES};
+use super::index::{FIRST_VERSION, Group, Index, WITH_REMAKES};
 use super::io::File;
 use super::program::archive_behind;
 use crate::base::hash::hash_leaf;
@@ -60,10 +60,6 @@ impl Default for Header {
     }
 }
 impl Header {
-    /// The version that an archive with these groups needs.
-    pub fn version_for(groups: &[Group]) -> u8 {
-        if groups.iter().any(|g| g.far_copies().next().is_some()) { WITH_FAR_COPIES } else { FIRST_VERSION }
-    }
     pub fn pack(&self) -> [u8; HEADER_SIZE] {
         let mut h = [0; HEADER_SIZE];
         h[..7].copy_from_slice(&SIGNATURE);
@@ -84,7 +80,7 @@ impl Header {
             return Err(error(Errc::NotAnArchive, path));
         }
         let Some(h) = h.first_chunk::<HEADER_SIZE>() else { return Err(corrupt(path)) };
-        if !(FIRST_VERSION..=WITH_FAR_COPIES).contains(&h[7]) {
+        if !(FIRST_VERSION..=WITH_REMAKES).contains(&h[7]) {
             return Err(error(Errc::UnsupportedVersion, path));
         }
         let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());

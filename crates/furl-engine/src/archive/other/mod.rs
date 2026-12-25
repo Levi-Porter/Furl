@@ -28,6 +28,12 @@ use crate::Error;
 use crate::archive::io::File;
 use crate::base::Res;
 
+/// How much there is in a ZIP file that has been packed with the usual method. None if it is none.
+pub fn content_of_zip(file: &File) -> Option<u64> {
+    let directory = zip::ZipDirectory::read(file)?;
+    let packed = directory.entries.iter().filter(|e| directory.record(e).method() == 8);
+    Some(packed.fold(0, |n: u64, e| n.saturating_add(e.size)))
+}
 /// Whether a file that begins as something else ends as a ZIP archive with something in it.
 pub fn has_zip_behind(file: &File) -> bool {
     zip::ZipDirectory::read(file).is_some_and(|d| d.in_front && !d.entries.is_empty())
