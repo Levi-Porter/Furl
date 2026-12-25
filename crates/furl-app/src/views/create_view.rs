@@ -580,7 +580,7 @@ impl CreateForm {
     pub fn choose(&self, format: Format) {
         self.draft.borrow_mut().choose(format);
         if let Some(app) = self.app.upgrade() {
-            app.settings.borrow_mut().format = format;
+            app.settings.borrow_mut().remember_format(format);
             app.save_settings();
         }
         let name = self.draft.borrow().name.clone();
@@ -887,7 +887,7 @@ impl CreateView {
         let app = self.app();
         let plan = {
             let (d, mut s) = (self.draft.borrow(), app.settings.borrow_mut());
-            s.format = d.kind().format;
+            s.remember_format(d.kind().format);
             d.plan(archive, s.threads)
         };
         app.save_settings();

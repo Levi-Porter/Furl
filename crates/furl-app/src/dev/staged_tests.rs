@@ -572,6 +572,7 @@ fn self_extracting(r: &Report) {
                 && work.options.open_after == "project\\BIN\\setup.exe",
             "and it goes to the engine",
         );
+        r.check(s.app.settings.borrow().format == Format::Furl, "but the next archive is an ordinary one again");
         s.app.cancel_job();
         s.wait_for(|| !s.app.working());
     }

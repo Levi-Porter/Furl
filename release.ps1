@@ -4,10 +4,11 @@
 #   .\release.ps1              everything into dist\, nothing is published
 #   .\release.ps1 -Publish     the same, then the tag v<version>, a push, and the release on GitHub
 #   .\release.ps1 -Publish -NotBuilt     publishes what the last run without -Publish has made from this same commit
+#   .\release.ps1 -Quick       with the tests of the app alone, for a small fix in the app that touches nothing else
 #
 # The version stands in Cargo.toml. CHANGELOG.md needs a "## <version>" section: the app shows it to people who are offered the
 # update, and it becomes the text of the release.
-param([switch]$Publish, [switch]$NotBuilt)
+param([switch]$Publish, [switch]$NotBuilt, [switch]$Quick)
 
 $ErrorActionPreference = 'Stop'
 $repository = 'rockenrooster/Furl'
@@ -75,7 +76,8 @@ try {
             Expand-Archive "$work.zip" $work
             Push-Location $work
             try {
-                $output = @(cargo test -q --locked --profile quick 2>&1 | ForEach-Object { "$_" })
+                $tested = if ($Quick) { @('-p', 'furl-app') } else { @() }
+                $output = @(cargo test -q --locked --profile quick @tested 2>&1 | ForEach-Object { "$_" })
                 if ($LASTEXITCODE -ne 0) { throw "The tests failed:`n$($output -join "`n")" }
                 $passed = [regex]::Matches($output -join "`n", 'test result: ok\. (\d+) passed') | ForEach-Object { [int]$_.Groups[1].Value }
                 Write-Host "$(($passed | Measure-Object -Sum).Sum) tests passed."

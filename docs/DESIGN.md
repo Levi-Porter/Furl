@@ -120,7 +120,7 @@ small meters, "Speed" and "Saving"; more is better in both. No codec jargon.
 
 At the end of the name, inside its field, sits a small button with the extension and an arrow: `.furl`. It opens a menu
 with every kind of archive that can be created, each with a few words on what it is good for ("ZIP: Opens everywhere
-without any program"), a check mark at the current one. Choosing one changes the extension. The last choice is remembered.
+without any program"), a check mark at the current one. Choosing one changes the extension. The last choice is remembered, except for self-extracting: that is for one archive only.
 An extension typed at the end of the name counts more, for as long as it stands there: "photos.tar.gz" becomes just
 that, and the button then shows the kind (`TAR.GZ`), because nothing will be added. Names that are only suggested never
 choose the kind.

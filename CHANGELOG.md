@@ -2,6 +2,11 @@
 
 What is new in each version, for people who use Furl. The app shows these lines when it offers an update.
 
+## 1.4.1
+
+- "Furl here" in the right-click menu no longer makes self-extracting archives after you have made one in the app. That choice is for one archive only
+  and is not remembered; all other kinds still are.
+
 ## 1.4.0
 
 - New: files that are packed already get smaller, too. Furl opens what is packed inside of files, compresses the contents in its own way, and makes the very

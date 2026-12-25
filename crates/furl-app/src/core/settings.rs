@@ -149,6 +149,13 @@ impl Settings {
     const MOST_RECENT: usize = 8;
 
     /// Moves it to the front.
+    /// The kind that the next new archive has as well, also those that "Furl here" makes without asking. One that
+    /// unpacks itself is only wanted for the archive it was chosen for: what was remembered before stays.
+    pub fn remember_format(&mut self, format: Format) {
+        if format != Format::SelfExtracting {
+            self.format = format;
+        }
+    }
     pub fn remember(&mut self, item: Recent) {
         self.forget(&item.path);
         self.recent.insert(0, item);
@@ -221,7 +228,10 @@ impl Settings {
         Self {
             theme: pick(&THEMES, &v["theme"]).map_or(d.theme, |i| themes[i]),
             level: pick(&LEVELS, &v["level"]).map_or(d.level, |i| Level::ALL[i]),
-            format: format_of(Path::new(&format!("new{}", text(&v["format"])))).unwrap_or(d.format),
+            format: format_of(Path::new(&format!("new{}", text(&v["format"]))))
+                // 1.4.0 remembered that, too
+                .filter(|f| *f != Format::SelfExtracting)
+                .unwrap_or(d.format),
             beside: v["besideFiles"].as_bool().unwrap_or(d.beside),
             folder: text(&v["folder"]).into(),
             threads: number(&v["cores"]).min(1024) as u32,
@@ -280,6 +290,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use furl_engine::CREATABLE_FORMATS;
 
     fn full() -> Settings {
         let recent = |i: u64| Recent {
@@ -347,6 +358,19 @@ mod tests {
         let odd = "{\"theme\": 5, \"level\": \"x\", \"format\": \".rar\", \"cores\": -3, \"window\": [], \"columns\": \"a\", \
                    \"recent\": {}, \"closeAfter\": \"soon\", \"updatesChecked\": \"99999999999999999999999\"}";
         assert_eq!(Settings::from_json(odd), Settings::default());
+    }
+
+    #[test]
+    fn self_extracting_is_never_remembered() {
+        let mut s = Settings::default();
+        s.remember_format(Format::Zip);
+        s.remember_format(Format::SelfExtracting);
+        assert_eq!(s.format, Format::Zip);
+        assert_eq!(Settings::from_json("{\"format\": \".furl.exe\"}").format, Format::Furl);
+        for f in CREATABLE_FORMATS.iter().filter(|f| f.format != Format::SelfExtracting) {
+            s.remember_format(f.format);
+            assert_eq!(Settings::from_json(&s.to_json()).format, f.format);
+        }
     }
 
     #[test]
