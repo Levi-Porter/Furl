@@ -556,7 +556,7 @@ impl OfGroup<'_> {
         }
         // Where the group goes: a group that is all one file is decoded straight into that file. To make room for a big file,
         // or to get rid of the one that is in its place, takes a moment, in which the decoding can already begin.
-        let one_file = check && parts.len() == 1 && parts[0].size == g.raw_size && g.opened == 0;
+        let one_file = check && parts.len() == 1 && parts[0].size == g.raw_size && g.opened == 0 && self.keep.is_none();
         let room = Room::default();
         let place = || {
             let direct = || if one_file { target.direct(parts[0].item, parts[0].item_offset) } else { Ok(None) };

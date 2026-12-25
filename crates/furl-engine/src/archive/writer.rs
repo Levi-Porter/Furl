@@ -1154,8 +1154,8 @@ impl Reading<'_> {
     fn put_back(&self, parts: &[PartRef]) {
         for p in parts {
             let s = self.source(p);
-            if s.read.swap(p.file_offset, Ordering::Relaxed) != p.file_offset && p.file_offset + p.size == s.found.size
-            {
+            let old = s.read.swap(p.file_offset, Ordering::Relaxed);
+            if p.file_offset + p.size == s.found.size && (old != p.file_offset || (p.size == 0 && !s.failed())) {
                 self.works.status.files_done.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -1441,7 +1441,9 @@ impl Reading<'_> {
             }
             s.read.fetch_add(good, Ordering::Relaxed);
             there.add(FilePart { offset: p.offset, size: good, file_offset: p.file_offset });
-            self.files_done(p);
+            if good > 0 || p.size == 0 {
+                self.files_done(p);
+            }
         }
         Ok((there, pieces))
     }
@@ -1561,7 +1563,7 @@ impl Works<'_> {
                 if have < to.len() {
                     let e = got.err().unwrap_or_else(|| Error {
                         os_code: ERROR_HANDLE_EOF,
-                        path: PathBuf::new(),
+                        path: sources[unread.source].found.source.clone(),
                         ..Default::default()
                     });
                     // other groups may already rely on what was there a moment ago

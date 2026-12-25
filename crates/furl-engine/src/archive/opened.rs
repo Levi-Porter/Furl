@@ -413,7 +413,9 @@ pub fn find(
     let offer = |i: usize, at: usize, more: Unfinished| {
         let mut rest = lock(&rest);
         // the first one that goes on to the end has all others inside
-        if i + 1 == files.len() && rest.as_ref().is_none_or(|x: &(usize, Unfinished)| at < x.0) {
+        if i + 1 == files.len()
+            && rest.as_ref().is_none_or(|x: &(usize, Unfinished)| at < x.0 || (at == x.0 && more.at < x.1.at))
+        {
             *rest = Some((at, more));
         }
     };
@@ -480,7 +482,7 @@ pub fn find(
         if (s.file, s.at) < end {
             continue;
         }
-        end = (s.file, s.end());
+        let s_end = (s.file, s.end());
         // notes take a hundredth at most, usually
         let mut left = (room - room / 50).saturating_sub(content + s.before.len() as u64);
         let fits = s.units.iter().take_while(|u| {
@@ -497,6 +499,7 @@ pub fn find(
             s.units.truncate(fits);
         }
         if fits != 0 {
+            end = s_end;
             s.content = content;
             content += s.size();
             streams.add(s);
@@ -566,7 +569,9 @@ impl Found {
         let all: Vec<(usize, usize)> =
             heap::gather(streams.iter().enumerate().flat_map(|(i, s)| (0..s.units.len()).map(move |k| (i, k))));
         let mut notes: Vec<Option<Vec<u8>>> = heap::gather(all.iter().map(|_| None));
+        let mut populated: Vec<bool> = heap::filled(false, all.len());
         let results = Apart::new(&mut notes);
+        let done = Apart::new(&mut populated);
         let manner_of = |i: usize| &streams[i].manner;
         let take_notes = |n: usize, is_known: bool| {
             let (i, k) = all[n];
@@ -585,6 +590,9 @@ impl Found {
             if !is_known {
                 // if the beginning is as nobody can foretell, so is the rest
                 manner_of(i).store(if made.is_some() { manner } else { STRANGE }, Ordering::Relaxed);
+            }
+            if made.is_some() {
+                *unsafe { done.at(n) } = true;
             }
             *unsafe { results.at(n) } = made;
         };
@@ -611,6 +619,14 @@ impl Found {
             }
         }
 
+        // A successor must never rely on window bytes from an unpopulated predecessor unit.
+        for n in 0..all.len() {
+            let (i, k) = all[n];
+            if k > 0 && !populated[n - 1] && !streams[i].units[k].window.is_empty() {
+                notes[n] = None;
+                populated[n] = false;
+            }
+        }
         // a group must never have more than the format allows
         let mut left = room - content;
         for x in &mut notes {
@@ -624,6 +640,9 @@ impl Found {
         for (n, (&(i, k), notes)) in all.iter().zip(notes).enumerate() {
             let (s, u) = (&streams[i], &streams[i].units[k]);
             let from = s.content + u.at;
+            if k == 0 && !s.before.is_empty() && !populated[n] {
+                batch.unused.add(s.content..s.content + s.before.len() as u64);
+            }
             let Some(notes) = notes else {
                 // the next one may need the end of it
                 let next = all.get(n + 1).filter(|x| x.0 == i && is_opened[n + 1]);

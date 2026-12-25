@@ -232,10 +232,9 @@ impl Work<'_> {
         // ... and what other systems have written to the disk under names that open() would refuse is left out
         leave_out_names(&mut found, &mut stats.skipped);
         self.complain(&stats.skipped)?;
-        // never swallow the archive itself
-        let leaf = |p: &Path| io::lower(&p.file_name().unwrap_or_default().to_string_lossy());
-        let own_name = leaf(target);
-        found.retain(|f| f.folder || leaf(&f.source) != own_name || !io::same_file(&f.source, target));
+        // never swallow the archive itself, even through a differently named hardlink or symlink
+        let has_target = target.exists();
+        found.retain(|f| f.folder || !has_target || !io::same_file(&f.source, target));
         status.phase(Phase::Compressing);
         let own = if request.is_some() { is_own(target)? } else { kind.is_own() };
         if !own {
@@ -248,13 +247,53 @@ impl Work<'_> {
         };
         // names, and files whose old version is to go
         let (mut used, mut replacing) = (HashSet::new(), HashSet::new());
-        if let Some(old) = &old {
+        let mut old_folders = HashSet::new();
+        if let (Some(old), Some(request)) = (&old, request) {
+            let removing = Going::new(request, &[], &HashSet::new());
             for i in &old.index.items {
+                let lower = io::lower(&i.path);
                 used.make_room();
-                used.insert(io::lower(&i.path));
+                used.insert(lower.clone());
+                if removing.takes(&i.path, &i.path) {
+                    continue;
+                }
+                if i.folder {
+                    old_folders.make_room();
+                    old_folders.insert(lower.clone());
+                }
+                let mut prefix = lower.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    old_folders.make_room();
+                    if !old_folders.insert(parent.to_owned()) {
+                        break;
+                    }
+                    prefix = parent;
+                }
             }
         }
         make_unique(&mut found, &used);
+        if !old_folders.is_empty() {
+            // Keep existing folders intact when adding a regular file with the same name.
+            let mut taken: HashSet<String> = used.clone();
+            for f in &found {
+                taken.make_room();
+                taken.insert(io::lower(&f.name));
+            }
+            for f in &mut found {
+                if !f.folder && old_folders.contains(&io::lower(&f.name)) {
+                    let mut n = 2u32;
+                    loop {
+                        let name = io::numbered(&f.name, n);
+                        n += 1;
+                        let key = io::lower(&name);
+                        if taken.insert(key) {
+                            f.name = name;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if request.is_some() {
             replacing = leave_out_unreadable(&mut found, &used, &pool, &mut stats.skipped)?;
         }
